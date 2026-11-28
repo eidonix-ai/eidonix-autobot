@@ -17,10 +17,11 @@ import (
 
 // Message is one message of a conversation, in the OpenAI chat format our providers speak.
 type Message struct {
-	Role       string     `json:"role"` // system, user, assistant or tool
-	Content    string     `json:"content"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Role         string          `json:"role"` // system, user, assistant or tool
+	Content      string          `json:"content"`
+	ToolCalls    []ToolCall      `json:"tool_calls,omitempty"`
+	ToolCallID   string          `json:"tool_call_id,omitempty"`
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"` // provider extensions (e.g. Gemini thought_signature)
 }
 
 // ToolCall is the model asking for a tool.
@@ -31,6 +32,7 @@ type ToolCall struct {
 		Name      string `json:"name"`
 		Arguments string `json:"arguments"` // JSON
 	} `json:"function"`
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"` // provider extensions (e.g. Gemini thought_signature)
 }
 
 // Usage is what one model call cost. Cached is how much of the input the provider answered from
