@@ -934,6 +934,12 @@ func (s *Server) writeResult(rs *runState, n workflow.Node, o stepOutcome) {
 		if rep := o.tags[".report"]; rep != "" {
 			text += "\n\n" + rep
 		}
+	case workflow.ApplyLabels:
+		al, err := workflow.SettingsOf(n, workflow.DefaultApplyLabels())
+		if err != nil || !al.WritesToCase() || o.port == "" {
+			return
+		}
+		text = "## " + name + "\n\n" + strings.TrimSpace(o.output)
 	default:
 		return
 	}

@@ -338,7 +338,11 @@ type ApplyLabelsSettings struct {
 	ReplacePrefixes string `json:"replace_prefixes,omitempty"`
 	Trial           bool   `json:"trial"`
 	OutputTo        string `json:"output_to,omitempty"`
+	NoCaseEntry     bool   `json:"no_case_entry,omitempty"`
 }
+
+// WritesToCase reports whether this Apply Labels block records its applied/previewed diff in the case file.
+func (s ApplyLabelsSettings) WritesToCase() bool { return !s.NoCaseEntry }
 
 // DefaultApplyLabels is a new Apply Labels block's settings, in trial mode until turned off.
 func DefaultApplyLabels() ApplyLabelsSettings {
@@ -358,6 +362,7 @@ func ApplyLabelsFromForm(get func(string) string) ApplyLabelsSettings {
 		ReplacePrefixes: strings.TrimSpace(get("replace_prefixes")),
 		Trial:           get("trial") == "on",
 		OutputTo:        get("output_to"),
+		NoCaseEntry:     get("case_entry") != "on",
 	}
 }
 

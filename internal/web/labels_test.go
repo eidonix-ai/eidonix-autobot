@@ -219,4 +219,14 @@ area:kernels: GPU kernels.`
 	if !slices.Equal(gh.removed, []string{"triage:investigate"}) {
 		t.Fatalf("live removed = %v, want [triage:investigate]", gh.removed)
 	}
+	// Verify both Classify probabilities and Apply Labels diff were recorded in the case file.
+	c, err := e.st.CaseByNumber(ws.ID, 7)
+	if err != nil {
+		t.Fatalf("CaseByNumber: %v", err)
+	}
+	for _, want := range []string{"## Classify Labels", "88.0%", "91.0%", "## Apply Labels", "Applied: +triage:review, +area:engram, -triage:investigate"} {
+		if !strings.Contains(c.Contents, want) {
+			t.Errorf("case file missing %q:\n%s", want, c.Contents)
+		}
+	}
 }
