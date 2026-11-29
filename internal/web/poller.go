@@ -448,8 +448,15 @@ func (pw *pollWS) see(ctx context.Context, l github.Listed) error {
 	if l.HeadSHA != prev.HeadSHA {
 		it.CIDone = !pw.wants.checks
 	}
-	if err := st.SavePollItem(pw.ws.ID, it); err != nil || !l.Open || !prev.Open {
+	if err := st.SavePollItem(pw.ws.ID, it); err != nil {
 		return err
+	}
+	if prev.Open && !l.Open {
+		pw.stopClosedItem(l.Kind, l.Number, l.Merged)
+		return nil
+	}
+	if !l.Open || !prev.Open {
+		return nil
 	}
 	if l.Kind != workflow.PR {
 		if it.EditSig != prev.EditSig {
@@ -486,6 +493,24 @@ func (pw *pollWS) see(ctx context.Context, l github.Listed) error {
 		return pw.event(l.Number, "reviews", who, "")
 	}
 	return nil
+}
+
+// stopClosedItem stops any active non-dry-run workflow runs on an item that was just merged or
+// closed on GitHub, freeing slots and preventing wasted work or stale comments.
+func (pw *pollWS) stopClosedItem(kind string, number int, merged bool) {
+	runs, err := pw.s.st.ActiveItemRuns(pw.ws.ID, kind, number)
+	if err != nil {
+		log.Printf("poller: %s #%d: listing active runs: %v", pw.ws.Name, number, err)
+		return
+	}
+	reason := "closed on GitHub"
+	if merged {
+		reason = "merged on GitHub"
+	}
+	for _, r := range runs {
+		pw.s.stopWorkflow(r.ID, reason)
+		pw.log(kind, number, r.EventNode, "Stopped: "+reason, r.ID)
+	}
 }
 
 // newReview names the author of a review submitted after a time, other than Autobot's own, or "".

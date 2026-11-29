@@ -51,6 +51,7 @@ type Listed struct {
 	Number    int
 	Kind      string // "pr" or "issue"
 	Open      bool
+	Merged    bool
 	Title     string
 	Body      string
 	Author    string
@@ -67,8 +68,9 @@ type listedJSON struct {
 	State       string    `json:"state"`
 	Title       string    `json:"title"`
 	Body        string    `json:"body"`
-	Draft       bool      `json:"draft"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	Draft       bool       `json:"draft"`
+	MergedAt    *time.Time `json:"merged_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
 	PullRequest *struct{} `json:"pull_request"`
 	User        struct {
 		Login string `json:"login"`
@@ -88,7 +90,7 @@ type listedJSON struct {
 }
 
 func (j listedJSON) listed(kind string) Listed {
-	l := Listed{Number: j.Number, Kind: kind, Open: j.State == "open", Title: j.Title, Body: j.Body, Author: j.User.Login,
+	l := Listed{Number: j.Number, Kind: kind, Open: j.State == "open", Merged: j.MergedAt != nil, Title: j.Title, Body: j.Body, Author: j.User.Login,
 		Draft: j.Draft, HeadSHA: j.Head.SHA, Base: j.Base.Ref, Updated: j.UpdatedAt}
 	for _, x := range j.Labels {
 		l.Labels = append(l.Labels, x.Name)

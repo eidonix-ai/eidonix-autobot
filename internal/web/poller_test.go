@@ -889,3 +889,60 @@ func TestPollerCodeNotChangedPort(t *testing.T) {
 	p.round()
 	p.wantRuns(1)
 }
+
+func TestPollerStopsActiveRunsOnMergeAndClose(t *testing.T) {
+	p := newPollEnv(t)
+	p.addPR(10, false)
+	p.addPR(11, false)
+	p.saveGraph("pr_ready", nil)
+	p.goLive(workflow.PR)
+
+	// Seed an active running run, a queued run, and a dry run on #10, plus a running run on #11.
+	mkRun := func(item int, status string, dry bool) int64 {
+		t.Helper()
+		id, err := p.st.StartWorkflowRun(store.WorkflowRun{
+			WorkspaceID: p.ws.ID,
+			Kind:        workflow.PR,
+			EventNode:   "ev",
+			Item:        item,
+			DryRun:      dry,
+			Graph:       `{"nodes":[{"id":"ev","type":"pr_ready"}]}`,
+			Status:      status,
+		}, []string{"ev"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	r10Run := mkRun(10, "running", false)
+	r10Queue := mkRun(10, "queued", false)
+	r10Dry := mkRun(10, "running", true)
+	p.held[r10Dry] = true
+	r11Run := mkRun(11, "running", false)
+
+	// Merge #10 and close #11 (unmerged).
+	p.editPR(10, func(l *github.Listed) { l.Open = false; l.Merged = true })
+	p.editPR(11, func(l *github.Listed) { l.Open = false; l.Merged = false })
+	p.round()
+
+	for _, tc := range []struct {
+		name   string
+		id     int64
+		status string
+		by     string
+	}{
+		{"#10 running stopped on merge", r10Run, "stopped", "merged on GitHub"},
+		{"#10 queued stopped on merge", r10Queue, "stopped", "merged on GitHub"},
+		{"#10 dry run untouched", r10Dry, "running", ""},
+		{"#11 running stopped on close", r11Run, "stopped", "closed on GitHub"},
+	} {
+		got, err := p.st.WorkflowRun(tc.id)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got.Status != tc.status || got.StoppedBy != tc.by {
+			t.Errorf("%s: got status=%q stopped_by=%q, want status=%q stopped_by=%q",
+				tc.name, got.Status, got.StoppedBy, tc.status, tc.by)
+		}
+	}
+}

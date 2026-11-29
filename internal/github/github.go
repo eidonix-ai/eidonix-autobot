@@ -367,6 +367,7 @@ type PullRequest struct {
 	Author string
 	Draft  bool
 	State  string // "open" or "closed"
+	Merged bool
 	// Association is GitHub's word for the author's standing: OWNER, MEMBER, COLLABORATOR,
 	// CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, FIRST_TIMER or NONE.
 	Association string
@@ -384,9 +385,11 @@ func (c *Client) PullRequest(ctx context.Context, token, name string, number int
 		HTMLURL     string `json:"html_url"`
 		Title       string `json:"title"`
 		Body        string `json:"body"`
-		Draft       bool   `json:"draft"`
-		State       string `json:"state"`
-		Association string `json:"author_association"`
+		Draft       bool       `json:"draft"`
+		State       string     `json:"state"`
+		Merged      bool       `json:"merged"`
+		MergedAt    *time.Time `json:"merged_at"`
+		Association string     `json:"author_association"`
 		Labels      []struct {
 			Name string `json:"name"`
 		} `json:"labels"`
@@ -409,7 +412,7 @@ func (c *Client) PullRequest(ctx context.Context, token, name string, number int
 		return nil, err
 	}
 	return &PullRequest{Number: pr.Number, URL: pr.HTMLURL, Title: pr.Title, Body: pr.Body, Author: pr.User.Login,
-		Draft: pr.Draft, State: pr.State, Association: pr.Association, Labels: names(pr.Labels), HeadSHA: pr.Head.SHA, Base: pr.Base.Ref,
+		Draft: pr.Draft, State: pr.State, Merged: pr.Merged || pr.MergedAt != nil, Association: pr.Association, Labels: names(pr.Labels), HeadSHA: pr.Head.SHA, Base: pr.Base.Ref,
 		Additions: pr.Additions, Deletions: pr.Deletions}, nil
 }
 

@@ -413,6 +413,32 @@ func (s *Store) ItemHasActiveRun(workspaceID int64, kind string, item int) (bool
 	return n > 0, err
 }
 
+// ActiveRunRef identifies an active workflow run on an item.
+type ActiveRunRef struct {
+	ID        int64
+	EventNode string
+}
+
+// ActiveItemRuns returns non-dry-run workflow runs on item that are currently running or queued.
+func (s *Store) ActiveItemRuns(workspaceID int64, kind string, item int) ([]ActiveRunRef, error) {
+	rows, err := s.db.Query(`SELECT id, event_node FROM workflow_runs
+		WHERE workspace_id = ? AND kind = ? AND item = ? AND dry_run = 0 AND status IN ('running', 'queued')
+		ORDER BY id`, workspaceID, kind, item)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ActiveRunRef
+	for rows.Next() {
+		var r ActiveRunRef
+		if err := rows.Scan(&r.ID, &r.EventNode); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // NodeLoggedMarker reports whether poll_log already has an entry for (workspace, item, node)
 // containing marker (used to fire code_not_changed at most once per HeadSHA).
 func (s *Store) NodeLoggedMarker(workspaceID int64, number int, node, marker string) bool {
