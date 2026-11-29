@@ -147,9 +147,11 @@ func (it *item) values(ws *store.Workspace) map[string]string {
 			files = append(files, fmt.Sprintf("%s (%s, +%d -%d)", f.Path, f.Status, f.Additions, f.Deletions))
 		}
 		v["pr"], v["pr:number"], v["pr:title"], v["pr:body"], v["pr:author"] = it.url, n, it.title, it.body, it.author
+		v["pr:labels"] = strings.Join(it.labels, ", ")
 		v["pr:diff"], v["pr:files"] = diff, strings.Join(files, "\n")
 	} else {
 		v["issue"], v["issue:number"], v["issue:title"], v["issue:body"], v["issue:author"] = it.url, n, it.title, it.body, it.author
+		v["issue:labels"] = strings.Join(it.labels, ", ")
 	}
 	return v
 }
@@ -912,6 +914,19 @@ func (s *Server) writeResult(rs *runState, n workflow.Node, o stepOutcome) {
 		if reason := o.tags[".reason"]; reason != "" {
 			text += ": " + reason
 		}
+	case workflow.Classify:
+		c, err := workflow.SettingsOf(n, workflow.DefaultClassify(kind))
+		if err != nil || !c.WritesToCase() || o.port == "" {
+			return
+		}
+		sel := o.tags[".selected"]
+		if sel == "" {
+			sel = "(none)"
+		}
+		text = "## " + name + "\n\nSelected: " + sel
+		if rep := o.tags[".report"]; rep != "" {
+			text += "\n\n" + rep
+		}
 	default:
 		return
 	}
@@ -994,7 +1009,8 @@ func (s *Server) runStep(rs *runState, n workflow.Node, sources []source, tags, 
 		}
 	}
 	// A [[tag]] in a template becomes a link to a page that keeps the tag's value as it is now.
-	s.fillLinks(s.runLinks(rs), s.nodeTemplates(n, kind), values)
+	nodeTmpls := s.nodeTemplates(n, kind)
+	s.fillLinks(s.runLinks(rs), nodeTmpls, values)
 	limit := 4 * time.Hour
 	switch n.Type {
 	case workflow.Approval:
@@ -1006,6 +1022,14 @@ func (s *Server) runStep(rs *runState, n workflow.Node, sources []source, tags, 
 	}
 	ctx, cancel := context.WithTimeout(rs.context(), limit)
 	defer cancel()
+	if values["repo:labels"] == "" {
+		for _, tmpl := range nodeTmpls {
+			if strings.Contains(tmpl, "{repo:labels}") {
+				values["repo:labels"] = s.repoLabelsText(ctx, rs.ws)
+				break
+			}
+		}
+	}
 	switch n.Type {
 	case workflow.Decision:
 		d, err := workflow.DecisionSettingsOf(n, kind)
@@ -1130,6 +1154,28 @@ func (s *Server) runStep(rs *runState, n workflow.Node, sources []source, tags, 
 			return stepOutcome{err: err}
 		}
 		return s.openPRStep(ctx, rs, n, op, values)
+	case workflow.Classify:
+		c, err := workflow.SettingsOf(n, workflow.DefaultClassify(kind))
+		if err == nil {
+			err = c.Check()
+		}
+		if err != nil {
+			return stepOutcome{err: err}
+		}
+		res, err := s.classify(ctx, rs.ws, c, values)
+		if err != nil {
+			return stepOutcome{err: err, transient: isTransientClassifyErr(err)}
+		}
+		return classifyOutcome(res)
+	case workflow.ApplyLabels:
+		al, err := workflow.SettingsOf(n, workflow.DefaultApplyLabels())
+		if err == nil {
+			err = al.Check()
+		}
+		if err != nil {
+			return stepOutcome{err: err}
+		}
+		return s.applyLabelsStep(ctx, rs, al, values)
 	}
 	return stepOutcome{err: fmt.Errorf("a %s block cannot run yet", n.Type)}
 }

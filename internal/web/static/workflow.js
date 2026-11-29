@@ -590,4 +590,33 @@
     var msg = e.target && e.target.getAttribute && e.target.getAttribute('data-confirm');
     if (msg && !window.confirm(msg)) { e.preventDefault(); }
   });
+  modal.addEventListener('click', function (e) {
+    var btn = e.target && e.target.closest && e.target.closest('[data-populate-labels]');
+    if (!btn) { return; }
+    var url = btn.getAttribute('data-populate-labels');
+    var form = btn.closest('form');
+    var ta = form && form.querySelector('textarea[name=questions]');
+    var st = form && form.querySelector('[data-populate-status]');
+    if (!url || !ta) { return; }
+    btn.disabled = true;
+    if (st) { st.textContent = 'Fetching repository labels from GitHub…'; }
+    fetch(url, { headers: { 'Accept': 'application/json' } })
+      .then(function (resp) { return resp.json().then(function (j) { return { ok: resp.ok, body: j }; }); })
+      .then(function (res) {
+        if (!res.ok || res.body.error) {
+          if (st) { st.textContent = 'Could not load labels: ' + (res.body.error || 'GitHub request failed'); }
+          return;
+        }
+        if (!res.body.spec) {
+          if (st) { st.textContent = 'This repository has no labels defined on GitHub.'; }
+          return;
+        }
+        ta.value = res.body.spec;
+        if (st) { st.textContent = 'Populated ' + res.body.count + ' repository labels. Edit descriptions or group rules as needed, then Save.'; }
+      })
+      .catch(function () {
+        if (st) { st.textContent = 'Could not reach Autobot to fetch repository labels.'; }
+      })
+      .finally(function () { btn.disabled = false; });
+  });
 })();

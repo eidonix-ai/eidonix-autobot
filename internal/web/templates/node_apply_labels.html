@@ -1,0 +1,20 @@
+{{define "content"}}
+<div class="modal-head"><h2>{{.Type.Label}}</h2><button class="close" type="button" data-close aria-label="Close">✕</button></div>
+{{with .Error}}<p class="error">{{.}}</p>{{end}}
+<form method="post" action="{{.Action}}" class="stack wide node-form step-form">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="version" value="">
+  <label>Name <input name="name" value="{{.Name}}" maxlength="60" required autocomplete="off"></label>
+  {{template "tagline" .}}
+  <p class="hint">Applies and removes GitHub labels on the pull request or issue, preserving any unrelated maintainer labels. Pair with a <strong>Classify</strong> block (<code>{classify.selected}</code> / <code>{classify.remove}</code>) or static label names.</p>
+  <label>Labels to add (comma or newline separated)
+    <textarea name="add" rows="3" class="code" spellcheck="false">{{.S.Add}}</textarea></label>
+  <label>Labels to remove (optional, comma or newline separated)
+    <textarea name="remove" rows="2" class="code" spellcheck="false">{{.S.Remove}}</textarea></label>
+  <label>Replace existing labels with prefixes (optional, comma separated)
+    <input name="replace_prefixes" value="{{.S.ReplacePrefixes}}" placeholder="e.g. triage:, priority:" maxlength="400" autocomplete="off"></label>
+  {{template "tags" .}}
+  <label class="check"><input type="checkbox" name="trial"{{if .S.Trial}} checked{{end}}> Trial run <span class="info" tabindex="0" data-tip="Logs the exact +add / -remove diff without mutating labels on GitHub.">ⓘ</span></label>
+  <div class="row"><button>Save</button><button type="button" class="secondary" data-close>Cancel</button></div>
+</form>
+{{end}}

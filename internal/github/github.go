@@ -615,7 +615,7 @@ func (c *Client) Tree(ctx context.Context, token, name, ref string) ([]string, e
 	return out, nil
 }
 
-// send calls the API with a JSON body (a POST or a PATCH) as token, and decodes a 2xx answer into out.
+// send calls the API with an optional JSON body (POST, PATCH, or DELETE) as token, and decodes a 2xx answer into out.
 func (c *Client) send(ctx context.Context, method, token, path string, body, out any) error {
 	base, hc := c.BaseURL, c.HTTP
 	if base == "" {
@@ -624,15 +624,21 @@ func (c *Client) send(ctx context.Context, method, token, path string, body, out
 	if hc == nil {
 		hc = defaultHTTP
 	}
-	b, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, method, base+path, bytes.NewReader(b))
+	var r io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, r)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("User-Agent", "autobot")
-	req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := hc.Do(req)
 	if err != nil {

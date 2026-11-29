@@ -76,6 +76,9 @@ type GitHub interface {
 	Item(ctx context.Context, token, name string, number int) (*github.Item, error)
 	Comment(ctx context.Context, token, name string, number int, body string) (int64, string, error)
 	CreatePullRequest(ctx context.Context, token, name, title, body, head, base string, draft bool) (int, string, error)
+	RepoLabels(ctx context.Context, token, name string) ([]github.RepoLabel, error)
+	AddLabels(ctx context.Context, token, name string, number int, labels []string) error
+	RemoveLabel(ctx context.Context, token, name string, number int, label string) error
 	PullRequestFiles(ctx context.Context, token, name string, number int) ([]github.ChangedFile, error)
 	Compare(ctx context.Context, token, name, base, head string) ([]github.Commit, []github.ChangedFile, error)
 	// What the poller reads to see what changed.
@@ -210,6 +213,7 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/library", s.auth(s.saveLibrarySnapshot))
 	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/library/{id}/load", s.auth(s.loadLibrarySnapshot))
 	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/library/{id}/delete", s.auth(s.deleteLibrarySnapshot))
+	s.mux.Handle("GET /w/{owner}/{repo}/workflows/{kind}/repo-labels", s.auth(s.repoLabelsJSON))
 	s.mux.Handle("GET /w/{owner}/{repo}/workflows/{kind}/nodes/{node}", s.auth(s.nodeSettings))
 	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/nodes/{node}", s.auth(s.saveNodeSettings))
 	s.mux.Handle("GET /w/{owner}/{repo}/workflows/{kind}/nodes/{node}/test", s.auth(s.testForm))

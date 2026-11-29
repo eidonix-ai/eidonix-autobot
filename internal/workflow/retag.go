@@ -126,6 +126,20 @@ func Retag(n Node, kind, old, new string) (Node, bool) {
 		}
 		fix(&s.Title, &s.Body, &s.Branch)
 		settings = s
+	case Classify:
+		s, err := SettingsOf(n, DefaultClassify(kind))
+		if err != nil {
+			return n, false
+		}
+		fix(&s.Context)
+		settings = s
+	case ApplyLabels:
+		s, err := SettingsOf(n, DefaultApplyLabels())
+		if err != nil {
+			return n, false
+		}
+		fix(&s.Add, &s.Remove)
+		settings = s
 	default:
 		return n, false
 	}

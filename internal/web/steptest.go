@@ -47,6 +47,18 @@ func (srv *Server) stepTemplates(n workflow.Node, kind string) (any, []string, e
 			err = s.Check(kind)
 		}
 		return s, s.Templates(), err
+	case workflow.Classify:
+		s, err := workflow.SettingsOf(n, workflow.DefaultClassify(kind))
+		if err == nil {
+			err = s.Check()
+		}
+		return s, []string{s.Context}, err
+	case workflow.ApplyLabels:
+		s, err := workflow.SettingsOf(n, workflow.DefaultApplyLabels())
+		if err == nil {
+			err = s.Check()
+		}
+		return s, []string{s.Add, s.Remove}, err
 	case workflow.CaseEntry:
 		s, err := workflow.CaseEntrySettingsOf(n)
 		if err == nil {
@@ -182,6 +194,31 @@ func (s *Server) runTest(w http.ResponseWriter, r *http.Request) {
 			data["Error"] = err.Error()
 		}
 		data["Answer"] = answer
+	case workflow.ClassifySettings:
+		res, err := s.classify(r.Context(), ws, st, values)
+		if err != nil {
+			data["Error"] = err.Error()
+		} else {
+			data["Where"] = res.Summary
+			data["Preview"] = res.Report
+		}
+	case workflow.ApplyLabelsSettings:
+		add := workflow.ParseLabelList(workflow.Render(st.Add, values))
+		rem := workflow.ParseLabelList(workflow.Render(st.Remove, values))
+		cur := workflow.ParseLabelList(values["pr:labels"] + "," + values["issue:labels"])
+		toAdd, toRemove := workflow.ComputeLabelDiff(cur, add, rem, workflow.ParseLabelList(st.ReplacePrefixes))
+		var parts []string
+		for _, l := range toAdd {
+			parts = append(parts, "+"+l)
+		}
+		for _, l := range toRemove {
+			parts = append(parts, "-"+l)
+		}
+		preview := "No label changes"
+		if len(parts) > 0 {
+			preview = strings.Join(parts, ", ")
+		}
+		data["Where"], data["Preview"] = "Would update labels", preview
 	case workflow.AgentSettings:
 		// A test is a conversation of its own, never a continuation; a block that continues another's
 		// has that block's model.

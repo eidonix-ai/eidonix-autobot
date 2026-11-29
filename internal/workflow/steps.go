@@ -546,13 +546,15 @@ var DecisionParts = []Tag{
 	{"reason", "the description given to the chosen choice", false},
 }
 
-// partsOf are the parts of the output of a block of type typ: none for any but an Agent or a Decision.
+// partsOf are the parts of the output of a block of type typ.
 func partsOf(typ string) []Tag {
 	switch typ {
 	case Agent:
 		return OutputParts
 	case Decision:
 		return DecisionParts
+	case Classify:
+		return ClassifyParts
 	}
 	return nil
 }
@@ -563,6 +565,7 @@ func isPart(parts []Tag, name string) bool {
 
 var commonTags = []Tag{
 	{"repo", "the repository, owner/name", true},
+	{"repo:labels", "the repository's available GitHub labels and descriptions", true},
 	{"repo:opt_out", "the opt-out tag: what the item's author or a maintainer writes to stop Autobot (a workspace setting)", true},
 	{"charter", "the project charter (kept in Autobot)", true},
 	{"machines", "the workspace's test machines as they are now: state, GPUs, models, notes", true},
@@ -589,6 +592,7 @@ var prTags = []Tag{
 	{"pr:title", "its title", true},
 	{"pr:body", "its description", true},
 	{"pr:author", "its author", true},
+	{"pr:labels", "its current GitHub labels, comma-separated", true},
 	{"pr:diff", "its diff", true},
 	{"pr:files", "the files it changes", true},
 	{"pr:packet", "its orientation packet: a map of where to look, computed by Autobot from its own copies (for Agent blocks)", true},
@@ -604,6 +608,7 @@ var issueTags = []Tag{
 	{"issue:title", "its title", true},
 	{"issue:body", "its description", true},
 	{"issue:author", "its author", true},
+	{"issue:labels", "its current GitHub labels, comma-separated", true},
 	{"issue:packet", "its orientation packet: a map of where to look, computed by Autobot from its own copies (for Agent blocks)", true},
 	{"issue:case_file", "its case file so far", true},
 }
@@ -888,6 +893,8 @@ func OutputTagList(outputs OutputSet) []Tag {
 			about = "its summary, report and notes"
 		case Decision:
 			about = "the choice"
+		case Classify:
+			about = "the selected items, comma-separated"
 		}
 		list = append(list, Tag{name, about, false})
 		for _, p := range partsOf(outputs[name]) {
@@ -1018,8 +1025,11 @@ func (sc tagScope) checkTag(tag, written string) error {
 			return fmt.Errorf("%s is not a tag here: only an Agent's or a Decision's output has parts; this one is one value, written {%s}", written, parent)
 		case !isPart(parts, part):
 			article, names := "an Agent's", make([]string, len(parts))
-			if typ == Decision {
+			switch typ {
+			case Decision:
 				article = "a Decision's"
+			case Classify:
+				article = "a Classify block's"
 			}
 			for i, p := range parts {
 				names[i] = p.Name
@@ -1080,6 +1090,18 @@ func stepWhat(n Node, kind string, models func(ModelRef) string) string {
 			q = string([]rune(q)[:59]) + "…"
 		}
 		return q
+	case Classify:
+		s, err := SettingsOf(n, DefaultClassify(kind))
+		if err != nil {
+			return "Choose a model"
+		}
+		return s.Summary(models)
+	case ApplyLabels:
+		s, err := SettingsOf(n, DefaultApplyLabels())
+		if err != nil {
+			return ""
+		}
+		return s.Summary()
 	case Post:
 		s, err := SettingsOf(n, DefaultPostFor(kind))
 		if err != nil {

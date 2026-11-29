@@ -166,6 +166,14 @@ func (s *Server) nodeTemplates(n workflow.Node, kind string) []string {
 		if d, err := workflow.DecisionSettingsOf(n, kind); err == nil {
 			return d.Templates()
 		}
+	case workflow.Classify:
+		if c, err := workflow.SettingsOf(n, workflow.DefaultClassify(kind)); err == nil {
+			return []string{c.Context}
+		}
+	case workflow.ApplyLabels:
+		if al, err := workflow.SettingsOf(n, workflow.DefaultApplyLabels()); err == nil {
+			return []string{al.Add, al.Remove}
+		}
 	case workflow.CaseEntry:
 		if c, err := workflow.CaseEntrySettingsOf(n); err == nil {
 			return []string{c.Entry}
@@ -578,6 +586,7 @@ func swapItemTags(s, fromKind, toKind string) string {
 			"{pr:title}", "{issue:title}",
 			"{pr:body}", "{issue:body}",
 			"{pr:author}", "{issue:author}",
+			"{pr:labels}", "{issue:labels}",
 			"{pr:packet}", "{issue:packet}",
 			"{pr:case_file}", "{issue:case_file}",
 		}
@@ -589,6 +598,7 @@ func swapItemTags(s, fromKind, toKind string) string {
 			"{issue:title}", "{pr:title}",
 			"{issue:body}", "{pr:body}",
 			"{issue:author}", "{pr:author}",
+			"{issue:labels}", "{pr:labels}",
 			"{issue:packet}", "{pr:packet}",
 			"{issue:case_file}", "{pr:case_file}",
 		}
@@ -700,6 +710,23 @@ func adaptCopiedNode(src workflow.Node, fromKind, toKind string) (workflow.Node,
 		op.Body = swap(op.Body)
 		op.Branch = swap(op.Branch)
 		out.Settings, err = json.Marshal(op)
+		return out, err
+	case workflow.Classify:
+		c, err := workflow.SettingsOf(src, workflow.DefaultClassify(fromKind))
+		if err != nil {
+			return out, err
+		}
+		c.Context = swap(c.Context)
+		out.Settings, err = json.Marshal(c)
+		return out, err
+	case workflow.ApplyLabels:
+		al, err := workflow.SettingsOf(src, workflow.DefaultApplyLabels())
+		if err != nil {
+			return out, err
+		}
+		al.Add = swap(al.Add)
+		al.Remove = swap(al.Remove)
+		out.Settings, err = json.Marshal(al)
 		return out, err
 	}
 	return out, nil
@@ -890,6 +917,10 @@ func (s *Server) nodeSettings(w http.ResponseWriter, r *http.Request) {
 		settings, err = s.agentSettings(n, kind)
 	case workflow.Decision:
 		settings, err = workflow.DecisionSettingsOf(n, kind)
+	case workflow.Classify:
+		settings, err = workflow.SettingsOf(n, workflow.DefaultClassify(kind))
+	case workflow.ApplyLabels:
+		settings, err = workflow.SettingsOf(n, workflow.DefaultApplyLabels())
 	case workflow.CaseEntry:
 		settings, err = workflow.CaseEntrySettingsOf(n)
 	case workflow.Post:
@@ -973,6 +1004,10 @@ func (s *Server) nodeForm(w http.ResponseWriter, r *http.Request, status int, ws
 		}
 	case workflow.DecisionSettings:
 		page, model = "node_decision.html", st.Model
+	case workflow.ClassifySettings:
+		page, model = "node_classify.html", st.Model
+	case workflow.ApplyLabelsSettings:
+		page = "node_apply_labels.html"
 	case workflow.CaseEntrySettings:
 		page = "node_case.html"
 	case workflow.PostSettings:
@@ -1020,8 +1055,8 @@ func (s *Server) nodeForm(w http.ResponseWriter, r *http.Request, status int, ws
 		}
 	}
 	if page != "node_event.html" {
-		if n.Type == workflow.Agent || n.Type == workflow.Decision {
-			models, err := s.modelOptions(ws, n.Type == workflow.Decision, model)
+		if n.Type == workflow.Agent || n.Type == workflow.Decision || n.Type == workflow.Classify {
+			models, err := s.modelOptions(ws, n.Type == workflow.Decision || n.Type == workflow.Classify, model)
 			if err != nil {
 				s.fail(w, err)
 				return
@@ -1103,6 +1138,21 @@ func (s *Server) saveNodeSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		settings = d
+	case workflow.Classify:
+		c := workflow.ClassifyFromForm(f.Get)
+		c.Model = parseModel(f.Get("model"))
+		if err = c.Check(); err == nil {
+			if err = g.CheckNodeTemplates(kind, n.ID, c.Context); err == nil {
+				err = s.checkModel(ws, c.Model, true)
+			}
+		}
+		settings = c
+	case workflow.ApplyLabels:
+		al := workflow.ApplyLabelsFromForm(f.Get)
+		if err = al.Check(); err == nil {
+			err = g.CheckNodeTemplates(kind, n.ID, al.Add, al.Remove)
+		}
+		settings = al
 	case workflow.CaseEntry:
 		c := workflow.CaseEntryFromForm(f.Get)
 		if err = c.Check(); err == nil {

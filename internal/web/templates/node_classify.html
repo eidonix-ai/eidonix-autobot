@@ -1,0 +1,32 @@
+{{define "content"}}
+<div class="modal-head"><h2>{{.Type.Label}}</h2><button class="close" type="button" data-close aria-label="Close">✕</button></div>
+{{with .Error}}<p class="error">{{.}}</p>{{end}}
+<form method="post" action="{{.Action}}" class="stack wide node-form step-form">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="version" value="">
+  <div class="row">
+    <label>Name <input name="name" value="{{.Name}}" maxlength="60" required autocomplete="off"></label>
+    <label>Decision model
+      <select name="model" required>
+        {{if not .Models}}<option value="">No decision models are assigned</option>{{end}}
+        {{range .Models}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+      </select></label>
+  </div>
+  {{template "tagline" .}}
+  <label>Context <textarea name="context" rows="4" class="code" spellcheck="false">{{.S.Context}}</textarea></label>
+  {{template "tags" .}}
+  <div class="row">
+    <label>Minimum probability (0.05–0.99) <input name="threshold" type="number" step="0.05" min="0.05" max="0.99" value="{{.S.ThresholdText}}" required></label>
+    <div class="wf-pop-end">
+      <button type="button" class="secondary" data-populate-labels="{{.WS.Path}}/workflows/{{.Kind}}/repo-labels">Populate from repo labels</button>
+    </div>
+  </div>
+  <label><span class="lbl">Groups and labels <span class="info" tabindex="0" data-tip="Use [Group] for independent yes/no labels, or add a '? question' line (or [Group | replace=prefix:]) for an exclusive single-choice group. Write one 'name: description' per line.">ⓘ</span></span>
+    <textarea name="questions" rows="12" class="code" spellcheck="false" required>{{.S.Questions}}</textarea></label>
+  <p class="hint" data-populate-status></p>
+  {{if ne .Kind "discord"}}
+  <label class="check"><input type="checkbox" name="case_entry"{{if .S.WritesToCase}} checked{{end}}> Write to the case file <span class="info" tabindex="0" data-tip="Adds this classification's summary to the case file when it finishes.">ⓘ</span></label>
+  {{end}}
+  <div class="row"><button>Save</button><button type="button" class="secondary" data-close>Cancel</button></div>
+</form>
+{{end}}

@@ -103,8 +103,10 @@ var Types = []NodeType{
 	{Type: LFAKickOff, Kind: LFA, Label: "Kick Off", Event: true},
 	{Type: Agent, Label: "Agent"},
 	{Type: Decision, Label: "Decision"},
+	{Type: Classify, Label: "Classify"},
 	{Type: CaseEntry, Label: "Case Entry", OnlyItems: true},
 	{Type: Post, Label: "Post"},
+	{Type: ApplyLabels, Label: "Apply Labels", OnlyItems: true},
 	{Type: Condition, Label: "Condition"},
 	{Type: TestRun, Label: "Test Run", OnlyItems: true},
 	{Type: Approval, Label: "Human Approval", OnlyItems: true},
@@ -278,10 +280,14 @@ func (g Graph) Check(kind string) error {
 			_, err = AgentSettingsOf(n, kind)
 		case Decision:
 			_, err = DecisionSettingsOf(n, kind)
+		case Classify:
+			_, err = SettingsOf(n, DefaultClassify(kind))
 		case CaseEntry:
 			_, err = CaseEntrySettingsOf(n)
 		case Post:
 			_, err = SettingsOf(n, DefaultPostFor(kind))
+		case ApplyLabels:
+			_, err = SettingsOf(n, DefaultApplyLabels())
 		case Condition:
 			_, err = SettingsOf(n, DefaultCondition())
 		case TestRun:

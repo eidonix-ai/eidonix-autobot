@@ -113,6 +113,18 @@ func (fakeGitHub) CreatePullRequest(_ context.Context, _, name, _, _, _, _ strin
 	return 777, fmt.Sprintf("https://github.com/%s/pull/777", name), nil
 }
 
+func (fakeGitHub) RepoLabels(context.Context, string, string) ([]github.RepoLabel, error) {
+	return []github.RepoLabel{
+		{Name: "bug", Description: "Something is broken"},
+		{Name: "triage:review", Description: "Needs implementation review"},
+		{Name: "triage:validation", Description: "Needs validation evidence"},
+		{Name: "area:engram", Description: "Engram subsystem"},
+	}, nil
+}
+
+func (fakeGitHub) AddLabels(context.Context, string, string, int, []string) error { return nil }
+func (fakeGitHub) RemoveLabel(context.Context, string, string, int, string) error { return nil }
+
 func (fakeGitHub) Tree(context.Context, string, string, string) ([]string, error) {
 	return []string{"go.mod", "upload.go"}, nil
 }
