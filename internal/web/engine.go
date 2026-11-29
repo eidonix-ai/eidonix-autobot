@@ -468,6 +468,16 @@ func (s *Server) drive(rs *runState) {
 	if rs.builtIn["loop:attempt"] == "" {
 		rs.builtIn["loop:attempt"] = "1"
 	}
+	if rs.builtIn == nil {
+		rs.builtIn = map[string]string{}
+	}
+	if trig := runTriggerTag(rs.g, rs.run); trig != "" {
+		rs.builtIn["run:trigger"] = trig
+	}
+	if rs.run.Item != 0 && (rs.run.Kind == workflow.PR || rs.run.Kind == workflow.Issue) {
+		round := s.st.CompletedReviewCount(rs.ws.ID, rs.run.Kind, rs.run.Item) + 1
+		rs.builtIn["run:round"] = strconv.Itoa(round)
+	}
 	nodes := map[string]workflow.Node{}
 	incoming := map[string][]workflow.Link{}
 	for _, n := range rs.g.Nodes {
@@ -1110,6 +1120,7 @@ func (s *Server) runStep(rs *runState, n workflow.Node, sources []source, tags, 
 		if err != nil {
 			return stepOutcome{err: err}
 		}
+		s.fillSuperReviewTags(rs, n, p.Message, values)
 		return s.postStep(ctx, rs, n, p, strings.TrimSpace(workflow.Render(p.Message, values)))
 	case workflow.Condition:
 		c, err := workflow.SettingsOf(n, workflow.DefaultCondition())

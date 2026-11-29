@@ -126,8 +126,26 @@ CREATE TABLE workflow_library (
 CREATE INDEX workflow_library_ws_kind ON workflow_library (workspace_id, kind, created_at DESC, id DESC);
 `
 
+// One-time escalation tokens embedded in GitHub review comments so the author or a maintainer can
+// click once (GET confirmation page -> POST) to re-adjudicate a completed local review with the
+// workflow's Super Agent without signing in to Autobot.
+const schemaSuperReviewTokens = `
+CREATE TABLE super_review_tokens (
+	token        TEXT    PRIMARY KEY,
+	workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+	source_run   INTEGER NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+	item         INTEGER NOT NULL,
+	head_sha     TEXT    NOT NULL DEFAULT '',
+	node_id      TEXT    NOT NULL,
+	created_at   INTEGER NOT NULL,
+	used_at      INTEGER NOT NULL DEFAULT 0,
+	new_run      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX super_review_tokens_source ON super_review_tokens (source_run);
+`
+
 // migrations[i] takes the schema from version i to i+1. Append only; never edit a released entry.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens}
 
 const schemaV1 = `
 CREATE TABLE users (

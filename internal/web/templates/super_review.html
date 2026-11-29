@@ -1,0 +1,44 @@
+{{define "super_review"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>{{.Title}} · Eidonix Autobot</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<main>
+<section class="panel narrow">
+  <h1>{{.Heading}}</h1>
+  <p class="muted">{{.Repo}} · <a href="{{.PRURL}}">PR #{{.Item}}</a>{{with .ShortSHA}} · <code>{{.}}</code>{{end}}</p>
+  {{with .Error}}<p class="error">{{.}}</p>{{end}}
+  {{if eq .State "ready"}}
+  <p>Re-adjudicates the existing code review findings for this commit using your chosen model and posts an updated review on GitHub (typically 3–4 minutes; does not re-run discovery). This link is one-time use.</p>
+  <form method="post" action="/r/{{.Token}}" class="stack">
+    <input type="hidden" name="nonce" value="{{.Nonce}}">
+    <label>Model
+      <select name="model">
+        {{range .Models}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+      </select>
+    </label>
+    <div class="row">
+      <button>Run SuperAgent Review</button>
+      <a class="button secondary" href="{{.PRURL}}">Back to PR</a>
+    </div>
+  </form>
+  {{else if eq .State "queued"}}
+  <p class="notice"><strong>Re-review queued</strong>{{with .ChosenModel}} with <code>{{.}}</code>{{end}}. Autobot will post the updated review on <a href="{{.PRURL}}">PR #{{.Item}}</a> once it completes.</p>
+  <p><a class="button secondary" href="{{.PRURL}}">Back to PR #{{.Item}}</a></p>
+  {{else if eq .State "used"}}
+  <p class="notice">A SuperAgent re-review was already requested for this review cycle{{with .ShortSHA}} (<code>{{.}}</code>){{end}}.</p>
+  <p><a class="button secondary" href="{{.PRURL}}">Back to PR #{{.Item}}</a></p>
+  {{else}}
+  <p class="muted">This review escalation link is invalid or has expired.</p>
+  {{end}}
+</section>
+</main>
+</body>
+</html>{{end}}
+{{define "content"}}{{end}}

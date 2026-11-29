@@ -574,6 +574,10 @@ var commonTags = []Tag{
 	{"case:link", "the link to the case file as a page (a private repository's needs its secret)", true},
 	{"run:patch", "unified diff captured from the latest sandboxed Agent step in this run", true},
 	{"run:base_commit", "base commit SHA that {run:patch} applies to", true},
+	{"run:trigger", "what triggered this run: first_ready, activity, backlog, draft, super_review, or the event type", true},
+	{"run:round", "1-based review round for this PR or issue (1 on first review, 2 on re-review, ...)", true},
+	{"run:super_review_url", "one-time public link to re-run the final review on a stronger model (empty on Super Agent or dry runs)", true},
+	{"run:super_review_callout", "markdown callout with the one-time SuperAgent Review link (empty on Super Agent or dry runs)", true},
 	{"loop:attempt", "current attempt number inside a Loop (1 on first pass, 2 on first retry, ...)", true},
 	{"loop:feedback", "feedback passed by a Loop block when jumping back to its target", true},
 }
