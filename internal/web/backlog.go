@@ -256,9 +256,29 @@ func (s *Server) tryBacklogNode(ctx context.Context, ws *store.Workspace, kind s
 		if !s.backlogIdleFor(ws.ID, maxSlots) {
 			return false, nil
 		}
+		if active, err := s.st.ItemHasActiveRun(ws.ID, kind, c.Number); err == nil && active {
+			continue
+		}
+		if kind == workflow.PR && it.pr != nil {
+			if reviewed, err := s.st.HasReviewedHead(ws.ID, c.Number, it.pr.HeadSHA); err == nil && reviewed {
+				continue
+			}
+		}
 		id, err := s.startBacklogWorkflow(ctx, ws, kind, g, evNode, it)
 		if err != nil {
 			return false, err
+		}
+		// Advance pr_ready / pr_activity poll cursors past any already-recorded events for this item
+		// so a same-tick ready/pushes event cannot trigger a duplicate review on the same commit.
+		if pi, perr := s.st.PollItem(ws.ID, c.Number); perr == nil && pi.LastEvent > 0 {
+			for _, node := range g.Nodes {
+				if node.Type == "pr_ready" || node.Type == "pr_activity" || node.Type == "issue_opened" {
+					cur, _, _ := s.st.PollCursor(ws.ID, kind, c.Number, node.ID)
+					if pi.LastEvent > cur {
+						_ = s.st.SetPollCursor(ws.ID, c.Number, node.ID, pi.LastEvent)
+					}
+				}
+			}
 		}
 		log.Printf("backlog (%s %s #%d): started run %d via %s", ws.Name, kind, c.Number, id, workflow.DisplayName(evNode))
 		return true, nil
@@ -310,11 +330,16 @@ func (s *Server) startBacklogWorkflow(ctx context.Context, ws *store.Workspace, 
 	for _, n := range g.Nodes {
 		ids = append(ids, n.ID)
 	}
+	headSHA := ""
+	if kind == workflow.PR && it != nil && it.pr != nil {
+		headSHA = it.pr.HeadSHA
+	}
 	r := store.WorkflowRun{
 		WorkspaceID: ws.ID,
 		Kind:        kind,
 		EventNode:   ev.ID,
 		Item:        it.number,
+		HeadSHA:     headSHA,
 		Graph:       string(graph),
 		Note:        backlogPrefix + "\n" + strings.Join(lines, "\n"),
 	}

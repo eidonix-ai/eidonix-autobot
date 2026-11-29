@@ -361,7 +361,11 @@ func (s *Server) startWorkflowOnPort(ctx context.Context, ws *store.Workspace, k
 		}{EventPort: port})
 		trigData = string(tb)
 	}
-	r := store.WorkflowRun{WorkspaceID: ws.ID, Kind: kind, EventNode: eventNode, Item: number, TriggerData: trigData, DryRun: dry, Graph: string(graph),
+	headSHA := ""
+	if kind == workflow.PR && it != nil && it.pr != nil && ev.Type != "pr_draft" && port != "code_not_changed" {
+		headSHA = it.pr.HeadSHA
+	}
+	r := store.WorkflowRun{WorkspaceID: ws.ID, Kind: kind, EventNode: eventNode, Item: number, HeadSHA: headSHA, TriggerData: trigData, DryRun: dry, Graph: string(graph),
 		Note: head + "\n" + strings.Join(lines, "\n")}
 	id, queued, err := s.admit(r, ids, by)
 	if err != nil {

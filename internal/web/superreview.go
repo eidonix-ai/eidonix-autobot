@@ -509,6 +509,7 @@ func (s *Server) launchSuperReview(ctx context.Context, ws *store.Workspace, src
 		Kind:        src.Kind,
 		EventNode:   src.EventNode,
 		Item:        src.Item,
+		HeadSHA:     src.HeadSHA,
 		TriggerData: string(trigJSON),
 		DryRun:      false,
 		Graph:       string(rawGraph),

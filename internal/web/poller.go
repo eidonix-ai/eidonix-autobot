@@ -704,16 +704,30 @@ func (pw *pollWS) decideItem(ctx context.Context, kind string, n workflow.Node, 
 			if shortSHA != "" {
 				why += " [" + marker + "]"
 			}
-			return pw.startPort(ctx, kind, n, number, port, why, done)
+			return pw.startPort(ctx, kind, n, number, port, why, it.LastEvent, done)
 		}
-		return pw.startPort(ctx, kind, n, number, port, res.Why, done)
+		// Avoid duplicate reviews of the exact same PR commit:
+		// 1) pr_ready racing with pr_backlog (or a prior pr_ready on the same head SHA),
+		// 2) pr_activity waking up 90 minutes after a same-tick ready+pushes pair when no new commit landed.
+		if kind == workflow.PR && it.HeadSHA != "" && (n.Type == "pr_ready" || (n.Type == "pr_activity" && res.Why == "new activity: pushes")) {
+			reviewed, rerr := st.HasReviewedHead(pw.ws.ID, number, it.HeadSHA)
+			if rerr != nil {
+				return rerr
+			}
+			if reviewed {
+				shortSHA := it.HeadSHA[:min(7, len(it.HeadSHA))]
+				pw.log(kind, number, n.ID, "Skipped: commit "+shortSHA+" already reviewed", 0)
+				return done()
+			}
+		}
+		return pw.startPort(ctx, kind, n, number, port, res.Why, it.LastEvent, done)
 	}
 	return nil
 }
 
 // startPort starts a run on a specific output port of an event node, unless this node is still
 // running on the item or the round's limit is used up; those wait for the next round with nothing lost.
-func (pw *pollWS) startPort(ctx context.Context, kind string, n workflow.Node, number int, port, why string, done func() error) error {
+func (pw *pollWS) startPort(ctx context.Context, kind string, n workflow.Node, number int, port, why string, lastEvent int64, done func() error) error {
 	running, err := pw.s.st.WorkflowRunning(pw.ws.ID, kind, n.ID, number)
 	if err != nil || running || pw.starts >= maxStarts {
 		return err
@@ -735,6 +749,18 @@ func (pw *pollWS) startPort(ctx context.Context, kind string, n workflow.Node, n
 		return nil
 	}
 	pw.starts++
+	// When pr_ready starts a review, advance pr_activity's cursor past any co-occurring pushes event
+	// from the same poll tick so it does not schedule a ghost re-review after the quiet period.
+	if kind == workflow.PR && n.Type == "pr_ready" && lastEvent > 0 {
+		for _, other := range pw.nodes[workflow.PR] {
+			if other.Type == "pr_activity" {
+				cur, _, _ := pw.s.st.PollCursor(pw.ws.ID, kind, number, other.ID)
+				if lastEvent > cur {
+					_ = pw.s.st.SetPollCursor(pw.ws.ID, number, other.ID, lastEvent)
+				}
+			}
+		}
+	}
 	pw.log(kind, number, n.ID, "Started: "+why, id)
 	return done()
 }

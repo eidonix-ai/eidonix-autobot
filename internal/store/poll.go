@@ -413,6 +413,20 @@ func (s *Store) ItemHasActiveRun(workspaceID int64, kind string, item int) (bool
 	return n > 0, err
 }
 
+// HasReviewedHead reports whether a non-dry-run PR review workflow (excluding draft-only runs,
+// which leave head_sha empty) has already queued, started, or completed on item at headSHA.
+func (s *Store) HasReviewedHead(workspaceID int64, item int, headSHA string) (bool, error) {
+	if headSHA == "" {
+		return false, nil
+	}
+	var n int
+	err := s.db.QueryRow(`SELECT count(*) FROM workflow_runs
+		WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0
+		  AND head_sha = ? AND status IN ('queued', 'running', 'done')`,
+		workspaceID, item, headSHA).Scan(&n)
+	return n > 0, err
+}
+
 // ActiveRunRef identifies an active workflow run on an item.
 type ActiveRunRef struct {
 	ID        int64

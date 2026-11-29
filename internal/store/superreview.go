@@ -98,9 +98,9 @@ func (s *Store) StartClonedWorkflowRun(r WorkflowRun, steps map[string]WorkflowS
 		return 0, err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`INSERT INTO workflow_runs (workspace_id, kind, event_node, item, trigger_data, dry_run, graph, status, note, started_by, started_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-		r.WorkspaceID, r.Kind, r.EventNode, r.Item, r.TriggerData, r.DryRun, r.Graph, r.Status, r.Note, now())
+	res, err := tx.Exec(`INSERT INTO workflow_runs (workspace_id, kind, event_node, item, head_sha, trigger_data, dry_run, graph, status, note, started_by, started_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+		r.WorkspaceID, r.Kind, r.EventNode, r.Item, r.HeadSHA, r.TriggerData, r.DryRun, r.Graph, r.Status, r.Note, now())
 	if err != nil {
 		return 0, err
 	}

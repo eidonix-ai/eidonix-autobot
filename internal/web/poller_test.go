@@ -946,3 +946,69 @@ func TestPollerStopsActiveRunsOnMergeAndClose(t *testing.T) {
 		}
 	}
 }
+
+func TestPollerDeduplicatesSameHeadAcrossReadyPushesAndBacklog(t *testing.T) {
+	p := newPollEnv(t)
+	// Graph has both pr_ready ("evready") and pr_activity ("evact", activity=["pushes"], quiet=90).
+	evReadyCfg, _ := json.Marshal(workflow.EventSettings{Mode: "always", Authors: "all", OverLimit: "skip", WaitCI: "no"})
+	evActCfg, _ := json.Marshal(workflow.EventSettings{Mode: "always", Activity: []string{"pushes"}, QuietMinutes: 90, CaseExists: true, Authors: "all", OverLimit: "skip", WaitCI: "no"})
+	g := workflow.Graph{
+		Nodes: []workflow.Node{
+			{ID: "evready", Type: "pr_ready", Settings: evReadyCfg},
+			{ID: "evact", Type: "pr_activity", Settings: evActCfg},
+			{ID: "ce", Type: workflow.CaseEntry, Name: "Note", Settings: mustJSON(workflow.CaseEntrySettings{Entry: "Reviewed {pr:head_sha}"})},
+		},
+		Links: []workflow.Link{
+			{From: "evready", Out: "out", To: "ce", In: "in"},
+			{From: "evact", Out: "out", To: "ce", In: "in"},
+		},
+	}
+	raw, _ := json.Marshal(g)
+	if _, err := p.st.SaveWorkflow(p.ws.ID, workflow.PR, 0, string(raw), p.admin); err != nil {
+		t.Fatal(err)
+	}
+	// PR #20 starts as draft before going live.
+	p.addPR(20, true)
+	p.goLive(workflow.PR)
+
+	// 1. Same-tick draft->ready + push to sha20b: only pr_ready should run; pr_activity must NOT
+	// fire a ghost re-review 95 minutes later on sha20b.
+	p.editPR(20, func(l *github.Listed) {
+		l.Draft = false
+		l.HeadSHA = "sha20b0000000"
+	})
+	p.round()
+	p.wantRuns(20)
+
+	p.clk = p.clk.Add(95 * time.Minute)
+	p.round()
+	p.wantRuns(20) // no duplicate review on sha20b!
+
+	// 2. A genuine new push to sha20c DOES trigger pr_activity after the 90m quiet period.
+	p.editPR(20, func(l *github.Listed) {
+		l.HeadSHA = "sha20c0000000"
+	})
+	p.round()
+	p.wantRuns(20)
+	p.clk = p.clk.Add(95 * time.Minute)
+	p.round()
+	p.wantRuns(20, 20)
+
+	// 3. Backlog vs pr_ready race: if a non-draft backlog run already started on PR #21's head SHA,
+	// pr_ready seeing #21 as newly ready on the same SHA must skip instead of launching a duplicate.
+	if _, err := p.st.StartWorkflowRun(store.WorkflowRun{
+		WorkspaceID: p.ws.ID,
+		Kind:        workflow.PR,
+		EventNode:   "evbacklog",
+		Item:        21,
+		HeadSHA:     "sha21a0000000",
+		Graph:       `{"nodes":[{"id":"evbacklog","type":"pr_backlog"}]}`,
+		Status:      "done",
+	}, []string{"evbacklog"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	p.addPR(21, false)
+	p.editPR(21, func(l *github.Listed) { l.HeadSHA = "sha21a0000000" })
+	p.round()
+	p.wantRuns(20, 20, 21) // only the seeded backlog run + 2 runs on #20; NO duplicate pr_ready on #21!
+}
