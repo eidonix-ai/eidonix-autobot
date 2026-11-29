@@ -273,3 +273,16 @@ func TestTransientErrorClassification(t *testing.T) {
 		t.Errorf("canceled context must not be transient, got %v", err)
 	}
 }
+
+func TestForbiddenMessagePreserved(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte(`{"message":"Classic PAT lifetime exceeds enterprise maximum of 366 days"}`))
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL}
+	err := c.AddLabels(context.Background(), "tok", "o/r", 1, []string{"bug"})
+	if err == nil || !strings.Contains(err.Error(), "366 days") {
+		t.Fatalf("want GitHub 403 message preserved, got: %v", err)
+	}
+}

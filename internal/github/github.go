@@ -660,7 +660,12 @@ func (c *Client) send(ctx context.Context, method, token, path string, body, out
 		resp.StatusCode == http.StatusForbidden && resp.Header.Get("X-RateLimit-Remaining") == "0":
 		return transient(errors.New("GitHub is limiting how often we can ask; try again in a few minutes"))
 	case resp.StatusCode == http.StatusForbidden:
-		return errors.New("GitHub refused: the token may not write comments on this repository (it needs Issues and Pull requests: read and write)")
+		var msg struct{ Message string }
+		json.Unmarshal(data, &msg)
+		if m := strings.TrimSpace(msg.Message); m != "" {
+			return fmt.Errorf("GitHub refused (403): %s", m)
+		}
+		return errors.New("GitHub refused (403): the token lacks permission for this action on this repository")
 	}
 	var msg struct{ Message string }
 	json.Unmarshal(data, &msg)
