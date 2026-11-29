@@ -266,9 +266,12 @@ func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	maint := s.st.MaintenanceMode(ws.ID)
+	live := s.liveJobSummary(ws.ID)
 	s.render(w, r, http.StatusOK, "workspace.html", map[string]any{
 		"Title": ws.Name, "WS": ws, "Charter": charter, "Members": members, "Events": events, "Machines": machines,
 		"Available": available, "Cases": cases, "CaseCount": caseCount, "Res": summarize(machines),
+		"Maintenance": maint, "LiveJobs": live,
 		"ChatModels": countKind(available, false), "DecisionModels": countKind(available, true), "Search": searchers})
 }
 

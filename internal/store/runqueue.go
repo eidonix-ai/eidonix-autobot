@@ -17,6 +17,48 @@ const (
 
 func maxRunsKey(workspaceID int64) string { return "max_runs/" + strconv.FormatInt(workspaceID, 10) }
 
+func maintenanceKey(workspaceID int64) string {
+	return "maintenance_mode/" + strconv.FormatInt(workspaceID, 10)
+}
+
+// MaintenanceMode reports whether the workspace's queue is paused for maintenance: in-flight runs
+// continue and may resume after approvals, while newly admitted runs stay queued.
+func (s *Store) MaintenanceMode(workspaceID int64) bool {
+	v, err := s.Setting(maintenanceKey(workspaceID))
+	return err == nil && v == "1"
+}
+
+// SetMaintenanceMode toggles maintenance mode for ws and records a history event.
+func (s *Store) SetMaintenanceMode(ws *Workspace, on bool, actor *User) error {
+	if on == s.MaintenanceMode(ws.ID) {
+		return nil
+	}
+	val := "0"
+	verb := "turned maintenance mode off"
+	if on {
+		val = "1"
+		verb = "turned maintenance mode on"
+	}
+	if err := s.SetSetting(maintenanceKey(ws.ID), val); err != nil {
+		return err
+	}
+	return addEvent(s.db, ws.ID, actor, verb)
+}
+
+// QueuedRunCount returns how many workflow runs of workspaceID are currently queued.
+func (s *Store) QueuedRunCount(workspaceID int64) int {
+	var n int
+	_ = s.db.QueryRow(`SELECT count(*) FROM workflow_runs WHERE workspace_id = ? AND status = 'queued'`, workspaceID).Scan(&n)
+	return n
+}
+
+// ActiveTestRunCount returns how many machine test runs of workspaceID are queued or running.
+func (s *Store) ActiveTestRunCount(workspaceID int64) int {
+	var n int
+	_ = s.db.QueryRow(`SELECT count(*) FROM test_runs WHERE workspace_id = ? AND state IN ('queued', 'running')`, workspaceID).Scan(&n)
+	return n
+}
+
 // MaxRuns is how many workflow runs of a workspace may go at once.
 func (s *Store) MaxRuns(workspaceID int64) int {
 	v, err := s.Setting(maxRunsKey(workspaceID))

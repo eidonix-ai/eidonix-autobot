@@ -143,6 +143,9 @@ func (s *Server) backlogRound(ctx context.Context) {
 // cooling down on transient retry backoff), no runs waiting to reclaim a slot after an approval,
 // and fewer than min(maxSlots, workspace MaxRuns) active PR/Issue runs.
 func (s *Server) backlogIdleFor(wsID int64, maxSlots int) bool {
+	if s.st.MaintenanceMode(wsID) {
+		return false
+	}
 	if hasQueued, err := s.st.HasQueuedRunsFor(wsID, false); err != nil || hasQueued {
 		return false
 	}

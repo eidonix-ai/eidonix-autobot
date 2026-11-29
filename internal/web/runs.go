@@ -292,7 +292,10 @@ func (s *Server) runsPage(w http.ResponseWriter, r *http.Request) {
 		running = running || t.Status == "running"
 		trows = append(trows, row)
 	}
+	maint := s.st.MaintenanceMode(ws.ID)
+	live := s.liveJobSummary(ws.ID)
 	s.render(w, r, http.StatusOK, "runs.html", map[string]any{"Title": "Runs · " + ws.Name, "WS": ws, "Rows": rows, "Tests": trows,
-		"Running": running, "Recent": recentRuns, "Wide": true,
+		"Running": running || maint || live.Active() > 0, "Recent": recentRuns, "Wide": true,
+		"Maintenance": maint, "LiveJobs": live,
 		"Q": q, "Show": show, "Sort": order, "Filtered": q != "" || (show != "" && show != "all") || order != ""})
 }

@@ -1,9 +1,27 @@
+{{define "head"}}{{if .Maintenance}}<script src="/static/live.js"></script>{{end}}{{end}}
 {{define "content"}}
 <p class="crumbs"><a href="/">Workspaces</a> /</p>
 <div class="titlebar">
   <h1>{{.WS.Name}}</h1>
-  <a class="button secondary" href="{{.WS.Path}}/settings">Settings</a>
+  <div class="maint-actions">
+    <form method="post" action="{{.WS.Path}}/maintenance">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <input type="hidden" name="from" value="{{.WS.Path}}">
+      <input type="hidden" name="maintenance" value="{{if .Maintenance}}off{{else}}on{{end}}">
+      <button class="{{if .Maintenance}}danger{{else}}secondary{{end}}">{{if .Maintenance}}Exit maintenance mode{{else}}Maintenance mode{{end}}</button>
+    </form>
+    <a class="button secondary" href="{{.WS.Path}}/settings">Settings</a>
+  </div>
 </div>
+{{if .Maintenance}}
+<div id="workspace-maintenance-banner" data-live>
+  {{if gt .LiveJobs.Active 0}}
+  <p class="warn"><strong>Maintenance mode is on — {{.LiveJobs.Active}} active job{{if ne .LiveJobs.Active 1}}s{{end}} still running</strong>{{if gt .LiveJobs.Queued 0}} ({{.LiveJobs.Queued}} queued){{end}}. In-flight work will finish; new runs are queued.</p>
+  {{else}}
+  <p class="notice"><strong>Maintenance mode is on — 0 active jobs (safe to deploy).</strong>{{if gt .LiveJobs.Queued 0}} {{.LiveJobs.Queued}} run{{if ne .LiveJobs.Queued 1}}s{{end}} queued.{{end}}</p>
+  {{end}}
+</div>
+{{end}}
 <p class="muted"><a href="{{.WS.GitHubURL}}">github.com/{{.WS.Name}}</a></p>
 
 <div class="grid">

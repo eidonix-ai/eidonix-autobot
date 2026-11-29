@@ -10,6 +10,8 @@
   --error: #9b1c1c;
   --notice-bg: #e8f3ec;
   --notice: #1e5b34;
+  --warn-bg: #fef6e4;
+  --warn: #7c4a03;
   --code-bg: #eef1f4;
   --brand: #000;
   color-scheme: light;
@@ -27,6 +29,8 @@
     --error: #ffb4ab;
     --notice-bg: #16301f;
     --notice: #a8e0b9;
+    --warn-bg: #33250c;
+    --warn: #f8d27a;
     --code-bg: #20262e;
     --brand: #fff;
     color-scheme: dark;
@@ -69,9 +73,12 @@ main { max-width: 64rem; margin: 0 auto; padding: 1.25rem 1.25rem 3rem; }
 .muted, .hint { color: var(--muted); }
 .hint { font-size: 0.88rem; }
 .crumbs { margin: 0; color: var(--muted); font-size: 0.9rem; }
-.error, .notice { padding: 0.7rem 1rem; border-radius: 6px; }
+.error, .notice, .warn { padding: 0.7rem 1rem; border-radius: 6px; }
 .error { background: var(--error-bg); color: var(--error); }
 .notice { background: var(--notice-bg); color: var(--notice); }
+.warn { background: var(--warn-bg); color: var(--warn); }
+.maint-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
+.live-count { font-size: 0.9rem; color: var(--muted); white-space: nowrap; }
 
 .titlebar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; }
 

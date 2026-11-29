@@ -116,7 +116,8 @@ func (s *Server) admit(r store.WorkflowRun, nodes []string, by *store.User) (id 
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	ahead, err := s.st.QueuedRunsFor(p.ws, p.discord)
-	free := err == nil && len(ahead) == 0 && !k.waiting(p) && k.used(p) < s.poolLimit(p)
+	paused := s.st.MaintenanceMode(p.ws)
+	free := !paused && err == nil && len(ahead) == 0 && !k.waiting(p) && k.used(p) < s.poolLimit(p)
 	if !free {
 		r.Status = "queued"
 	}
@@ -200,6 +201,9 @@ fill:
 				close(w.ready)
 				continue fill
 			}
+		}
+		if s.st.MaintenanceMode(p.ws) {
+			break
 		}
 		queued, err := s.st.QueuedRunsFor(p.ws, p.discord)
 		if err != nil {
@@ -345,6 +349,59 @@ func (s *Server) saveMaxRuns(w http.ResponseWriter, r *http.Request) {
 	}
 	s.dispatch(ws.ID) // a raised limit starts what was queued
 	http.Redirect(w, r, ws.Path()+"/settings?saved=1#max-runs", http.StatusSeeOther)
+}
+
+// liveJobs summarizes active executing work for a workspace's maintenance/deploy countdown.
+type liveJobs struct {
+	Workflows int // workflow runs actively holding an execution slot (not idle approval waiters)
+	Tests     int // running standalone canvas tests
+	Machine   int // queued or running machine test runs
+	Queued    int // queued workflow runs waiting for maintenance mode to end or a slot to free
+}
+
+func (j liveJobs) Active() int { return j.Workflows + j.Tests + j.Machine }
+
+func (s *Server) liveJobSummary(wsID int64) liveJobs {
+	s.slots.mu.Lock()
+	wf := s.slots.used(slotPool{ws: wsID, discord: false}) + s.slots.used(slotPool{ws: wsID, discord: true})
+	s.slots.mu.Unlock()
+
+	tests := 0
+	if ct, err := s.st.CanvasTests(wsID, canvasTests); err == nil {
+		for _, t := range ct {
+			if t.Status == "running" {
+				tests++
+			}
+		}
+	}
+	return liveJobs{
+		Workflows: wf,
+		Tests:     tests,
+		Machine:   s.st.ActiveTestRunCount(wsID),
+		Queued:    s.st.QueuedRunCount(wsID),
+	}
+}
+
+// saveMaintenanceMode toggles maintenance mode for a workspace: when on, in-flight runs continue
+// and finish while new work stays queued; when off, queued runs start dispatching immediately.
+func (s *Server) saveMaintenanceMode(w http.ResponseWriter, r *http.Request) {
+	ws, ok := s.openWorkspace(w, r)
+	if !ok {
+		return
+	}
+	on := r.PostForm.Get("maintenance") == "on"
+	if err := s.st.SetMaintenanceMode(ws, on, me(r)); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if !on {
+		s.dispatch(ws.ID)
+	}
+	back := strings.TrimSpace(r.PostForm.Get("from"))
+	if back == "" || !strings.HasPrefix(back, ws.Path()) || strings.Contains(back, "://") {
+		back = ws.Path() + "/workflow-runs"
+	}
+	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
 // queuePlaces are the places of a workspace's queued runs in their own queue (PR/Issue vs Discord),

@@ -1,7 +1,27 @@
 {{define "head"}}{{if .Running}}<script src="/static/live.js"></script>{{end}}{{end}}
 {{define "content"}}
 <p class="crumbs"><a href="/">Workspaces</a> / <a href="{{.WS.Path}}">{{.WS.Name}}</a> /</p>
-<h1>Runs</h1>
+<div class="titlebar">
+  <h1>Runs</h1>
+  <div class="maint-actions">
+    <span class="live-count" id="runs-live-count" data-live><span class="dot {{if gt .LiveJobs.Active 0}}busy{{else}}on{{end}}"></span> {{.LiveJobs.Active}} active job{{if ne .LiveJobs.Active 1}}s{{end}}{{if gt .LiveJobs.Queued 0}} · {{.LiveJobs.Queued}} queued{{end}}</span>
+    <form method="post" action="{{.WS.Path}}/maintenance">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <input type="hidden" name="from" value="{{.WS.Path}}/workflow-runs">
+      <input type="hidden" name="maintenance" value="{{if .Maintenance}}off{{else}}on{{end}}">
+      <button class="{{if .Maintenance}}danger{{else}}secondary{{end}}">{{if .Maintenance}}Exit maintenance mode{{else}}Maintenance mode{{end}}</button>
+    </form>
+  </div>
+</div>
+{{if .Maintenance}}
+<div id="maintenance-banner" data-live>
+  {{if gt .LiveJobs.Active 0}}
+  <p class="warn"><strong>Maintenance mode is on — {{.LiveJobs.Active}} active job{{if ne .LiveJobs.Active 1}}s{{end}} still running</strong>{{if gt .LiveJobs.Queued 0}} ({{.LiveJobs.Queued}} queued){{end}}. In-flight work will finish; new runs are queued until you exit maintenance mode.</p>
+  {{else}}
+  <p class="notice"><strong>Maintenance mode is on — 0 active jobs (safe to deploy).</strong>{{if gt .LiveJobs.Queued 0}} {{.LiveJobs.Queued}} run{{if ne .LiveJobs.Queued 1}}s{{end}} queued and waiting.{{end}} New work stays queued until you exit maintenance mode.</p>
+  {{end}}
+</div>
+{{end}}
 <form method="get" action="{{.WS.Path}}/workflow-runs" class="row search items-filter">
   <input type="search" name="q" value="{{.Q}}" placeholder="Search number, title, author, block, status or who started it" aria-label="Search">
   <select name="status" aria-label="Status">
