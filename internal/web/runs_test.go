@@ -276,3 +276,58 @@ func TestRunsPageFilterAndSort(t *testing.T) {
 		t.Error("an empty search does not say so")
 	}
 }
+
+func TestRunsPageHideMergedAndClosedPRs(t *testing.T) {
+	e := newEnv(t)
+	derek := e.user("derek", true)
+	ws, _ := e.st.CreateWorkspace("o/r", derek, "", "")
+	approvalWorkflow(t, e, ws, derek)
+	w, _ := e.st.Workflow(ws.ID, workflow.PR)
+
+	now := time.Now()
+	e.st.SaveItem(ws.ID, store.Item{Number: 7, Kind: "pr", Title: "Open PR", State: "open", Author: "alice", Created: now, Updated: now}, nil)
+	e.st.SaveItem(ws.ID, store.Item{Number: 8, Kind: "pr", Title: "Merged PR", State: "closed", Merged: true, Author: "bob", Created: now, Updated: now}, nil)
+	e.st.SaveItem(ws.ID, store.Item{Number: 9, Kind: "pr", Title: "Closed PR", State: "closed", Merged: false, Author: "carol", Created: now, Updated: now}, nil)
+	e.st.SaveItem(ws.ID, store.Item{Number: 10, Kind: "issue", Title: "Closed Issue", State: "closed", Author: "dave", Created: now, Updated: now}, nil)
+
+	start := func(kind string, item int) int64 {
+		id, err := e.st.StartWorkflowRun(store.WorkflowRun{WorkspaceID: ws.ID, Kind: kind, EventNode: "ev", Item: item, Graph: w.Graph}, []string{"ev", "ap"}, derek)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.st.FinishWorkflowRun(id, "done")
+		return id
+	}
+	rOpen := start(workflow.PR, 7)
+	rMerged := start(workflow.PR, 8)
+	rClosed := start(workflow.PR, 9)
+	rIssue := start(workflow.Issue, 10)
+
+	b := e.signIn("derek")
+	_, allBody := b.get("/w/o/r/workflow-runs")
+	for _, id := range []int64{rOpen, rMerged, rClosed, rIssue} {
+		if !strings.Contains(allBody, `workflow-runs/`+itoa(id)+`"`) {
+			t.Fatalf("unfiltered runs page missing run %d", id)
+		}
+	}
+	if !strings.Contains(allBody, `<span class="tag">merged</span>`) || !strings.Contains(allBody, `<span class="tag">closed</span>`) {
+		t.Fatalf("expected merged/closed badges on unfiltered runs page:\n%s", allBody)
+	}
+
+	_, filteredBody := b.get("/w/o/r/workflow-runs?hide_closed=1")
+	if !strings.Contains(filteredBody, `workflow-runs/`+itoa(rOpen)+`"`) {
+		t.Error("hide_closed=1 hid open PR")
+	}
+	if !strings.Contains(filteredBody, `workflow-runs/`+itoa(rIssue)+`"`) {
+		t.Error("hide_closed=1 hid issue run")
+	}
+	if strings.Contains(filteredBody, `workflow-runs/`+itoa(rMerged)+`"`) {
+		t.Error("hide_closed=1 did not hide merged PR")
+	}
+	if strings.Contains(filteredBody, `workflow-runs/`+itoa(rClosed)+`"`) {
+		t.Error("hide_closed=1 did not hide closed PR")
+	}
+	if !strings.Contains(filteredBody, ">Clear</a>") {
+		t.Error("hide_closed=1 should show Clear link")
+	}
+}

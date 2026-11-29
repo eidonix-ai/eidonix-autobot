@@ -27,8 +27,10 @@ type runRow struct {
 	ItemURL   string // the pull request or issue on GitHub
 	Title     string
 	Author    string // the item's author
-	Kind      string // "pull request" or "issue"
-	Block     string // the event block it started from
+	Kind       string // "pull request" or "issue"
+	ItemState  string // "open", "closed", "merged", or "" when unknown
+	ItemClosed bool   // true when the PR or issue is known to be merged or closed
+	Block      string // the event block it started from
 	State     string // the run's status: queued, running, done, failed or stopped
 	Waiting   bool   // running, with nothing at work but a step waiting for a person's answer
 	Status    string // State as the page says it: a queued run says its place in line
@@ -74,7 +76,7 @@ func took(start, end time.Time) string {
 // requests and issues, the title failing that from the item's case file and the author from the
 // poller's record of the item.
 func (s *Server) runRows(ws *store.Workspace, runs []store.WorkflowRun) []runRow {
-	titles, authors := map[int]string{}, map[int]string{}
+	titles, authors, states, closed := map[int]string{}, map[int]string{}, map[int]string{}, map[int]bool{}
 	var numbers []int
 	for _, r := range runs {
 		if r.Item <= 0 {
@@ -87,7 +89,10 @@ func (s *Server) runRows(ws *store.Workspace, runs []store.WorkflowRun) []runRow
 	}
 	if briefs, err := s.st.ItemIndex(ws.ID).Briefs(numbers); err == nil {
 		for n, b := range briefs {
-			titles[n], authors[n] = b.Title, b.Author
+			titles[n], authors[n], states[n] = b.Title, b.Author, b.State
+			if b.State == "merged" || b.State == "closed" {
+				closed[n] = true
+			}
 		}
 	}
 	for _, n := range numbers {
@@ -96,9 +101,17 @@ func (s *Server) runRows(ws *store.Workspace, runs []store.WorkflowRun) []runRow
 				titles[n] = c.Title
 			}
 		}
-		if authors[n] == "" {
+		if authors[n] == "" || !closed[n] {
 			if it, err := s.st.PollItem(ws.ID, n); err == nil {
-				authors[n] = it.Author
+				if authors[n] == "" {
+					authors[n] = it.Author
+				}
+				if !it.Open {
+					closed[n] = true
+					if states[n] == "" || states[n] == "open" {
+						states[n] = "closed"
+					}
+				}
 			}
 		}
 	}
@@ -106,6 +119,7 @@ func (s *Server) runRows(ws *store.Workspace, runs []store.WorkflowRun) []runRow
 	var rows []runRow
 	for _, r := range runs {
 		row := runRow{ID: r.ID, Item: r.Item, ItemURL: itemURL(ws, r.Kind, r.Item), Title: titles[r.Item], Author: authors[r.Item], Kind: "pull request",
+			ItemState: states[r.Item], ItemClosed: closed[r.Item],
 			State: r.Status, Status: r.Status, Dry: r.DryRun, Started: r.StartedAt, By: r.StartedBy, StoppedBy: r.StoppedBy}
 		if r.StartedByID == 0 {
 			if strings.HasPrefix(r.Note, backlogPrefix) {
@@ -208,10 +222,14 @@ func runGroup(r runRow) string {
 var groupRank = map[string]int{"running": 0, "waiting": 1, "queued": 2, "done": 3, "failed": 4, "stopped": 5}
 
 // filterRuns keeps the runs that match the search (a number, or words in the title, author, block,
-// status or who started it) and the status ("" or "all" for any, "going" for any not ended).
-func filterRuns(rows []runRow, q, show string) []runRow {
+// status or who started it), status ("" or "all" for any, "going" for any not ended), and optional
+// hideClosed filter (which hides runs whose PR is merged or closed).
+func filterRuns(rows []runRow, q, show string, hideClosed bool) []runRow {
 	words := strings.Fields(strings.ToLower(strings.TrimPrefix(q, "#")))
 	return slices.DeleteFunc(rows, func(r runRow) bool {
+		if hideClosed && r.Kind == "pull request" && r.ItemClosed {
+			return true
+		}
 		g := runGroup(r)
 		switch show {
 		case "", "all":
@@ -278,7 +296,8 @@ func (s *Server) runsPage(w http.ResponseWriter, r *http.Request) {
 		running = running || row.State == "running" || row.State == "queued"
 	}
 	q, show, order := strings.TrimSpace(r.URL.Query().Get("q")), r.URL.Query().Get("status"), r.URL.Query().Get("sort")
-	rows = filterRuns(rows, q, show)
+	hideClosed := r.URL.Query().Get("hide_closed") == "1"
+	rows = filterRuns(rows, q, show, hideClosed)
 	sortRuns(rows, order)
 	var trows []testRow
 	for _, t := range tests {
@@ -297,5 +316,6 @@ func (s *Server) runsPage(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, http.StatusOK, "runs.html", map[string]any{"Title": "Runs · " + ws.Name, "WS": ws, "Rows": rows, "Tests": trows,
 		"Running": running || maint || live.Active() > 0, "Recent": recentRuns, "Wide": true,
 		"Maintenance": maint, "LiveJobs": live,
-		"Q": q, "Show": show, "Sort": order, "Filtered": q != "" || (show != "" && show != "all") || order != ""})
+		"Q": q, "Show": show, "Sort": order, "HideClosed": hideClosed,
+		"Filtered": q != "" || (show != "" && show != "all") || order != "" || hideClosed})
 }
