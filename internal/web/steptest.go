@@ -33,23 +33,26 @@ type tagField struct {
 var longTags = map[string]bool{"input": true, "input.summary": true, "input.report": true, "input.scratchpad": true, "discord:message": true, "discord:context": true, "lfa:prompt": true}
 
 // stepTemplates is a node's settings and templates, or an error saying why it cannot be tested.
-func (srv *Server) stepTemplates(n workflow.Node, kind string) (any, []string, error) {
+func (srv *Server) stepTemplates(n workflow.Node, kind string, defs workflow.ModelDefaults) (any, []string, error) {
 	switch n.Type {
 	case workflow.Agent:
 		s, err := srv.agentSettings(n, kind)
 		if err == nil {
+			s = s.WithDefaults(defs)
 			err = s.Check(kind)
 		}
 		return s, s.Templates(kind), err
 	case workflow.Decision:
 		s, err := workflow.DecisionSettingsOf(n, kind)
 		if err == nil {
+			s = s.WithDefaults(defs)
 			err = s.Check(kind)
 		}
 		return s, s.Templates(), err
 	case workflow.Classify:
 		s, err := workflow.SettingsOf(n, workflow.DefaultClassify(kind))
 		if err == nil {
+			s = s.WithDefaults(defs)
 			err = s.Check()
 		}
 		return s, []string{s.Context}, err
@@ -90,11 +93,11 @@ func (s *Server) testForm(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.renderTest(w, r, http.StatusOK, ws, kind, g.Named(g.Nodes[i]), nil, map[string]any{})
+	s.renderTest(w, r, http.StatusOK, ws, kind, g.Defaults, g.Named(g.Nodes[i]), nil, map[string]any{})
 }
 
 // renderTest shows the test form, filled with values (nil: the workspace's own where it has them).
-func (s *Server) renderTest(w http.ResponseWriter, r *http.Request, status int, ws *store.Workspace, kind string, n workflow.Node, values map[string]string, data map[string]any) {
+func (s *Server) renderTest(w http.ResponseWriter, r *http.Request, status int, ws *store.Workspace, kind string, defs workflow.ModelDefaults, n workflow.Node, values map[string]string, data map[string]any) {
 	t, _ := workflow.TypeOf(n.Type)
 	data["Name"], data["Type"], data["Node"] = workflow.DisplayName(n), t, n
 	data["Action"] = ws.Path() + "/workflows/" + kind + "/nodes/" + n.ID + "/test"
@@ -108,7 +111,7 @@ func (s *Server) renderTest(w http.ResponseWriter, r *http.Request, status int, 
 		s.renderFragment(w, r, status, "node_run.html", data)
 		return
 	}
-	_, templates, err := s.stepTemplates(n, kind)
+	_, templates, err := s.stepTemplates(n, kind, defs)
 	if err != nil {
 		data["Problem"] = err.Error()
 		s.renderFragment(w, r, status, "node_test.html", data)
@@ -162,9 +165,9 @@ func (s *Server) runTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n := g.Named(g.Nodes[i])
-	settings, _, err := s.stepTemplates(n, kind)
+	settings, _, err := s.stepTemplates(n, kind, g.Defaults)
 	if err != nil {
-		s.renderTest(w, r, http.StatusBadRequest, ws, kind, n, nil, map[string]any{})
+		s.renderTest(w, r, http.StatusBadRequest, ws, kind, g.Defaults, n, nil, map[string]any{})
 		return
 	}
 	values := map[string]string{}
@@ -176,7 +179,7 @@ func (s *Server) runTest(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{}
 	if err := s.fillFromItem(r.Context(), ws, values); err != nil {
 		data["Error"] = err.Error() + "."
-		s.renderTest(w, r, http.StatusBadRequest, ws, kind, n, values, data)
+		s.renderTest(w, r, http.StatusBadRequest, ws, kind, g.Defaults, n, values, data)
 		return
 	}
 	// A test publishes nothing: a [[tag]] shows its link's label and says so.
@@ -229,13 +232,13 @@ func (s *Server) runTest(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			data["Error"] = err.Error()
-			s.renderTest(w, r, http.StatusBadRequest, ws, kind, n, values, data)
+			s.renderTest(w, r, http.StatusBadRequest, ws, kind, g.Defaults, n, values, data)
 			return
 		}
 		http.Redirect(w, r, fmt.Sprintf("%s/agent-runs/%d", ws.Path(), id), http.StatusSeeOther)
 		return
 	}
-	s.renderTest(w, r, http.StatusOK, ws, kind, n, values, data)
+	s.renderTest(w, r, http.StatusOK, ws, kind, g.Defaults, n, values, data)
 }
 
 // decisionAnswer is a decision's result, for the test form.

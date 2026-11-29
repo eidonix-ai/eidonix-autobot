@@ -75,6 +75,7 @@ func (m ModelRef) Set() bool { return m.Provider != 0 && m.Model != "" }
 // AgentSettings are an agent node's settings.
 type AgentSettings struct {
 	Model      ModelRef `json:"model"`
+	ModelTier  string   `json:"model_tier,omitempty"` // "" (inherit Default Agent when Model unset) or "super" (inherit Super Agent)
 	Persona    string   `json:"persona"`       // a preset's key (its Instruction and Done when are used), or "custom"
 	Additional string   `json:"system_prompt"` // a template: Additional instructions, added after the Instruction (JSON key kept for stored workflows)
 	Instruction  string   `json:"instruction"`   // a template: the task, sent as the first message
@@ -592,6 +593,7 @@ var prTags = []Tag{
 	{"pr:title", "its title", true},
 	{"pr:body", "its description", true},
 	{"pr:author", "its author", true},
+	{"pr:head_sha", "its head commit short SHA", true},
 	{"pr:labels", "its current GitHub labels, comma-separated", true},
 	{"pr:diff", "its diff", true},
 	{"pr:files", "the files it changes", true},
@@ -1054,10 +1056,32 @@ func (sc tagScope) checkTag(tag, written string) error {
 	return nil
 }
 
+// WithDefaults resolves inherited workflow-level models for Agent, Decision, and Classify settings.
+func (s AgentSettings) WithDefaults(d ModelDefaults) AgentSettings {
+	if !s.Model.Set() {
+		s.Model = d.ResolveAgentModel(s)
+	}
+	return s
+}
+
+func (s DecisionSettings) WithDefaults(d ModelDefaults) DecisionSettings {
+	if !s.Model.Set() {
+		s.Model = d.ResolveDecisionModel(s.Model)
+	}
+	return s
+}
+
+func (s ClassifySettings) WithDefaults(d ModelDefaults) ClassifySettings {
+	if !s.Model.Set() {
+		s.Model = d.ResolveDecisionModel(s.Model)
+	}
+	return s
+}
+
 // stepSummary is the one line a step node shows on the canvas: what it is set to do, and the tag
 // its output is kept under (tag, "→ {tag}"). models names a model reference.
-func stepSummary(n Node, kind, tag string, models func(ModelRef) string) string {
-	line := stepWhat(n, kind, models)
+func stepSummary(n Node, kind, tag string, d ModelDefaults, models func(ModelRef) string) string {
+	line := stepWhat(n, kind, d, models)
 	switch {
 	case tag == "":
 		return line
@@ -1068,21 +1092,33 @@ func stepSummary(n Node, kind, tag string, models func(ModelRef) string) string 
 }
 
 // stepWhat is the first part of a step's line on the canvas.
-func stepWhat(n Node, kind string, models func(ModelRef) string) string {
+func stepWhat(n Node, kind string, d ModelDefaults, models func(ModelRef) string) string {
 	switch n.Type {
 	case Agent:
 		s, err := AgentSettingsOf(n, kind)
-		if err != nil || (!s.Model.Set() && !s.Continues()) {
+		if err != nil {
 			return "Choose a model"
 		}
-		var parts []string
-		if !s.Continues() {
-			parts = append(parts, models(s.Model))
+		if s.Continues() {
+			return ""
 		}
-		return strings.Join(parts, " · ")
+		resolved := d.ResolveAgentModel(s)
+		if !resolved.Set() {
+			if s.ModelTier == "super" {
+				return "Super Agent (not set)"
+			}
+			return "Choose a model"
+		}
+		if !s.Model.Set() {
+			if s.ModelTier == "super" {
+				return "Super · " + models(resolved)
+			}
+			return "Default · " + models(resolved)
+		}
+		return models(resolved)
 	case Decision:
 		s, err := DecisionSettingsOf(n, kind)
-		if err != nil || !s.Model.Set() {
+		if err != nil || !d.ResolveDecisionModel(s.Model).Set() {
 			return "Choose a model"
 		}
 		q := s.Question
@@ -1095,7 +1131,7 @@ func stepWhat(n Node, kind string, models func(ModelRef) string) string {
 		if err != nil {
 			return "Choose a model"
 		}
-		return s.Summary(models)
+		return s.WithDefaults(d).Summary(models)
 	case ApplyLabels:
 		s, err := SettingsOf(n, DefaultApplyLabels())
 		if err != nil {
@@ -1163,13 +1199,18 @@ func stepWhat(n Node, kind string, models func(ModelRef) string) string {
 // Summary is the one line any node shows on the canvas; tag is the node's output tag (OutputNames),
 // optOut the workspace's opt-out tag, and models names a model reference.
 func Summary(n Node, kind, tag, optOut string, models func(ModelRef) string) string {
+	return SummaryWithDefaults(n, kind, tag, optOut, ModelDefaults{}, models)
+}
+
+// SummaryWithDefaults is Summary with workflow-level default model inheritance resolved.
+func SummaryWithDefaults(n Node, kind, tag, optOut string, d ModelDefaults, models func(ModelRef) string) string {
 	if t, _ := TypeOf(n.Type); t.Event {
 		if s, err := EventSettingsOf(n); err == nil {
 			return s.WithOptOut(optOut).SummaryFor(n.Type)
 		}
 		return ""
 	}
-	return stepSummary(n, kind, tag, models)
+	return stepSummary(n, kind, tag, d, models)
 }
 
 // firstPart is a part of the output of a block of type typ, for an example in a message.

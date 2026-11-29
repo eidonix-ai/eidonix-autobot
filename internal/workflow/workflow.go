@@ -142,10 +142,41 @@ func TypeOf(typ string) (NodeType, bool) {
 	return NodeType{}, false
 }
 
-// Graph is a workflow: its nodes and the links between them.
+// ModelDefaults are workflow-level default models inherited by blocks that leave Model unset.
+type ModelDefaults struct {
+	Agent    ModelRef `json:"agent,omitempty"`
+	Super    ModelRef `json:"super,omitempty"`
+	Decision ModelRef `json:"decision,omitempty"`
+}
+
+// Any reports whether at least one workflow default model is configured.
+func (d ModelDefaults) Any() bool { return d.Agent.Set() || d.Super.Set() || d.Decision.Set() }
+
+// Graph is a workflow: its nodes, links, and optional workflow-level model defaults.
 type Graph struct {
-	Nodes []Node `json:"nodes"`
-	Links []Link `json:"links"`
+	Defaults ModelDefaults `json:"defaults,omitempty"`
+	Nodes    []Node        `json:"nodes"`
+	Links    []Link        `json:"links"`
+}
+
+// ResolveAgentModel returns the effective model for an Agent block, falling back to the
+// workflow's Super Agent or Default Agent model when the block does not override it.
+func (d ModelDefaults) ResolveAgentModel(a AgentSettings) ModelRef {
+	if a.Model.Set() {
+		return a.Model
+	}
+	if a.ModelTier == "super" {
+		return d.Super
+	}
+	return d.Agent
+}
+
+// ResolveDecisionModel returns the effective model for a Decision or Classify block.
+func (d ModelDefaults) ResolveDecisionModel(m ModelRef) ModelRef {
+	if m.Set() {
+		return m
+	}
+	return d.Decision
 }
 
 // UnmarshalJSON reads a graph, turning nodes of the two posting blocks Post replaced into Post nodes.

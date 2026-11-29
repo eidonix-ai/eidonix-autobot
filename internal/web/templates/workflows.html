@@ -7,6 +7,30 @@
   <a href="{{.WS.Path}}/workflow-runs">Runs</a>
   <span class="wf-status" id="wf-status" role="status"></span>
   {{if not .EmptyLFA}}
+  <details class="wf-page-pop wf-lib-pop"><summary class="button secondary">Models{{if .HasModelDefaults}} ✓{{end}}</summary>
+    <div class="panel stack wf-page-form">
+      <form method="post" action="{{.Base}}/models" class="stack">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <p class="hint">Workflow-level models inherited by blocks that leave Model set to Default Agent, Super Agent, or Decision Model.</p>
+        <label>Default Agent
+          <select name="default_agent">
+            <option value="">None (set per block)</option>
+            {{range .DefaultAgentModels}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+          </select></label>
+        <label>Super Agent
+          <select name="super_agent">
+            <option value="">None (set per block)</option>
+            {{range .SuperAgentModels}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+          </select></label>
+        <label>Decision Model
+          <select name="decision_model">
+            <option value="">None (set per block)</option>
+            {{range .DecisionDefaultModels}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+          </select></label>
+        <div><button>Save models</button></div>
+      </form>
+    </div>
+  </details>
   <details class="wf-page-pop wf-lib-pop"><summary class="button secondary">Library{{if .Library}} ({{len .Library}}){{end}}</summary>
     <div class="panel stack wf-page-form">
       <form method="post" action="{{.Base}}/library" class="stack">

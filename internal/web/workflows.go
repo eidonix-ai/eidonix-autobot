@@ -135,7 +135,7 @@ func (s *Server) summaries(ws *store.Workspace, g workflow.Graph, kind string) m
 	problems := s.templateProblemDetails(g, kind)
 	optOut := s.optOut(ws)
 	for _, n := range g.Nodes {
-		out[n.ID] = workflow.Summary(n, kind, tags[n.ID], optOut, func(m workflow.ModelRef) string { return m.Model })
+		out[n.ID] = workflow.SummaryWithDefaults(n, kind, tags[n.ID], optOut, g.Defaults, func(m workflow.ModelRef) string { return m.Model })
 		if n.Type == workflow.Loop {
 			if ls, err := workflow.SettingsOf(n, workflow.DefaultLoop()); err == nil && ls.Target != "" {
 				targetName := "(deleted)"
@@ -297,11 +297,28 @@ func (s *Server) workflowPage(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	defAgentOpts, err := s.modelOptions(ws, false, g.Defaults.Agent)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	defSuperOpts, err := s.modelOptions(ws, false, g.Defaults.Super)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	defDecOpts, err := s.modelOptions(ws, true, g.Defaults.Decision)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
 	title := workflow.KindLabel(kind) + " workflow · " + ws.Name
 	data := map[string]any{"Title": title,
 		"WS": ws, "Kind": kind, "ActiveTab": workflow.BaseKind(kind), "IsLFA": workflow.IsLFA(kind),
 		"Tabs": tabs, "State": string(state), "Wide": true, "Library": snaps,
-		"Base": ws.Path() + "/workflows/" + kind, "PageError": r.URL.Query().Get("error")}
+		"DefaultAgentModels": defAgentOpts, "SuperAgentModels": defSuperOpts, "DecisionDefaultModels": defDecOpts,
+		"HasModelDefaults": g.Defaults.Any(),
+		"Base":             ws.Path() + "/workflows/" + kind, "PageError": r.URL.Query().Get("error")}
 	if workflow.IsLFA(kind) {
 		pages, err := s.st.WorkflowPages(ws.ID)
 		if err != nil {
@@ -348,6 +365,7 @@ func (s *Server) saveLayout(w http.ResponseWriter, r *http.Request) {
 			X          float64 `json:"x"`
 			Y          float64 `json:"y"`
 			ContinueOf string  `json:"continue_of"` // a new Agent block placed as a reference to another
+			ModelTier  string  `json:"model_tier"`  // "super" for a new Super Agent placed from the canvas menu
 		} `json:"nodes"`
 		Links []workflow.Link `json:"links"`
 	}
@@ -364,7 +382,7 @@ func (s *Server) saveLayout(w http.ResponseWriter, r *http.Request) {
 	for _, n := range old.Nodes {
 		kept[n.ID] = n
 	}
-	g := workflow.Graph{Links: req.Links}
+	g := workflow.Graph{Defaults: old.Defaults, Links: req.Links}
 	var added []int // the new blocks, which are given their output tags below
 	for _, n := range req.Nodes {
 		node := workflow.Node{ID: n.ID, Type: n.Type, X: n.X, Y: n.Y}
@@ -381,7 +399,13 @@ func (s *Server) saveLayout(w http.ResponseWriter, r *http.Request) {
 			}
 			if _, src, err := continuedBlock(old, kind, a); err == nil {
 				a.Model = src.Model
+				a.ModelTier = src.ModelTier
 			}
+			node.Settings, _ = json.Marshal(a)
+		} else if n.Type == workflow.Agent && n.ModelTier == "super" {
+			a := workflow.DefaultAgent(kind)
+			a.ModelTier = "super"
+			node.Name = "Super Agent"
 			node.Settings, _ = json.Marshal(a)
 		}
 		if k, ok := kept[n.ID]; !ok || k.Type != n.Type {
@@ -399,9 +423,13 @@ func (s *Server) saveLayout(w http.ResponseWriter, r *http.Request) {
 		before := workflow.Graph{Nodes: slices.DeleteFunc(slices.Clone(g.Nodes), func(n workflow.Node) bool {
 			return slices.ContainsFunc(added[k:], func(j int) bool { return g.Nodes[j].ID == n.ID })
 		})}
-		name := before.DefaultName(g.Nodes[i].Type, "")
-		if t, _ := workflow.TypeOf(g.Nodes[i].Type); name != t.Label {
-			g.Nodes[i].Name = name
+		if g.Nodes[i].Name != "" {
+			g.Nodes[i].Name = freeCopyName(before, kind, g.Nodes[i].Type, g.Nodes[i].Name)
+		} else {
+			name := before.DefaultName(g.Nodes[i].Type, "")
+			if t, _ := workflow.TypeOf(g.Nodes[i].Type); name != t.Label {
+				g.Nodes[i].Name = name
+			}
 		}
 		if node, err := workflow.WithOutputTo(g.Nodes[i], kind, workflow.Slug(workflow.DisplayName(g.Nodes[i]))); err == nil {
 			g.Nodes[i] = node
@@ -746,6 +774,70 @@ func parseModel(v string) workflow.ModelRef {
 	return workflow.ModelRef{Provider: id, Model: m}
 }
 
+// parseAgentModelChoice parses an Agent model select value: "default" or "" inherits Default Agent,
+// "super" inherits Super Agent, and "<provider>:<model>" sets an explicit override.
+func parseAgentModelChoice(v string) (workflow.ModelRef, string) {
+	switch strings.TrimSpace(v) {
+	case "", "default":
+		return workflow.ModelRef{}, ""
+	case "super":
+		return workflow.ModelRef{}, "super"
+	default:
+		return parseModel(v), ""
+	}
+}
+
+// saveWorkflowModels updates the workflow's inherited Default Agent, Super Agent, and Decision Model.
+func (s *Server) saveWorkflowModels(w http.ResponseWriter, r *http.Request) {
+	ws, ok := s.openWorkspace(w, r)
+	if !ok {
+		return
+	}
+	kind, ok := s.workflowKindFor(w, r, ws)
+	if !ok {
+		return
+	}
+	stored, g, err := s.loadWorkflow(ws, kind)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	defs := workflow.ModelDefaults{
+		Agent:    parseModel(r.FormValue("default_agent")),
+		Super:    parseModel(r.FormValue("super_agent")),
+		Decision: parseModel(r.FormValue("decision_model")),
+	}
+	if defs.Agent.Set() {
+		if err := s.checkModel(ws, defs.Agent, false); err != nil {
+			http.Redirect(w, r, ws.Path()+"/workflows/"+kind+"?error="+urlQueryEscape(err.Error()), http.StatusSeeOther)
+			return
+		}
+	}
+	if defs.Super.Set() {
+		if err := s.checkModel(ws, defs.Super, false); err != nil {
+			http.Redirect(w, r, ws.Path()+"/workflows/"+kind+"?error="+urlQueryEscape(err.Error()), http.StatusSeeOther)
+			return
+		}
+	}
+	if defs.Decision.Set() {
+		if err := s.checkModel(ws, defs.Decision, true); err != nil {
+			http.Redirect(w, r, ws.Path()+"/workflows/"+kind+"?error="+urlQueryEscape(err.Error()), http.StatusSeeOther)
+			return
+		}
+	}
+	g.Defaults = defs
+	b, err := json.Marshal(g)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if _, err := s.st.SaveWorkflow(ws.ID, kind, stored.Version, string(b), me(r)); err != nil {
+		s.fail(w, err)
+		return
+	}
+	http.Redirect(w, r, ws.Path()+"/workflows/"+kind, http.StatusSeeOther)
+}
+
 // usable reports whether the workspace may use a model as a text model, or as a decision model.
 func usable(a store.AvailableModel, decisions bool) bool {
 	if decisions {
@@ -1056,12 +1148,46 @@ func (s *Server) nodeForm(w http.ResponseWriter, r *http.Request, status int, ws
 	}
 	if page != "node_event.html" {
 		if n.Type == workflow.Agent || n.Type == workflow.Decision || n.Type == workflow.Classify {
-			models, err := s.modelOptions(ws, n.Type == workflow.Decision || n.Type == workflow.Classify, model)
+			isDec := n.Type == workflow.Decision || n.Type == workflow.Classify
+			models, err := s.modelOptions(ws, isDec, model)
 			if err != nil {
 				s.fail(w, err)
 				return
 			}
-			data["Models"] = models
+			var inherited []modelOption
+			if n.Type == workflow.Agent {
+				tier := ""
+				if as, ok := settings.(workflow.AgentSettings); ok {
+					tier = as.ModelTier
+				}
+				if g.Defaults.Agent.Set() {
+					inherited = append(inherited, modelOption{
+						Value:    "default",
+						Label:    "Default Agent (" + g.Defaults.Agent.Model + ")",
+						Selected: !model.Set() && tier != "super",
+					})
+				}
+				if g.Defaults.Super.Set() {
+					inherited = append(inherited, modelOption{
+						Value:    "super",
+						Label:    "Super Agent (" + g.Defaults.Super.Model + ")",
+						Selected: !model.Set() && tier == "super",
+					})
+				} else if tier == "super" && !model.Set() {
+					inherited = append(inherited, modelOption{
+						Value:    "super",
+						Label:    "Super Agent (not set in Workflow Models)",
+						Selected: true,
+					})
+				}
+			} else if g.Defaults.Decision.Set() {
+				inherited = append(inherited, modelOption{
+					Value:    "default",
+					Label:    "Decision Model (" + g.Defaults.Decision.Model + ")",
+					Selected: !model.Set(),
+				})
+			}
+			data["Models"] = append(inherited, models...)
 		}
 		data["Tags"], data["OutputTags"] = workflow.Tags(kind), workflow.OutputTagList(g.OutputTags(kind, n.ID))
 		data["OtherTags"] = workflow.OutputTagList(g.OtherEventTags(kind, n.ID))
@@ -1093,13 +1219,14 @@ func (s *Server) saveNodeSettings(w http.ResponseWriter, r *http.Request) {
 	switch n.Type {
 	case workflow.Agent:
 		a := workflow.AgentFromForm(f.Get, func(k string) []string { return f[k] })
-		a.Model = parseModel(f.Get("model"))
+		a.Model, a.ModelTier = parseAgentModelChoice(f.Get("model"))
 		a.Verify = parseModel(f.Get("verify"))
 		if a.Continues() {
 			// Its model is its own, which starts as a copy of the other block's.
-			if err = checkContinuation(g, kind, *n, a); err == nil && !a.Model.Set() {
+			if err = checkContinuation(g, kind, *n, a); err == nil && !a.Model.Set() && a.ModelTier == "" {
 				if _, src, serr := continuedBlock(g, kind, a); serr == nil {
 					a.Model = src.Model
+					a.ModelTier = src.ModelTier
 				}
 			}
 		}
@@ -1112,13 +1239,14 @@ func (s *Server) saveNodeSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err == nil {
-			if err = a.Check(kind); err == nil {
+			resolvedA := a.WithDefaults(g.Defaults)
+			if err = resolvedA.Check(kind); err == nil {
 				if a.OnPreset() { // a preset's own text and flags are not stored on the block
 					a.Instruction, a.Goal, a.SummaryFormat, a.Closing = "", "", "", ""
 					a.NoCitationMarks, a.NoTools = false, false
 				}
-				if err = g.CheckNodeTemplates(kind, n.ID, a.Templates(kind)...); err == nil && a.Model.Set() {
-					err = s.checkModel(ws, a.Model, false)
+				if err = g.CheckNodeTemplates(kind, n.ID, a.Templates(kind)...); err == nil && resolvedA.Model.Set() {
+					err = s.checkModel(ws, resolvedA.Model, false)
 				}
 			}
 		}
@@ -1131,19 +1259,25 @@ func (s *Server) saveNodeSettings(w http.ResponseWriter, r *http.Request) {
 		settings = a
 	case workflow.Decision:
 		d := workflow.DecisionFromForm(f.Get)
-		d.Model = parseModel(f.Get("model"))
-		if err = d.Check(kind); err == nil {
+		if mv := strings.TrimSpace(f.Get("model")); mv != "" && mv != "default" {
+			d.Model = parseModel(mv)
+		}
+		resolvedD := d.WithDefaults(g.Defaults)
+		if err = resolvedD.Check(kind); err == nil {
 			if err = g.CheckNodeTemplates(kind, n.ID, d.Templates()...); err == nil {
-				err = s.checkModel(ws, d.Model, true)
+				err = s.checkModel(ws, resolvedD.Model, true)
 			}
 		}
 		settings = d
 	case workflow.Classify:
 		c := workflow.ClassifyFromForm(f.Get)
-		c.Model = parseModel(f.Get("model"))
-		if err = c.Check(); err == nil {
+		if mv := strings.TrimSpace(f.Get("model")); mv != "" && mv != "default" {
+			c.Model = parseModel(mv)
+		}
+		resolvedC := c.WithDefaults(g.Defaults)
+		if err = resolvedC.Check(); err == nil {
 			if err = g.CheckNodeTemplates(kind, n.ID, c.Context); err == nil {
-				err = s.checkModel(ws, c.Model, true)
+				err = s.checkModel(ws, resolvedC.Model, true)
 			}
 		}
 		settings = c

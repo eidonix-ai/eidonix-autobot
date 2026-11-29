@@ -212,15 +212,16 @@
     saveTimer = setTimeout(save, 300);
   }
 
-  // New reference blocks not yet saved: block id -> the id of the block whose conversation it continues.
-  var newRefs = {}, sentRefs = {};
+  // New reference blocks and Super Agent blocks not yet saved.
+  var newRefs = {}, sentRefs = {}, newTiers = {}, sentTiers = {};
 
   function layout() {
     var data = editor.export().drawflow.Home.data, nodes = [], links = [];
-    sentRefs = {};
+    sentRefs = {}; sentTiers = {};
     Object.keys(data).forEach(function (k) {
       var n = data[k], id = dfToID[n.id], node = { id: id, type: n.name, x: Math.round(n.pos_x), y: Math.round(n.pos_y) };
       if (newRefs[id]) { node.continue_of = sentRefs[id] = newRefs[id]; }
+      if (newTiers[id]) { node.model_tier = sentTiers[id] = newTiers[id]; }
       nodes.push(node);
       Object.keys(n.outputs).forEach(function (cls) {
         n.outputs[cls].connections.forEach(function (c) {
@@ -258,6 +259,7 @@
         state.version = r.body.version; state.summaries = r.body.summaries; state.names = r.body.names;
         state.outputs = r.body.outputs; state.continues = r.body.continues; state.problems = r.body.problems || {};
         Object.keys(sentRefs).forEach(function (id) { delete newRefs[id]; });
+        Object.keys(sentTiers).forEach(function (id) { delete newTiers[id]; });
         Object.keys(idToDf).forEach(setSummary);
         // A block whose templates use a tag the rules do not allow is marked, and the bar says which; the layout is saved anyway.
         showSaved('Saved');
@@ -301,12 +303,17 @@
     });
     menu.style.left = x + 'px'; menu.style.top = y + 'px';
     menu.hidden = false;
+    var mr = menu.getBoundingClientRect();
+    if (mr.right > window.innerWidth - 8) { menu.style.left = Math.max(8, window.innerWidth - mr.width - 8) + 'px'; }
+    if (mr.bottom > window.innerHeight - 8) { menu.style.top = Math.max(8, window.innerHeight - mr.height - 8) + 'px'; }
   }
 
-  function startPlacing(type, x, y, ref) {
-    placing = type; placingRef = ref || null;
-    var what = ref ? 'a reference to ' + ((state.names || {})[ref] || 'a block') : types[type].label;
-    ghost.textContent = ref ? 'Reference to ' + ((state.names || {})[ref] || 'a block') : types[type].label;
+  var placingTier = null;
+  function startPlacing(type, x, y, ref, tier) {
+    placing = type; placingRef = ref || null; placingTier = tier || null;
+    var label = tier === 'super' ? 'Super Agent' : types[type].label;
+    var what = ref ? 'a reference to ' + ((state.names || {})[ref] || 'a block') : label;
+    ghost.textContent = ref ? 'Reference to ' + ((state.names || {})[ref] || 'a block') : label;
     moveGhost(x, y);
     ghost.hidden = false;
     show('Click to place ' + what + ' (Esc cancels)');
@@ -314,7 +321,7 @@
 
   function moveGhost(x, y) { ghost.style.left = x + 'px'; ghost.style.top = y + 'px'; }
 
-  function stopPlacing() { placing = null; placingRef = null; ghost.hidden = true; show(''); }
+  function stopPlacing() { placing = null; placingRef = null; placingTier = null; ghost.hidden = true; show(''); }
 
   // Where a point on the screen falls on the canvas, allowing for its pan and zoom.
   function canvasPoint(clientX, clientY) {
@@ -391,6 +398,9 @@
     }
     state.types.forEach(function (t) {
       canvasItems.push({ label: t.label, run: function () { startPlacing(t.type, e.clientX, e.clientY); } });
+      if (t.type === 'agent') {
+        canvasItems.push({ label: 'Super Agent', run: function () { startPlacing('agent', e.clientX, e.clientY, null, 'super'); } });
+      }
     });
     openMenu(e.clientX, e.clientY, canvasItems);
   }, true);
@@ -404,15 +414,17 @@
   // A click places a node being placed, or opens the settings of the node clicked (not dragged).
   var down = null;
   root.addEventListener('mousedown', function (e) {
+    if (e.button === 2) { e.stopPropagation(); return; }
     if (placing && e.button === 0) {
       e.stopPropagation(); e.preventDefault();
-      var p = canvasPoint(e.clientX, e.clientY), type = placing, ref = placingRef, id = newID();
+      var p = canvasPoint(e.clientX, e.clientY), type = placing, ref = placingRef, tier = placingTier, id = newID();
       stopPlacing();
       if (ref) {
         newRefs[id] = ref;
         if (!state.continues) { state.continues = {}; }
         state.continues[id] = 'continues ' + ((state.names || {})[ref] || '');
       }
+      if (tier) { newTiers[id] = tier; }
       addNode(id, type, p.x, p.y);
       scheduleSave();
       return;

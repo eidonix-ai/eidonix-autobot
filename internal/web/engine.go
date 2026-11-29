@@ -147,6 +147,13 @@ func (it *item) values(ws *store.Workspace) map[string]string {
 			files = append(files, fmt.Sprintf("%s (%s, +%d -%d)", f.Path, f.Status, f.Additions, f.Deletions))
 		}
 		v["pr"], v["pr:number"], v["pr:title"], v["pr:body"], v["pr:author"] = it.url, n, it.title, it.body, it.author
+		if it.pr != nil && it.pr.HeadSHA != "" {
+			sha := it.pr.HeadSHA
+			if len(sha) > 7 {
+				sha = sha[:7]
+			}
+			v["pr:head_sha"] = sha
+		}
 		v["pr:labels"] = strings.Join(it.labels, ", ")
 		v["pr:diff"], v["pr:files"] = diff, strings.Join(files, "\n")
 	} else {
@@ -1034,6 +1041,7 @@ func (s *Server) runStep(rs *runState, n workflow.Node, sources []source, tags, 
 	case workflow.Decision:
 		d, err := workflow.DecisionSettingsOf(n, kind)
 		if err == nil {
+			d = d.WithDefaults(rs.g.Defaults)
 			err = d.Check(kind)
 		}
 		if err != nil {
@@ -1081,6 +1089,7 @@ func (s *Server) runStep(rs *runState, n workflow.Node, sources []source, tags, 
 	case workflow.Agent:
 		a, err := s.agentSettings(n, kind)
 		if err == nil {
+			a = a.WithDefaults(rs.g.Defaults)
 			err = a.Check(kind)
 		}
 		if err != nil {
@@ -1157,6 +1166,7 @@ func (s *Server) runStep(rs *runState, n workflow.Node, sources []source, tags, 
 	case workflow.Classify:
 		c, err := workflow.SettingsOf(n, workflow.DefaultClassify(kind))
 		if err == nil {
+			c = c.WithDefaults(rs.g.Defaults)
 			err = c.Check()
 		}
 		if err != nil {
@@ -1610,7 +1620,7 @@ func (s *Server) runWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	n := g.Named(g.Nodes[i])
 	fail := func(msg string) {
-		s.renderTest(w, r, http.StatusBadRequest, ws, kind, n, nil, map[string]any{"Error": msg, "Form": r.PostForm})
+		s.renderTest(w, r, http.StatusBadRequest, ws, kind, g.Defaults, n, nil, map[string]any{"Error": msg, "Form": r.PostForm})
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()

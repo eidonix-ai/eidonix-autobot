@@ -157,7 +157,7 @@ func Retag(n Node, kind, old, new string) (Node, bool) {
 // Rename is the graph with the references to the tag old in the blocks other than except rewritten to
 // new, and the names of the blocks it changed.
 func (g Graph) Rename(kind, except, old, new string) (Graph, []string) {
-	out := Graph{Nodes: append([]Node{}, g.Nodes...), Links: g.Links}
+	out := Graph{Defaults: g.Defaults, Nodes: append([]Node{}, g.Nodes...), Links: g.Links}
 	var changed []string
 	for i, n := range out.Nodes {
 		if n.ID == except {
@@ -186,7 +186,7 @@ func NameFromTag(tag string) string {
 // the old tag are rewritten to its name's. Blocks with the same name are told apart with 2, 3 …. It
 // returns the graph, the tags whose values move, and whether anything changed.
 func (g Graph) MigrateNames(kind string) (Graph, []TagRename, bool) {
-	out := Graph{Nodes: append([]Node{}, g.Nodes...), Links: g.Links}
+	out := Graph{Defaults: g.Defaults, Nodes: append([]Node{}, g.Nodes...), Links: g.Links}
 	var renames []TagRename
 	changed := false
 	taken := func(except, slug string) bool {
@@ -250,7 +250,7 @@ func withoutOutputTo(n Node) (Node, error) {
 // already has stays. It returns the graph, the tags whose values move, and whether anything changed. A
 // reference whose source is gone is left as it is.
 func (g Graph) MigrateReferences(kind string) (Graph, []TagRename, bool) {
-	out := Graph{Nodes: append([]Node{}, g.Nodes...), Links: g.Links}
+	out := Graph{Defaults: g.Defaults, Nodes: append([]Node{}, g.Nodes...), Links: g.Links}
 	var renames []TagRename
 	changed := false
 	for i, n := range g.Nodes {

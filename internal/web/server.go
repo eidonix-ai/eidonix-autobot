@@ -210,6 +210,7 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/layout", s.auth(s.saveLayout))
 	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/paste", s.auth(s.pasteNode))
 	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/live", s.auth(s.setLive))
+	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/models", s.auth(s.saveWorkflowModels))
 	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/library", s.auth(s.saveLibrarySnapshot))
 	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/library/{id}/load", s.auth(s.loadLibrarySnapshot))
 	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/library/{id}/delete", s.auth(s.deleteLibrarySnapshot))
