@@ -258,10 +258,23 @@ func (g Graph) Ancestors(id string) map[string]bool {
 	return up
 }
 
-// CheckOutputRef confirms that tag is the output tag of a step node id may use, upstream or of another
-// event (a Condition's rule reads it), saying which step it comes from when that one does not run
-// before the node.
+// isBuiltInTag reports whether name is a built-in tag for kind (such as run:trigger or run:round).
+func isBuiltInTag(kind, name string) bool {
+	for _, t := range Tags(kind) {
+		if t.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckOutputRef confirms that tag is a built-in tag or the output tag of a step node id may use,
+// upstream or of another event (a Condition's rule reads it), saying which step it comes from when
+// that one does not run before the node.
 func (g Graph) CheckOutputRef(kind, id, tag string) error {
+	if isBuiltInTag(kind, tag) {
+		return nil
+	}
 	if _, ok := g.usable(kind, id)[tag]; ok {
 		return nil
 	}

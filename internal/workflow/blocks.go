@@ -60,8 +60,8 @@ func (s ConditionSettings) Check(kind string) error {
 		return errors.New("a Discord message has no files, labels or GitHub author: use Contains or Tag rules")
 	case s.Author != "" && s.Author != "bot" && s.Author != "first_time" && s.Author != "outside" && s.Author != "member":
 		return errors.New("choose who the author is")
-	case s.Tag != "" && !tagNameRE.MatchString(s.Tag):
-		return errors.New("the tag is a lower-case word, such as value_decision")
+	case s.Tag != "" && !tagNameRE.MatchString(s.Tag) && !isBuiltInTag(kind, s.Tag):
+		return errors.New("the tag is a lower-case word or built-in tag, such as value_decision or run:trigger")
 	}
 	if s.Files != "" {
 		if _, err := path.Match(s.Files, "x"); err != nil {

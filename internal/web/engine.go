@@ -1130,7 +1130,7 @@ func (s *Server) runStep(rs *runState, n workflow.Node, sources []source, tags, 
 		if err != nil {
 			return stepOutcome{err: err}
 		}
-		f := workflow.ItemFacts{Author: rs.it.author, Association: rs.it.assoc, Labels: rs.it.labels, Title: rs.it.title, Body: rs.it.body, Tags: tags}
+		f := workflow.ItemFacts{Author: rs.it.author, Association: rs.it.assoc, Labels: rs.it.labels, Title: rs.it.title, Body: rs.it.body, Tags: values}
 		for _, cf := range rs.it.files {
 			f.Files, f.Lines = append(f.Files, cf.Path), f.Lines+cf.Additions+cf.Deletions
 		}

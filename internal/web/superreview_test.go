@@ -230,6 +230,162 @@ func TestSuperReviewEscalationEndToEnd(t *testing.T) {
 	}
 }
 
+func TestConditionRoutesFirstRunVsActivityAndEscalates(t *testing.T) {
+	e := newEnv(t)
+	derek := e.user("derek", true)
+	if err := e.st.SetSetting(publicAddressKey, "https://autobot.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := e.st.CreateWorkspace("o/r", derek, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetGitHub(ws.ID, "autobot", "tok", derek); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var calls []string
+	var comments []string
+
+	srvLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string `json:"model"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &req)
+		mu.Lock()
+		calls = append(calls, req.Model)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		reply := `{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"finish","arguments":"{\"status\":\"met\",\"report\":\"Reviewed by ` + req.Model + `.\"}"}}]}`
+		w.Write([]byte(`{"choices":[{"message":` + reply + `}],"usage":{"prompt_tokens":100,"completion_tokens":20}}`))
+	}))
+	defer srvLLM.Close()
+
+	srvGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/42":
+			w.Write([]byte(`{"number":42,"html_url":"https://github.com/o/r/pull/42","title":"Fix bug","body":"Body","state":"open","draft":false,"author_association":"CONTRIBUTOR","user":{"login":"alice"},"head":{"sha":"abc1234567890"},"base":{"ref":"main"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/42/files":
+			w.Write([]byte(`[{"filename":"main.go","status":"modified","additions":5,"deletions":1,"patch":"@@ -1 +1 @@\n-a\n+b"}]`))
+		case r.Method == http.MethodGet && (r.URL.Path == "/repos/o/r/issues/42/comments" || r.URL.Path == "/repos/o/r/pulls/42/comments"):
+			w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/issues/42/comments":
+			var body struct {
+				Body string `json:"body"`
+			}
+			b, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(b, &body)
+			mu.Lock()
+			comments = append(comments, body.Body)
+			id := len(comments)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			w.Write([]byte(`{"id":` + strconvItoa(id) + `,"html_url":"https://github.com/o/r/pull/42#issuecomment-1"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srvGH.Close()
+	e.ui.gh = &github.Client{BaseURL: srvGH.URL}
+
+	prov, err := e.st.CreateProvider(store.ProviderEdit{Name: "LLM", Kind: store.KindOpenAI, Endpoint: srvLLM.URL + "/v1", Key: "k"}, derek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = e.st.SetProviderModels(prov.ID, []string{"local-fast", "frontier-super"})
+	_ = e.st.LendProvider(prov, []int64{ws.ID}, derek)
+
+	g := workflow.Graph{
+		Defaults: workflow.ModelDefaults{
+			Agent: workflow.ModelRef{Provider: prov.ID, Model: "local-fast"},
+			Super: workflow.ModelRef{Provider: prov.ID, Model: "frontier-super"},
+		},
+		Nodes: []workflow.Node{
+			{ID: "evready", Type: "pr_ready"},
+			{ID: "evact", Type: "pr_activity"},
+			{ID: "cond", Type: workflow.Condition, Name: "Is Re-review?", Settings: mustJSON(workflow.ConditionSettings{
+				Match: "all", Tag: "run:trigger", TagHas: "activity",
+			})},
+			{ID: "fin1", Type: workflow.Agent, Name: "Final review", Settings: mustJSON(workflow.AgentSettings{
+				Persona: "custom", Instruction: "Round 1", Goal: "Done", ModelTier: "super", MaxTurns: 2, MaxMinutes: 2, Closing: workflow.ClosingNone, Rerun: "fresh",
+			})},
+			{ID: "fin2", Type: workflow.Agent, Name: "Re-review", Settings: mustJSON(workflow.AgentSettings{
+				Persona: "custom", Instruction: "Round 2", Goal: "Done", MaxTurns: 2, MaxMinutes: 2, Closing: workflow.ClosingNone, Rerun: "fresh",
+			})},
+			{ID: "post1", Type: workflow.Post, Name: "Post 2", Settings: mustJSON(workflow.PostSettings{
+				GitHub: true, Message: "R1: {final_review.report}\n{run:super_review_callout}",
+			})},
+			{ID: "post2", Type: workflow.Post, Name: "Post Re-review", Settings: mustJSON(workflow.PostSettings{
+				GitHub: true, Message: "R2: {re_review.report}\n{run:super_review_callout}",
+			})},
+			{ID: "jnc", Type: workflow.Junction, Name: "Gather Final Review"},
+			{ID: "after", Type: workflow.CaseEntry, Name: "Audit", Settings: mustJSON(workflow.CaseEntrySettings{
+				Entry: "Joined: {input.report}",
+			})},
+		},
+		Links: []workflow.Link{
+			{From: "evready", Out: "out", To: "cond", In: "in"},
+			{From: "evact", Out: "out", To: "cond", In: "in"},
+			{From: "cond", Out: "no", To: "fin1", In: "in"},
+			{From: "cond", Out: "yes", To: "fin2", In: "in"},
+			{From: "fin1", Out: "out", To: "post1", In: "in"},
+			{From: "fin2", Out: "out", To: "post2", In: "in"},
+			{From: "fin1", Out: "out", To: "jnc", In: "in"},
+			{From: "fin2", Out: "out", To: "jnc", In: "in"},
+			{From: "jnc", Out: "out", To: "after", In: "in"},
+		},
+	}
+	if err := g.Check(workflow.PR); err != nil {
+		t.Fatalf("g.Check: %v", err)
+	}
+	if probs := e.ui.templateProblems(g, workflow.PR); len(probs) != 0 {
+		t.Fatalf("unexpected templateProblems: %v", probs)
+	}
+	rawG, _ := json.Marshal(g)
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(rawG), derek); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 1: pr_ready -> cond=no -> fin1 (frontier-super) -> post1 (NO /r/ button).
+	r1, err := e.ui.startWorkflow(t.Context(), ws, workflow.PR, "evready", 42, false, derek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitRunDone(t, e.st, r1)
+
+	// Run 2: pr_activity -> cond=yes -> fin2 (local-fast) -> post2 (HAS /r/ button).
+	r2, err := e.ui.startWorkflow(t.Context(), ws, workflow.PR, "evact", 42, false, derek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitRunDone(t, e.st, r2)
+
+	mu.Lock()
+	gotCalls := append([]string(nil), calls...)
+	gotComments := append([]string(nil), comments...)
+	mu.Unlock()
+
+	if len(gotCalls) != 2 || gotCalls[0] != "frontier-super" || gotCalls[1] != "local-fast" {
+		t.Fatalf("expected [frontier-super local-fast], got %v", gotCalls)
+	}
+	if len(gotComments) != 2 {
+		t.Fatalf("expected 2 comments, got %d", len(gotComments))
+	}
+	if strings.Contains(gotComments[0], "/r/") {
+		t.Fatalf("Round 1 Super Agent review must not include escalation link:\n%s", gotComments[0])
+	}
+	if !strings.Contains(gotComments[1], "/r/") {
+		t.Fatalf("Round 2 Default Agent review must include escalation link:\n%s", gotComments[1])
+	}
+	steps2, _ := e.st.WorkflowSteps(r2)
+	if !strings.Contains(steps2["after"].Output, "Reviewed by local-fast.") {
+		t.Fatalf("expected Junction downstream step to receive re-review report, got %q", steps2["after"].Output)
+	}
+}
+
 func waitRunDone(t *testing.T, st *store.Store, id int64) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
