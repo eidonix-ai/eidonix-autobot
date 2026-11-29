@@ -505,26 +505,40 @@ func (s *Store) expired(table string, cutoff int64, complete func(ws int64) bool
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var gone []int64
+	type expRow struct {
+		id, ws, item, last, closed int64
+		state                      string
+	}
+	var all []expRow
 	for rows.Next() {
-		var id, ws, item, last, closed int64
-		var state string
-		if err := rows.Scan(&id, &ws, &item, &last, &state, &closed); err != nil {
+		var r expRow
+		if err := rows.Scan(&r.id, &r.ws, &r.item, &r.last, &r.state, &r.closed); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		end := last // a conversation continued after its item closed is kept from its last turn
+		all = append(all, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	// Evaluate complete(ws) only after closing rows so callers that query the Store
+	// (e.g. index.Ready) do not deadlock on SQLite's single-connection pool.
+	var gone []int64
+	for _, r := range all {
+		end := r.last // a conversation continued after its item closed is kept from its last turn
 		switch {
-		case state == "open":
+		case r.state == "open":
 			continue
-		case state == "" && item != 0 && !complete(ws):
+		case r.state == "" && r.item != 0 && !complete(r.ws):
 			continue
-		case state != "":
-			end = max(last, closed)
+		case r.state != "":
+			end = max(r.last, r.closed)
 		}
 		if end < cutoff {
-			gone = append(gone, id)
+			gone = append(gone, r.id)
 		}
 	}
-	return gone, rows.Err()
+	return gone, nil
 }

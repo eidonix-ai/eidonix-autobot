@@ -130,28 +130,44 @@ func (s *Store) PrunePages(at time.Time, complete func(ws int64) bool) (int, err
 	if err != nil {
 		return 0, err
 	}
-	var gone []string
+	type pageRow struct {
+		id     string
+		ws     int64
+		made   int64
+		state  string
+		closed int64
+	}
+	var all []pageRow
 	for rows.Next() {
-		var id, state string
-		var ws, made, closed int64
-		if err := rows.Scan(&id, &ws, &made, &state, &closed); err != nil {
+		var r pageRow
+		if err := rows.Scan(&r.id, &r.ws, &r.made, &r.state, &r.closed); err != nil {
 			rows.Close()
 			return 0, err
 		}
-		end := made
-		switch {
-		case state == "open":
-			continue
-		case state == "" && !complete(ws):
-			continue
-		case state != "":
-			end = max(made, closed)
-		}
-		if end < cutoff {
-			gone = append(gone, id)
-		}
+		all = append(all, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
 	}
 	rows.Close()
+	// Evaluate complete(ws) only after closing rows so callers that query the Store
+	// (e.g. index.Ready) do not deadlock on SQLite's single-connection pool.
+	var gone []string
+	for _, r := range all {
+		end := r.made
+		switch {
+		case r.state == "open":
+			continue
+		case r.state == "" && !complete(r.ws):
+			continue
+		case r.state != "":
+			end = max(r.made, r.closed)
+		}
+		if end < cutoff {
+			gone = append(gone, r.id)
+		}
+	}
 	for _, id := range gone {
 		if _, err := s.db.Exec(`DELETE FROM published WHERE uuid = ?`, id); err != nil {
 			return 0, err

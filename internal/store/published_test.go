@@ -62,3 +62,42 @@ func TestRetentionDeletesPages(t *testing.T) {
 		t.Errorf("pages %s %s %s %s", a, b, d, e)
 	}
 }
+
+// Regression test: Retain passes index.Ready as the complete callback, which queries the Store.
+// Neither PrunePages nor expired() may hold an open rows cursor while invoking complete, or
+// SQLite's single-connection pool deadlocks.
+func TestPruneRunsCompleteQueriesStore(t *testing.T) {
+	st := open(t)
+	admin := mustUser(t, st, "admin", true)
+	ws, _ := st.CreateWorkspace("o/r", admin, "", "")
+	at := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
+	c, _, err := st.OpenCase(ws, 99, "pr", "x", "opened")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := st.Publish(c, "report", "text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`UPDATE published SET created_at = ? WHERE uuid = ?`, at.Add(-40*24*time.Hour).Unix(), id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`INSERT INTO conversations (workspace_id, kind, item, node_id, created_at, last_turn_at, deleted) VALUES (?, 'pr', 99, 'n1', ?, ?, 0)`, ws.ID, at.Add(-40*24*time.Hour).Unix(), at.Add(-40*24*time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := st.PruneRuns(at, func(wsID int64) bool {
+			return st.IndexGet(wsID, "complete") != ""
+		})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("PruneRuns failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("PruneRuns deadlocked when complete callback queried Store")
+	}
+}
