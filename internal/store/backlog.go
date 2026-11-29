@@ -16,22 +16,58 @@ type BacklogCandidate struct {
 	UpdatedAt   time.Time
 }
 
-// BacklogCandidates returns open, non-slim items of kind that have neither a real case file nor any
-// prior non-dry workflow run of kind, ordered newest or oldest first.
-func (s *Store) BacklogCandidates(wsID int64, kind, order string, limit int) ([]BacklogCandidate, error) {
+// BacklogCandidates returns open, non-slim items of kind that have no real case file, no active or
+// queued run, and no prior non-dry run from eventNode (so labeling-only intake/draft runs that do
+// not open a case file remain eligible for backlog resolution). order is "newest", "oldest", or
+// "priority" (P0->P1->P2->P3->unlabeled, then bug->performance->enhancement->docs, skipping
+// deferred/non-actionable labels).
+func (s *Store) BacklogCandidates(wsID int64, kind, eventNode, order string, limit int) ([]BacklogCandidate, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	dir := "DESC"
-	if order == "oldest" {
-		dir = "ASC"
+	extraFilter := ""
+	orderBy := "i.number DESC"
+	switch order {
+	case "oldest":
+		orderBy = "i.number ASC"
+	case "priority":
+		extraFilter = `
+		  AND NOT EXISTS (
+			SELECT 1 FROM item_labels l
+			WHERE l.workspace_id = i.workspace_id AND l.number = i.number
+			  AND LOWER(l.label) IN ('duplicate', 'wontfix', 'invalid', 'triage:superseded', 'triage:verify-for-closure', 'triage:design-review', 'triage:needs-info')
+		  )`
+		orderBy = `
+			COALESCE((
+				SELECT MIN(CASE LOWER(l.label)
+					WHEN 'priority:p0' THEN 0 WHEN 'p0' THEN 0
+					WHEN 'priority:p1' THEN 1 WHEN 'p1' THEN 1
+					WHEN 'priority:p2' THEN 2 WHEN 'p2' THEN 2
+					WHEN 'priority:p3' THEN 3 WHEN 'p3' THEN 3
+					ELSE 4 END)
+				FROM item_labels l WHERE l.workspace_id = i.workspace_id AND l.number = i.number
+			), 4) ASC,
+			COALESCE((
+				SELECT MIN(CASE LOWER(l.label)
+					WHEN 'bug' THEN 0 WHEN 'kind:bug' THEN 0
+					WHEN 'performance' THEN 1
+					WHEN 'enhancement' THEN 2 WHEN 'feature' THEN 2 WHEN 'kind:feature' THEN 2
+					WHEN 'documentation' THEN 3 WHEN 'docs' THEN 3
+					ELSE 4 END)
+				FROM item_labels l WHERE l.workspace_id = i.workspace_id AND l.number = i.number
+			), 4) ASC,
+			i.number DESC`
 	}
 	rows, err := s.db.Query(`SELECT i.number, i.title, i.draft, i.author, i.association, i.base_ref, i.additions, i.deletions, i.body, i.updated_at
 		FROM items i
 		WHERE i.workspace_id = ? AND i.kind = ? AND i.state = 'open' AND i.slim = 0
 		  AND NOT EXISTS (SELECT 1 FROM cases c WHERE c.workspace_id = i.workspace_id AND c.number = i.number AND c.dry_run_of = 0)
-		  AND NOT EXISTS (SELECT 1 FROM workflow_runs r WHERE r.workspace_id = i.workspace_id AND r.kind = i.kind AND r.item = i.number AND r.dry_run = 0)
-		ORDER BY i.number `+dir+` LIMIT ?`, wsID, kind, limit)
+		  AND NOT EXISTS (
+			SELECT 1 FROM workflow_runs r
+			WHERE r.workspace_id = i.workspace_id AND r.kind = i.kind AND r.item = i.number AND r.dry_run = 0
+			  AND (r.status IN ('running', 'queued') OR (? != '' AND r.event_node = ?))
+		  )`+extraFilter+`
+		ORDER BY `+orderBy+` LIMIT ?`, wsID, kind, eventNode, eventNode, limit)
 	if err != nil {
 		return nil, err
 	}

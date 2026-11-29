@@ -21,8 +21,9 @@
   <div class="row">
     <label>Order
       <select name="backlog_order">
-        <option value="newest"{{if ne .S.BacklogOrder "oldest"}} selected{{end}}>Newest first</option>
+        <option value="newest"{{if and (ne .S.BacklogOrder "oldest") (ne .S.BacklogOrder "priority")}} selected{{end}}>Newest first</option>
         <option value="oldest"{{if eq .S.BacklogOrder "oldest"}} selected{{end}}>Oldest first</option>
+        <option value="priority"{{if eq .S.BacklogOrder "priority"}} selected{{end}}>Highest priority first</option>
       </select></label>
     <label><span class="lbl">Idle slots <span class="info" tabindex="0" data-tip="Starts at most 1 catch-up run per 30s tick while active PR/Issue runs are below this cap (and below workspace Runs at once).">ⓘ</span></span>
       <input type="number" name="idle_slots" min="1" max="20" value="{{if .S.IdleSlots}}{{.S.IdleSlots}}{{else}}1{{end}}"></label>

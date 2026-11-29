@@ -166,10 +166,10 @@ func (s *Server) backlogIdleFor(wsID int64, maxSlots int) bool {
 func (s *Server) tryBacklogNode(ctx context.Context, ws *store.Workspace, kind string, g workflow.Graph, evNode workflow.Node, ev workflow.EventSettings, maxSlots int) (bool, error) {
 	ev = ev.WithOptOut(s.optOut(ws))
 	order := ev.BacklogOrder
-	if order != "oldest" {
+	if order != "oldest" && order != "priority" {
 		order = "newest"
 	}
-	cands, err := s.st.BacklogCandidates(ws.ID, kind, order, 50)
+	cands, err := s.st.BacklogCandidates(ws.ID, kind, evNode.ID, order, 50)
 	if err != nil {
 		return false, err
 	}

@@ -165,3 +165,93 @@ func TestBacklogCatchUpPRAndIssue(t *testing.T) {
 		}
 	}
 }
+
+func TestBacklogPriorityOrderAndIntakeLabelEligibility(t *testing.T) {
+	e := newEnv(t)
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+
+	isEv := workflow.DefaultEvent(workflow.IssueBacklog)
+	isEv.BacklogOrder = "priority"
+	isEv.IdleSlots = 1
+	isG := workflow.Graph{
+		Nodes: []workflow.Node{
+			{ID: "evopen", Type: "issue_opened"},
+			{ID: "evis", Type: workflow.IssueBacklog, Settings: raw(isEv)},
+			{ID: "ceis", Type: workflow.CaseEntry, Name: "Note", Settings: raw(workflow.CaseEntrySettings{Entry: "Resolved #{issue:number}", Finalize: true})},
+		},
+		Links: []workflow.Link{{From: "evis", Out: "out", To: "ceis", In: "in"}},
+	}
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.Issue, 0, string(raw(isG)), derek); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetWorkflowLive(ws.ID, workflow.Issue, true, derek); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.IndexSet(ws.ID, "backfill_phase", "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify UI renders and saves backlog_order="priority".
+	b := e.signIn("derek")
+	if _, form := b.get("/w/o/r/workflows/issue/nodes/evis"); !strings.Contains(form, `value="priority"`) {
+		t.Fatalf("Issue Backlog form missing priority option:\n%s", form)
+	}
+	w, _ := e.st.Workflow(ws.ID, workflow.Issue)
+	if code, _, out := b.post("/w/o/r/workflows/issue/nodes/evis", url.Values{
+		"csrf": {b.csrf()}, "version": {itoa(int64(w.Version))}, "name": {"Issue Backlog"},
+		"backlog_order": {"priority"}, "idle_slots": {"1"},
+	}); code != http.StatusOK {
+		t.Fatalf("save priority order: %d %s", code, out)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	seed := []struct {
+		num    int
+		labels []string
+	}{
+		{101, []string{"priority:P2", "performance"}},
+		{102, []string{"priority:P1", "enhancement"}},
+		{103, []string{"priority:P1", "bug"}},
+		{104, []string{"priority:P0", "bug"}},
+		{105, []string{"priority:P1", "bug", "triage:design-review"}}, // deferred -> skipped
+		{106, []string{"priority:P0", "duplicate"}},                  // non-actionable -> skipped
+		{107, nil},                                                   // unlabeled -> last
+	}
+	for _, s := range seed {
+		it := store.Item{Number: s.num, Kind: workflow.Issue, Title: "Issue", State: "open", Author: "alice", Labels: s.labels, Updated: now}
+		if err := e.st.SaveItem(ws.ID, it, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Issue #104 already ran a labeling-only issue_opened run (no case file created, status="done"):
+	// it must STILL be the #1 candidate for Issue Backlog!
+	if _, err := e.st.StartWorkflowRun(store.WorkflowRun{
+		WorkspaceID: ws.ID, Kind: workflow.Issue, EventNode: "evopen", Item: 104, Graph: "{}", Status: "done",
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	cands, err := e.st.BacklogCandidates(ws.ID, workflow.Issue, "evis", "priority", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int
+	for _, c := range cands {
+		got = append(got, c.Number)
+	}
+	want := []int{104, 103, 102, 101, 107}
+	if len(got) != len(want) {
+		t.Fatalf("priority candidates = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("priority candidates = %v, want %v", got, want)
+		}
+	}
+}

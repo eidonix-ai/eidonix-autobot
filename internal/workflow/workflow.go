@@ -425,7 +425,7 @@ type EventSettings struct {
 	CooldownSeconds int    `json:"cooldown_seconds,omitempty"` // per-channel cooldown in seconds; 0 is none
 
 	// PR Backlog / Issue Backlog only: idle catch-up on open items with no case file yet.
-	BacklogOrder  string `json:"backlog_order,omitempty"`  // "newest" or "oldest"
+	BacklogOrder  string `json:"backlog_order,omitempty"`  // "newest", "oldest", or "priority"
 	IdleSlots     int    `json:"idle_slots,omitempty"`     // max concurrent runs when idle (1..20)
 	IncludeDrafts bool   `json:"include_drafts,omitempty"` // PR Backlog only: also catch up draft PRs
 
@@ -507,8 +507,8 @@ func (s EventSettings) Check(typ string) error {
 		return nil
 	}
 	if IsBacklogEvent(typ) {
-		if s.BacklogOrder != "" && s.BacklogOrder != "newest" && s.BacklogOrder != "oldest" {
-			return errors.New("choose newest or oldest first")
+		if s.BacklogOrder != "" && s.BacklogOrder != "newest" && s.BacklogOrder != "oldest" && s.BacklogOrder != "priority" {
+			return errors.New("choose newest, oldest, or highest priority first")
 		}
 		if s.IdleSlots < 1 || s.IdleSlots > 20 {
 			return errors.New("idle slots must be from 1 to 20")
@@ -636,8 +636,11 @@ func (s EventSettings) SummaryFor(typ string) string {
 	}
 	if IsBacklogEvent(typ) {
 		order := "newest first"
-		if s.BacklogOrder == "oldest" {
+		switch s.BacklogOrder {
+		case "oldest":
 			order = "oldest first"
+		case "priority":
+			order = "highest priority first"
 		}
 		slots := s.IdleSlots
 		if slots < 1 {
@@ -703,7 +706,7 @@ func EventFromForm(typ string, get func(string) string, all func(string) []strin
 	if IsBacklogEvent(typ) {
 		slots, _ := strconv.Atoi(strings.TrimSpace(get("idle_slots")))
 		order := strings.TrimSpace(get("backlog_order"))
-		if order != "oldest" {
+		if order != "oldest" && order != "priority" {
 			order = "newest"
 		}
 		s := EventSettings{BacklogOrder: order, IdleSlots: slots, IncludeDrafts: get("include_drafts") == "on"}
