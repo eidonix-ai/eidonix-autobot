@@ -586,4 +586,8 @@
       });
     }).catch(function () { show('Not saved: Autobot could not be reached.', true); });
   });
+  document.addEventListener('submit', function (e) {
+    var msg = e.target && e.target.getAttribute && e.target.getAttribute('data-confirm');
+    if (msg && !window.confirm(msg)) { e.preventDefault(); }
+  });
 })();

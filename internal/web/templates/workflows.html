@@ -6,6 +6,43 @@
   {{if and (ne .ActiveTab "discord") (ne .ActiveTab "lfa")}}<a href="{{.WS.Path}}/items/{{.Kind}}">{{range .Tabs}}{{if eq .Kind $.Kind}}{{.Label}}{{end}}{{end}}</a>{{end}}
   <a href="{{.WS.Path}}/workflow-runs">Runs</a>
   <span class="wf-status" id="wf-status" role="status"></span>
+  {{if not .EmptyLFA}}
+  <details class="wf-page-pop wf-lib-pop"><summary class="button secondary">Library{{if .Library}} ({{len .Library}}){{end}}</summary>
+    <div class="panel stack wf-page-form">
+      <form method="post" action="{{.Base}}/library" class="stack">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <label>Save current workflow as <input name="name" maxlength="80" placeholder="e.g. v554 baseline (6 lenses + Neon)" required autocomplete="off"></label>
+        <label>Notes (optional) <input name="description" maxlength="400" placeholder="What makes this variant notable" autocomplete="off"></label>
+        <div><button>Save to library</button></div>
+      </form>
+      {{if .Library}}
+      <hr class="wf-lib-sep">
+      <ul class="wf-lib-list">
+        {{range .Library}}
+        <li class="wf-lib-item">
+          <div class="wf-lib-meta">
+            <strong>{{.Name}}</strong> <span class="muted">v{{.SourceVersion}} · {{tsShort .CreatedAt}}{{with .CreatedBy}} · {{.}}{{end}}</span>
+            {{with .Description}}<div class="muted wf-lib-desc">{{.}}</div>{{end}}
+          </div>
+          <div class="row wf-lib-actions">
+            <form method="post" action="{{$.Base}}/library/{{.ID}}/load" data-confirm="Replace the current canvas with &quot;{{.Name}}&quot;? (Save the current canvas to the library first if you want to keep it.)">
+              <input type="hidden" name="csrf" value="{{$.CSRF}}">
+              <button class="secondary">Load</button>
+            </form>
+            <form method="post" action="{{$.Base}}/library/{{.ID}}/delete" data-confirm="Delete saved snapshot &quot;{{.Name}}&quot;?">
+              <input type="hidden" name="csrf" value="{{$.CSRF}}">
+              <button class="danger">Delete</button>
+            </form>
+          </div>
+        </li>
+        {{end}}
+      </ul>
+      {{else}}
+      <p class="muted wf-lib-empty">No saved snapshots for this workflow type yet.</p>
+      {{end}}
+    </div>
+  </details>
+  {{end}}
   {{if .IsLFA}}
     {{with .KickOffNode}}<button type="button" id="wf-kickoff" data-node="{{.}}">Kick Off…</button>{{end}}
   {{else}}

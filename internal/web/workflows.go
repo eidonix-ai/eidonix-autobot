@@ -284,10 +284,15 @@ func (s *Server) workflowPage(w http.ResponseWriter, r *http.Request) {
 	names, outputs := canvasFacts(g)
 	state, _ := json.Marshal(map[string]any{"version": stored.Version, "graph": g, "summaries": s.summaries(ws, g, kind),
 		"names": names, "outputs": outputs, "continues": continuesFacts(g, kind), "problems": s.templateProblems(g, kind), "types": workflow.TypesFor(kind)})
+	snaps, err := s.st.WorkflowSnapshots(ws.ID, workflow.BaseKind(kind))
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
 	title := workflow.KindLabel(kind) + " workflow · " + ws.Name
 	data := map[string]any{"Title": title,
 		"WS": ws, "Kind": kind, "ActiveTab": workflow.BaseKind(kind), "IsLFA": workflow.IsLFA(kind),
-		"Tabs": tabs, "State": string(state), "Wide": true,
+		"Tabs": tabs, "State": string(state), "Wide": true, "Library": snaps,
 		"Base": ws.Path() + "/workflows/" + kind, "PageError": r.URL.Query().Get("error")}
 	if workflow.IsLFA(kind) {
 		pages, err := s.st.WorkflowPages(ws.ID)

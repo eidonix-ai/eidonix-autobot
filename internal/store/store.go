@@ -108,8 +108,26 @@ ALTER TABLE workflow_runs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE workflow_runs ADD COLUMN retry_after INTEGER NOT NULL DEFAULT 0;
 `
 
+// schemaWorkflowLibrary: named snapshots of workflows per workspace and base kind ("pr", "issue",
+// "discord", "lfa") so teams can archive a working workflow before iterating on a new variant and
+// restore any saved version later.
+const schemaWorkflowLibrary = `
+CREATE TABLE workflow_library (
+	id           INTEGER PRIMARY KEY,
+	workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+	kind         TEXT    NOT NULL,
+	name         TEXT    NOT NULL,
+	description  TEXT    NOT NULL DEFAULT '',
+	graph        TEXT    NOT NULL,
+	source_ver   INTEGER NOT NULL DEFAULT 0,
+	created_by   INTEGER REFERENCES users(id),
+	created_at   INTEGER NOT NULL
+);
+CREATE INDEX workflow_library_ws_kind ON workflow_library (workspace_id, kind, created_at DESC, id DESC);
+`
+
 // migrations[i] takes the schema from version i to i+1. Append only; never edit a released entry.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary}
 
 const schemaV1 = `
 CREATE TABLE users (
