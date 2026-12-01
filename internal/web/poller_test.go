@@ -1040,6 +1040,11 @@ func TestPollerWaitingApprovalDoesNotBlockNewPush(t *testing.T) {
 	_ = p.st.SetWorkflowStep(waitRun, store.WorkflowStep{NodeID: "ap", Status: "waiting"})
 	p.held[waitRun] = true
 
+	// Waiting-only approval runs must not count as active for ItemHasActiveRun either (e.g. code_not_changed).
+	if active, err := p.st.ItemHasActiveRun(p.ws.ID, workflow.PR, 30); err != nil || active {
+		t.Fatalf("ItemHasActiveRun on waiting-only approval = %v, %v; want false", active, err)
+	}
+
 	// Push a new commit: pr_activity must NOT be blocked by the waiting-only approval run.
 	p.editPR(30, func(l *github.Listed) { l.HeadSHA = "sha30new00000" })
 	p.round()

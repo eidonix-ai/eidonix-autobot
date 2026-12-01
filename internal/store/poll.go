@@ -411,11 +411,16 @@ func (s *Store) WorkflowRunning(workspaceID int64, kind, node string, item int) 
 	return n > 0, err
 }
 
-// ItemHasActiveRun reports whether any workflow run of kind is currently running or queued on item.
+// ItemHasActiveRun reports whether any workflow run of kind is currently queued or actively working
+// on item (ignoring runs whose only remaining unfinished step is waiting on a human approval).
 func (s *Store) ItemHasActiveRun(workspaceID int64, kind string, item int) (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT count(*) FROM workflow_runs WHERE workspace_id = ? AND kind = ? AND item = ?
-		AND status IN ('running', 'queued')`, workspaceID, kind, item).Scan(&n)
+	err := s.db.QueryRow(`SELECT count(*) FROM workflow_runs r
+		WHERE r.workspace_id = ? AND r.kind = ? AND r.item = ?
+		  AND (r.status = 'queued' OR (r.status = 'running' AND (
+			NOT EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = r.id AND s.status = 'waiting')
+			OR EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = r.id AND s.status IN ('running', 'pending'))
+		  )))`, workspaceID, kind, item).Scan(&n)
 	return n > 0, err
 }
 
