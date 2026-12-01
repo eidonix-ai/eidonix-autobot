@@ -397,11 +397,17 @@ func (s *Store) PruneEvents(before time.Time) error {
 	return err
 }
 
-// WorkflowRunning reports whether a run from an event node on an item is still going.
+// WorkflowRunning reports whether a run from an event node on an item is still actively working or
+// queued. A run whose only remaining unfinished step is waiting on a human approval does not block
+// new activity (e.g. follow-up pushes arriving while a 24h Discord test approval is still open).
 func (s *Store) WorkflowRunning(workspaceID int64, kind, node string, item int) (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT count(*) FROM workflow_runs WHERE workspace_id = ? AND kind = ? AND event_node = ? AND item = ?
-		AND status IN ('running', 'queued')`, workspaceID, kind, node, item).Scan(&n)
+	err := s.db.QueryRow(`SELECT count(*) FROM workflow_runs r
+		WHERE r.workspace_id = ? AND r.kind = ? AND r.event_node = ? AND r.item = ?
+		  AND (r.status = 'queued' OR (r.status = 'running' AND (
+			NOT EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = r.id AND s.status = 'waiting')
+			OR EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = r.id AND s.status IN ('running', 'pending'))
+		  )))`, workspaceID, kind, node, item).Scan(&n)
 	return n > 0, err
 }
 

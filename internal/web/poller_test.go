@@ -1012,3 +1012,36 @@ func TestPollerDeduplicatesSameHeadAcrossReadyPushesAndBacklog(t *testing.T) {
 	p.round()
 	p.wantRuns(20, 20, 21) // only the seeded backlog run + 2 runs on #20; NO duplicate pr_ready on #21!
 }
+
+func TestPollerWaitingApprovalDoesNotBlockNewPush(t *testing.T) {
+	p := newPollEnv(t)
+	p.addPR(30, false)
+	p.saveGraph("pr_activity", func(s *workflow.EventSettings) {
+		s.Activity = []string{"pushes"}
+		s.QuietMinutes = 0
+		s.CaseExists = false
+	})
+	p.goLive(workflow.PR)
+
+	// Seed a prior pr_activity run on #30 whose review finished and is now only waiting on a 24h approval.
+	waitRun, err := p.st.StartWorkflowRun(store.WorkflowRun{
+		WorkspaceID: p.ws.ID,
+		Kind:        workflow.PR,
+		EventNode:   "ev",
+		Item:        30,
+		HeadSHA:     "sha30old00000",
+		Graph:       `{"nodes":[{"id":"ev","type":"pr_activity"},{"id":"ap","type":"approval"}]}`,
+		Status:      "running",
+	}, []string{"ev", "ap"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.st.SetWorkflowStep(waitRun, store.WorkflowStep{NodeID: "ev", Status: "done", Port: "out"})
+	_ = p.st.SetWorkflowStep(waitRun, store.WorkflowStep{NodeID: "ap", Status: "waiting"})
+	p.held[waitRun] = true
+
+	// Push a new commit: pr_activity must NOT be blocked by the waiting-only approval run.
+	p.editPR(30, func(l *github.Listed) { l.HeadSHA = "sha30new00000" })
+	p.round()
+	p.wantRuns(30, 30)
+}
