@@ -92,4 +92,34 @@ func TestTestIsFilledFromTheLocalCopy(t *testing.T) {
 	if v := fill("https://github.com/o/r/pull/7"); v["pr:title"] != "Retry uploads" || !strings.Contains(v["pr:diff"], "retry()") {
 		t.Fatalf("%q", v)
 	}
+
+	// If the local copy lags behind the run's live pr:head_sha (e.g. a summoned re-review right
+	// after a push before the background indexer synced), startAgent must not hand agents the stale
+	// local commit: it must fall back to GitHub's live PR head (#7 in the fake).
+	e.st.SaveItem(ws.ID, store.Item{Number: 7, Kind: "pr", Title: "Stale indexed #7", Body: "Old body.", State: "open", Author: "carol",
+		Created: at, Updated: at}, nil)
+	e.st.SavePull(ws.ID, 7, store.PullInfo{State: "open", Base: "main", HeadSHA: head, Updated: at})
+	e.st.SaveFiles(ws.ID, 7, []store.ItemFile{{Path: "main.go", Status: "modified", Additions: 2}})
+
+	v7 := map[string]string{
+		"pr":          "https://github.com/o/r/pull/7",
+		"pr:title":    "Retry uploads",
+		"pr:head_sha": "deadbee", // differs from stale local `head`
+	}
+	id2, err := e.ui.startAgent(context.Background(), ws, workflow.PR, workflow.Node{ID: "ag2", Type: workflow.Agent, Name: "Lens"}, a, v7, derek, true, 7)
+	if err != nil {
+		t.Fatalf("start on stale local copy: %v", err)
+	}
+	for i := 0; i < 100; i++ {
+		if r, _ := e.st.AgentRun(id2); r.Status != "running" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if r, _ := e.st.AgentRun(id2); r.Status != "met" {
+		t.Fatalf("stale-fallback agent status = %q, want met", r.Status)
+	}
+	if all := strings.Join(seen(), "\n"); !strings.Contains(all, "Title: Retry uploads") || strings.Contains(all, "Stale indexed #7") {
+		t.Fatalf("expected live GitHub PR #7 rather than stale local copy:\n%.2000s", all)
+	}
 }

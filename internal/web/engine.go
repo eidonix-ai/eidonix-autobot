@@ -84,6 +84,39 @@ func (s *Server) loadItem(ctx context.Context, ws *store.Workspace, kind string,
 	return it, nil
 }
 
+// refreshIndexedItem keeps the local item index (used by read_item and localItem) aligned with the
+// live item just loaded for a workflow run. Without this, a run started immediately after a push or
+// comment can hand agents a stale head_sha/file list until the background indexer catches up.
+func (s *Server) refreshIndexedItem(ctx context.Context, ws *store.Workspace, it *item) {
+	if it == nil || it.number <= 0 || !index.Ready(s.st, ws.ID) {
+		return
+	}
+	token, err := s.token(ws)
+	if err != nil || token == "" {
+		return
+	}
+	stale := false
+	d, err := s.st.ItemIndex(ws.ID).Read(it.number)
+	switch {
+	case err != nil || d.Slim:
+		stale = true
+	case it.kind == workflow.PR && it.pr != nil && it.pr.HeadSHA != "" && d.HeadSHA != it.pr.HeadSHA:
+		stale = true
+	case len(it.comments) > len(d.Discussion):
+		stale = true
+	}
+	if !stale {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	sy := index.New(s.st, s.gh)
+	sy.Pace = 0
+	if _, err := sy.Fetch(rctx, *ws, token, it.number); err != nil {
+		log.Printf("index refresh %s #%d: %v", ws.Name, it.number, err)
+	}
+}
+
 // localItem is a pull request or issue from Autobot's own copies: the item from the local copy of
 // pull requests and issues, a pull request's diff from the local copy of the code. It is nil when
 // they do not have it in full; the caller then reads GitHub.
@@ -324,6 +357,7 @@ func (s *Server) startWorkflowOnPort(ctx context.Context, ws *store.Workspace, k
 	if err != nil {
 		return 0, err
 	}
+	s.refreshIndexedItem(ctx, ws, it)
 	rs := &runState{ws: ws, g: g, it: it, builtIn: it.values(ws), tags: map[string]string{}, by: by}
 	rs.builtIn["repo:opt_out"] = s.optOut(ws)
 	var caseFile *store.Case // whether the item has a case file is part of the event's verdict

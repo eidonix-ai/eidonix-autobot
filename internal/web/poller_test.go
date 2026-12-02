@@ -1023,26 +1023,31 @@ func TestPollerWaitingApprovalDoesNotBlockNewPush(t *testing.T) {
 	})
 	p.goLive(workflow.PR)
 
-	// Seed a prior pr_activity run on #30 whose review finished and is now only waiting on a 24h approval.
+	// Seed a prior pr_activity run on #30 whose review finished and is now only waiting on a 24h approval,
+	// with downstream steps (e.g. Run Hardware Test -> Post Results) still pending behind that approval.
 	waitRun, err := p.st.StartWorkflowRun(store.WorkflowRun{
 		WorkspaceID: p.ws.ID,
 		Kind:        workflow.PR,
 		EventNode:   "ev",
 		Item:        30,
 		HeadSHA:     "sha30old00000",
-		Graph:       `{"nodes":[{"id":"ev","type":"pr_activity"},{"id":"ap","type":"approval"}]}`,
+		Graph:       `{"nodes":[{"id":"ev","type":"pr_activity"},{"id":"ap","type":"approval"},{"id":"after","type":"post"}]}`,
 		Status:      "running",
-	}, []string{"ev", "ap"}, nil)
+	}, []string{"ev", "ap", "after"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = p.st.SetWorkflowStep(waitRun, store.WorkflowStep{NodeID: "ev", Status: "done", Port: "out"})
 	_ = p.st.SetWorkflowStep(waitRun, store.WorkflowStep{NodeID: "ap", Status: "waiting"})
+	_ = p.st.SetWorkflowStep(waitRun, store.WorkflowStep{NodeID: "after", Status: "pending"})
 	p.held[waitRun] = true
 
-	// Waiting-only approval runs must not count as active for ItemHasActiveRun either (e.g. code_not_changed).
+	// Waiting-only approval runs (even with downstream pending steps) must not count as active.
 	if active, err := p.st.ItemHasActiveRun(p.ws.ID, workflow.PR, 30); err != nil || active {
 		t.Fatalf("ItemHasActiveRun on waiting-only approval = %v, %v; want false", active, err)
+	}
+	if running, err := p.st.WorkflowRunning(p.ws.ID, workflow.PR, "ev", 30); err != nil || running {
+		t.Fatalf("WorkflowRunning on waiting-only approval = %v, %v; want false", running, err)
 	}
 
 	// Push a new commit: pr_activity must NOT be blocked by the waiting-only approval run.

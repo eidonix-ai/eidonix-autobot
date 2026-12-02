@@ -164,8 +164,9 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 	seen := time.Now() // what the run reads of the item, it reads from here on
 	if m := prLinkRE.FindStringSubmatch(values["pr"]); m != nil && strings.EqualFold(m[1], ws.Name) {
 		num, _ := strconv.Atoi(m[2])
-		// Autobot's own copy first; GitHub only when it does not have the pull request.
-		if it := s.localItem(ctx, ws, workflow.PR, num); it != nil {
+		// Autobot's own copy first, unless it lags behind the run's live head_sha; GitHub otherwise.
+		wantHead := strings.TrimSpace(values["pr:head_sha"])
+		if it := s.localItem(ctx, ws, workflow.PR, num); it != nil && (wantHead == "" || strings.HasPrefix(it.pr.HeadSHA, wantHead)) {
 			info, files = it.pr, it.files
 		} else {
 			var err error

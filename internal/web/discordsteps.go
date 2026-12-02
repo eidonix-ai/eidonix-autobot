@@ -324,6 +324,7 @@ func (s *Server) runState(ctx context.Context, id int64) (*runState, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.refreshIndexedItem(lctx, ws, it)
 	rs := &runState{ws: ws, run: run, g: g, it: it, builtIn: it.values(ws), tags: map[string]string{}}
 	if run.StartedByID != 0 {
 		rs.by, _ = s.st.User(run.StartedByID)
