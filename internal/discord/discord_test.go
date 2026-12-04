@@ -70,3 +70,32 @@ func TestVerify(t *testing.T) {
 		t.Fatal("a bad signature passed")
 	}
 }
+
+func TestForumTagsAndAppliedTags(t *testing.T) {
+	var created map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/channels/42":
+			io.WriteString(w, `{"id":"42","available_tags":[{"id":"t1","name":"flashinfer"},{"id":"t2","name":"hyperflare-recipes"}]}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/channels/42/threads":
+			json.NewDecoder(r.Body).Decode(&created)
+			io.WriteString(w, `{"id":"99","channel_id":"99","message":{"id":"100"}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	API = srv.URL
+	b := Bot{Token: "tok"}
+	tags, err := b.ForumTags(context.Background(), "42")
+	if err != nil || len(tags) != 2 || tags[0].ID != "t1" || tags[0].Name != "flashinfer" {
+		t.Fatalf("ForumTags: %+v %v", tags, err)
+	}
+	if _, err := b.CreatePost(context.Background(), "42", "[flashinfer] PR #225: fix", Message{Text: "body", Tags: []string{"t1"}}); err != nil {
+		t.Fatalf("CreatePost: %v", err)
+	}
+	applied, _ := created["applied_tags"].([]any)
+	if created["name"] != "[flashinfer] PR #225: fix" || len(applied) != 1 || applied[0] != "t1" {
+		t.Fatalf("created thread: %+v", created)
+	}
+}

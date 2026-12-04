@@ -50,7 +50,7 @@ func TestApprovalOnDiscord(t *testing.T) {
 		ap, _ = e.st.ApprovalFor(id, "ap")
 		return ap != nil && ap.Message != ""
 	})
-	if len(discordSent) < 2 || !strings.Contains(discordSent[0], "PR #7: Retry uploads") || !strings.Contains(discordSent[1], "Run Retry uploads on cn7?") || !strings.Contains(discordSent[1], `"custom_id":"ap:`) {
+	if len(discordSent) < 2 || !strings.Contains(discordSent[0], "[r] PR #7: Retry uploads") || !strings.Contains(discordSent[1], "Run Retry uploads on cn7?") || !strings.Contains(discordSent[1], `"custom_id":"ap:`) {
 		t.Fatalf("sent %q", discordSent)
 	}
 	pub2, priv2, _ := ed25519.GenerateKey(nil)

@@ -263,3 +263,24 @@ func TestPostOncePerItem(t *testing.T) {
 		t.Fatalf("Where() = %q, want %q", got, "GitHub · once")
 	}
 }
+
+func TestDiscordRepoTitleAndSummaryHeader(t *testing.T) {
+	if got := discordItemTitle("local-inference-lab/flashinfer", workflow.PR, 225, "cap hairpin"); got != "[flashinfer] PR #225: cap hairpin" {
+		t.Fatalf("got %q", got)
+	}
+	if got := discordItemTitle("NVIDIA/hyperflare-inference", workflow.Issue, 732, "engram"); got != "[hyperflare-inference] Issue #732: engram" {
+		t.Fatalf("got %q", got)
+	}
+	p := newPostEnv(t, "local-inference-lab/flashinfer")
+	fakeComments, discordSent = nil, nil
+	step := p.run(t, workflow.PostSettings{Message: "Summary body", Discord: true, Summary: true})
+	if step.Status != "done" || len(discordSent) < 2 {
+		t.Fatalf("step=%+v dc=%v", step, discordSent)
+	}
+	if !strings.Contains(discordSent[0], "[flashinfer] PR #7: Retry uploads") {
+		t.Fatalf("thread create missing repo prefix: %s", discordSent[0])
+	}
+	if !strings.Contains(discordSent[1], "**[flashinfer] PR #7: Retry uploads**") {
+		t.Fatalf("summary edit missing repo prefix: %s", discordSent[1])
+	}
+}

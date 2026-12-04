@@ -174,6 +174,25 @@ type Message struct {
 	// ReplyTo, when set, sends the message as a reply to that message id in the same channel,
 	// pinging only the replied-to message's author (never @everyone, roles, or text mentions).
 	ReplyTo string
+	// Tags, when set on CreatePost, applies those forum tag IDs to the new thread.
+	Tags []string
+}
+
+// ForumTag is a tag configured on a Discord forum channel.
+type ForumTag struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// ForumTags returns the available tags configured on a forum channel.
+func (b Bot) ForumTags(ctx context.Context, forum string) ([]ForumTag, error) {
+	var ch struct {
+		AvailableTags []ForumTag `json:"available_tags"`
+	}
+	if err := b.call(ctx, "GET", "/channels/"+forum, nil, &ch); err != nil {
+		return nil, err
+	}
+	return ch.AvailableTags, nil
 }
 
 type multipartBody struct {
@@ -253,7 +272,11 @@ func (b Bot) CreatePost(ctx context.Context, forum, title string, m Message) (*P
 			ID string `json:"id"`
 		} `json:"message"`
 	}
-	body := m.body(map[string]any{"name": title, "message": map[string]any{}})
+	extra := map[string]any{"name": title, "message": map[string]any{}}
+	if len(m.Tags) > 0 {
+		extra["applied_tags"] = m.Tags
+	}
+	body := m.body(extra)
 	if err := b.call(ctx, "POST", "/channels/"+forum+"/threads", body, &thread); err != nil {
 		return nil, err
 	}

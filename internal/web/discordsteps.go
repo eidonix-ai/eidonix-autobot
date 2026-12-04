@@ -46,12 +46,12 @@ func (s *Server) toDiscord(ctx context.Context, rs *runState) (*discord.Bot, str
 	if thread != "" {
 		return b, thread, summary, nil
 	}
-	what := "PR"
-	if rs.it.kind == workflow.Issue {
-		what = "Issue"
-	}
-	title := fmt.Sprintf("%s #%d: %s", what, rs.it.number, rs.it.title)
-	p, err := b.CreatePost(ctx, forum, title, discord.Message{Text: fmt.Sprintf("**%s**\n%s\n\nThe summary of findings appears here.", title, rs.it.url)})
+	title := discordItemTitle(rs.ws.Name, rs.it.kind, rs.it.number, rs.it.title)
+	tags := matchingForumTags(ctx, b, forum, rs.ws.Name)
+	p, err := b.CreatePost(ctx, forum, title, discord.Message{
+		Text: fmt.Sprintf("**%s**\n%s\n\nThe summary of findings appears here.", title, rs.it.url),
+		Tags: tags,
+	})
 	if err != nil {
 		return nil, "", "", fmt.Errorf("opening the case's post on Discord: %v", err)
 	}
@@ -61,6 +61,48 @@ func (s *Server) toDiscord(ctx context.Context, rs *runState) (*discord.Bot, str
 	return b, p.Channel, p.ID, nil
 }
 
+// discordRepoPrefix returns the repository short name (after "owner/") for compact Discord titles.
+func discordRepoPrefix(wsName string) string {
+	wsName = strings.TrimSpace(wsName)
+	if _, repo, ok := strings.Cut(wsName, "/"); ok && repo != "" {
+		return repo
+	}
+	return wsName
+}
+
+// discordItemTitle formats a Discord forum thread title and summary heading including the repo name.
+func discordItemTitle(wsName, kind string, number int, title string) string {
+	what := "PR"
+	if kind == workflow.Issue {
+		what = "Issue"
+	}
+	if repo := discordRepoPrefix(wsName); repo != "" {
+		return fmt.Sprintf("[%s] %s #%d: %s", repo, what, number, title)
+	}
+	return fmt.Sprintf("%s #%d: %s", what, number, title)
+}
+
+// matchingForumTags returns any forum tag IDs matching the workspace's repo name or full owner/repo.
+// Errors are ignored so missing tags or permissions never block opening the post.
+func matchingForumTags(ctx context.Context, b *discord.Bot, forum, wsName string) []string {
+	avail, err := b.ForumTags(ctx, forum)
+	if err != nil || len(avail) == 0 {
+		return nil
+	}
+	repo := discordRepoPrefix(wsName)
+	var ids []string
+	for _, t := range avail {
+		name := strings.TrimSpace(t.Name)
+		if name == "" || t.ID == "" {
+			continue
+		}
+		if strings.EqualFold(name, repo) || strings.EqualFold(name, wsName) {
+			ids = append(ids, t.ID)
+		}
+	}
+	return ids
+}
+
 // discordStep posts in the case's forum post, or, with summary, replaces the post's first message.
 func (s *Server) discordStep(ctx context.Context, rs *runState, summary bool, text string) stepOutcome {
 	b, thread, first, err := s.toDiscord(ctx, rs)
@@ -68,11 +110,7 @@ func (s *Server) discordStep(ctx context.Context, rs *runState, summary bool, te
 		return stepOutcome{err: err}
 	}
 	if summary {
-		what := "PR"
-		if rs.it.kind == workflow.Issue {
-			what = "Issue"
-		}
-		head := fmt.Sprintf("**%s #%d: %s**\n%s\n\n", what, rs.it.number, rs.it.title, rs.it.url)
+		head := fmt.Sprintf("**%s**\n%s\n\n", discordItemTitle(rs.ws.Name, rs.it.kind, rs.it.number, rs.it.title), rs.it.url)
 		if err := b.Edit(ctx, thread, first, discord.Message{Text: head + text}); err != nil {
 			return stepOutcome{err: fmt.Errorf("updating the summary on Discord: %v", err)}
 		}
