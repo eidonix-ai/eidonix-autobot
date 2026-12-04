@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"github.com/eidonix-ai/autobot/internal/github"
 	"github.com/eidonix-ai/autobot/internal/index"
 	"github.com/eidonix-ai/autobot/internal/store"
+	"github.com/eidonix-ai/autobot/internal/workflow"
 )
 
 // checkRepo confirms the repository name exists on GitHub, using token when there is one, and
@@ -88,6 +90,13 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.fail(w, err)
 		return
+	}
+	for _, kind := range []string{workflow.PR, workflow.Issue} {
+		if raw := workflow.StarterGraph(kind, ws.Name, login); raw != "" {
+			if _, err := s.st.SaveWorkflow(ws.ID, kind, 0, raw, me(r)); err != nil {
+				log.Printf("seeding %s starter workflow for %s: %v", kind, ws.Name, err)
+			}
+		}
 	}
 	http.Redirect(w, r, ws.Path(), http.StatusSeeOther)
 }

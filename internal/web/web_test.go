@@ -674,3 +674,42 @@ func TestPublicWorkspaceIdentity(t *testing.T) {
 		t.Fatal("history lacks the removal")
 	}
 }
+
+func TestCreateWorkspaceSeedsStarterWorkflows(t *testing.T) {
+	e := newEnv(t)
+	e.user("derek", true)
+	d := e.signIn("derek")
+	code, loc, _ := d.post("/workspaces", url.Values{
+		"csrf": {d.csrf()}, "name": {"NVIDIA/hyperflare-inference"},
+	})
+	if code != http.StatusSeeOther || loc != "/w/NVIDIA/hyperflare-inference" {
+		t.Fatalf("create workspace: %d %q", code, loc)
+	}
+	ws, err := e.st.Workspace("NVIDIA/hyperflare-inference")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"pr", "issue"} {
+		w, err := e.st.Workflow(ws.ID, kind)
+		if err != nil {
+			t.Fatalf("workflow %s: %v", kind, err)
+		}
+		if w.Version != 1 || w.Live {
+			t.Errorf("%s starter: version=%d live=%v, want version=1 live=false", kind, w.Version, w.Live)
+		}
+		if code, body := d.get(ws.Path() + "/workflows/" + kind); code != http.StatusOK || !strings.Contains(body, "decide malicious") {
+			t.Errorf("GET %s workflow page: %d", kind, code)
+		}
+	}
+	// Verify workspace Workflows card links directly to PR, Issue, and Runs pages.
+	_, wsBody := d.get(ws.Path())
+	for _, want := range []string{
+		`href="/w/NVIDIA/hyperflare-inference/workflows/pr">Pull requests</a>`,
+		`href="/w/NVIDIA/hyperflare-inference/workflows/issue">Issues</a>`,
+		`href="/w/NVIDIA/hyperflare-inference/workflow-runs">Runs</a>`,
+	} {
+		if !strings.Contains(wsBody, want) {
+			t.Errorf("workspace card missing %s", want)
+		}
+	}
+}

@@ -80,8 +80,8 @@ func (srv *Server) stepTemplates(n workflow.Node, kind string, defs workflow.Mod
 			err = s.CheckRun()
 		}
 		return s, []string{s.Question, s.Request}, err
-	case workflow.Junction:
-		return nil, nil, errors.New("a Node only connects links: there is nothing to test")
+	case workflow.Junction, workflow.ModelOverride:
+		return nil, nil, errors.New("this block only routes or overrides models: there is nothing to test by itself")
 	case workflow.Condition, workflow.TestRun:
 		return nil, nil, errors.New("this block needs a real pull request or issue: shift-click the event block to run the workflow, perhaps as a dry run")
 	}
