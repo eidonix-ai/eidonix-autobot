@@ -221,3 +221,53 @@ func TestSwapPutsTheOldMirrorBack(t *testing.T) {
 		t.Error("an .old folder was left behind")
 	}
 }
+
+// A mirror whose local ref/pack is corrupted ("bad object" / broken repack) self-heals on Sync
+// via a fresh clone and atomic swap instead of staying permanently wedged.
+func TestSelfHealCorruptMirror(t *testing.T) {
+	s := newSource(t)
+	s.seed()
+	m := newMirrors(t, s)
+	gitPath, argsLog, _ := wrapper(t, s.realGit)
+	m.Git = gitPath
+
+	syncPulls(t, m, 1, 2)
+	if n := clones(argsLog); n != 1 {
+		t.Fatalf("initial clones = %d, want 1", n)
+	}
+
+	// Corrupt a local ref and write garbage into a pack file so git fetch fails with corruption.
+	badRef := filepath.Join(m.path(1), "refs", "pull", "999", "head")
+	if err := os.MkdirAll(filepath.Dir(badRef), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badRef, []byte("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	packs, _ := filepath.Glob(filepath.Join(m.path(1), "objects", "pack", "*.idx"))
+	if len(packs) == 0 {
+		t.Fatal("expected at least one pack .idx file")
+	}
+	for _, p := range packs {
+		if err := os.Chmod(p, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("not-a-valid-pack-index"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Push a new commit so git fetch has to negotiate against the corrupted local packs.
+	s.commit("trigger-fetch", map[string]string{"trigger.txt": "x\n"})
+	s.push("main")
+
+	syncPulls(t, m, 1, 2)
+	if st := m.Status(1); st.Err != "" || !st.Ready {
+		t.Fatalf("expected corrupt mirror to self-heal, got status %+v", st)
+	}
+	if n := clones(argsLog); n != 2 {
+		t.Fatalf("expected a self-healing fresh clone (2 total), got %d", n)
+	}
+	if _, err := os.Stat(badRef); err == nil {
+		t.Error("corrupt ref survived self-healing fresh clone")
+	}
+}

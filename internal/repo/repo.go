@@ -198,6 +198,11 @@ func (m *Mirrors) Sync(ctx context.Context, id int64, name, token string, pulls 
 	s.write.Lock()
 	err := m.sync(ctx, id, name, token, pulls)
 	s.write.Unlock()
+	if err != nil && m.Ready(id) && isCorruptMirrorErr(err) {
+		if healed := m.heal(ctx, id, name, token, pulls, s); healed == nil {
+			err = nil
+		}
+	}
 	s.mu.Lock()
 	now := time.Now()
 	if err == nil {
@@ -343,6 +348,53 @@ func (m *Mirrors) refresh(ctx context.Context, id int64, name, token string, pul
 	}
 }
 
+// isCorruptMirrorErr reports whether a git sync failure indicates local mirror pack/ref corruption
+// that a fresh clone can repair (such as a dangling/bad PR object or broken repack).
+func isCorruptMirrorErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, pat := range []string{
+		"bad object",
+		"could not read",
+		"failed to run repack",
+		"task 'gc' failed",
+		"did not send all necessary objects",
+		"unable to load rev-index",
+		"packfile",
+		"corrupt",
+	} {
+		if strings.Contains(msg, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+// heal replaces a corrupted mirror with a fresh clone (throttled by refreshRetry).
+func (m *Mirrors) heal(ctx context.Context, id int64, name, token string, pulls Pulls, s *state) error {
+	s.mu.Lock()
+	waiting := time.Now().Before(s.freshAfter)
+	s.mu.Unlock()
+	if waiting || !s.fresh.TryLock() {
+		return fmt.Errorf("fresh clone throttled or already running")
+	}
+	defer s.fresh.Unlock()
+	tmp, err := m.freshClone(ctx, id, name, token, pulls)
+	if err == nil {
+		if err = m.swap(id, tmp, s); err != nil {
+			os.RemoveAll(tmp)
+		}
+	}
+	if err != nil {
+		s.mu.Lock()
+		s.freshAfter = time.Now().Add(refreshRetry)
+		s.mu.Unlock()
+	}
+	return err
+}
+
 // swap puts the new mirror in the old one's place, under the writer lock, and then deletes the old.
 func (m *Mirrors) swap(id int64, tmp string, s *state) error {
 	dir, old := m.path(id), m.path(id)+".old"
@@ -467,7 +519,7 @@ func (m *Mirrors) git(ctx context.Context, timeout time.Duration, limit int, tok
 func (m *Mirrors) gitEnv(ctx context.Context, timeout time.Duration, limit int, token string, extra []string, args ...string) ([]byte, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, m.Git, append([]string{"-c", "gc.autoDetach=false", "-c", "core.hooksPath=/dev/null"}, args...)...)
+	cmd := exec.CommandContext(ctx, m.Git, append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "gc.autoDetach=false", "-c", "core.hooksPath=/dev/null"}, args...)...)
 	cmd.Env = m.env(token, extra...)
 	cmd.WaitDelay = 5 * time.Second
 	out := &capWriter{limit: limit, cancel: cancel}
