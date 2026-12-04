@@ -65,10 +65,12 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "list_runs",
-			"description": "List recent workflow runs (status, PR/issue number, trigger, dry_run, snapshot_id, duration, error summary).",
+			"description": "List recent workflow runs (status, kind, event_node, PR/issue number, dry_run, snapshot_id, duration).",
 			"inputSchema": schema(map[string]any{
 				"workspace": strProp("Workspace name (owner/repo)"),
+				"kind":      strProp("Optional workflow kind filter: pr, issue, discord"),
 				"item":      intProp("Optional PR or issue number to filter by"),
+				"dry_run":   boolProp("Optional filter: true = dry runs only, false = non-dry runs only"),
 				"limit":     intProp("Max runs to return (default 20, max 100)"),
 			}, "workspace"),
 		},
@@ -162,14 +164,17 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "test_step",
-			"description": "Test a single Decision, Classify, Case Entry, Post (preview only), or Apply Labels (preview only) node on a real PR or issue with zero external writes. Accepts optional snapshot_id.",
+			"description": "Test a single Decision, Classify, Case Entry, Post (preview only), or Apply Labels (preview only) node with zero external writes. Pass from_run_id (or from_run_ids for a batch trial of up to 10 historical runs!) to automatically hydrate {input.report} and upstream step tags from real prior runs, and set compare_with_live=true with snapshot_id for instant side-by-side live vs draft A/B comparison!",
 			"inputSchema": schema(map[string]any{
-				"workspace":   strProp("Workspace name (owner/repo)"),
-				"kind":        strProp("Workflow kind (default: pr)"),
-				"node_id":     strProp("Node ID to test"),
-				"snapshot_id": intProp("Optional draft snapshot ID"),
-				"item":        intProp("PR or issue number to load real context from"),
-				"tags":        map[string]any{"type": "object", "description": "Optional extra tag values (e.g. {'explore.report': '...'})"},
+				"workspace":         strProp("Workspace name (owner/repo)"),
+				"kind":              strProp("Workflow kind (default: pr)"),
+				"node_id":           strProp("Node ID to test"),
+				"snapshot_id":       intProp("Optional draft snapshot ID"),
+				"item":              intProp("PR or issue number to load real context from (optional when from_run_id/from_run_ids is set)"),
+				"from_run_id":       intProp("Optional prior workflow run ID to hydrate upstream outputs ({input.report}, {<tag>}) from"),
+				"from_run_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Optional list of up to 10 prior workflow run IDs for a batch step trial"},
+				"compare_with_live": boolProp("When snapshot_id is set, also run the current active canvas's node on the same inputs for instant A/B comparison (default false)"),
+				"tags":              map[string]any{"type": "object", "description": "Optional extra tag values overriding hydrated values"},
 			}, "workspace", "node_id"),
 		},
 		{
@@ -590,7 +595,9 @@ func (s *Server) mcpGetNode(auth *mcpAuth, raw json.RawMessage) (any, error) {
 func (s *Server) mcpListRuns(auth *mcpAuth, raw json.RawMessage) (any, error) {
 	var args struct {
 		Workspace string `json:"workspace"`
+		Kind      string `json:"kind"`
 		Item      int    `json:"item"`
+		DryRun    *bool  `json:"dry_run"`
 		Limit     int    `json:"limit"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
@@ -607,21 +614,23 @@ func (s *Server) mcpListRuns(auth *mcpAuth, raw json.RawMessage) (any, error) {
 	if limit > 100 {
 		limit = 100
 	}
+	fetchLimit := limit
+	if args.Kind != "" || args.DryRun != nil {
+		fetchLimit = 100
+	}
 	var runs []store.WorkflowRun
 	if args.Item > 0 {
-		runs, err = s.st.WorkflowRunsOfItem(ws.ID, args.Item, limit)
+		runs, err = s.st.WorkflowRunsOfItem(ws.ID, args.Item, fetchLimit)
 	} else {
-		runs, err = s.st.WorkflowRuns(ws.ID, limit)
+		runs, err = s.st.WorkflowRuns(ws.ID, fetchLimit)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if len(runs) > limit {
-		runs = runs[:limit]
-	}
 	type runSummary struct {
 		ID         int64  `json:"id"`
 		Kind       string `json:"kind"`
+		EventNode  string `json:"event_node"`
 		Item       int    `json:"item"`
 		Status     string `json:"status"`
 		DryRun     bool   `json:"dry_run"`
@@ -632,11 +641,18 @@ func (s *Server) mcpListRuns(auth *mcpAuth, raw json.RawMessage) (any, error) {
 		URL        string `json:"url"`
 	}
 	base := s.mcpSiteBase(auth.r)
-	out := make([]runSummary, 0, len(runs))
+	out := make([]runSummary, 0, min(len(runs), limit))
 	for _, r := range runs {
+		if args.Kind != "" && r.Kind != args.Kind {
+			continue
+		}
+		if args.DryRun != nil && r.DryRun != *args.DryRun {
+			continue
+		}
 		it := runSummary{
 			ID:         r.ID,
 			Kind:       r.Kind,
+			EventNode:  r.EventNode,
 			Item:       r.Item,
 			Status:     r.Status,
 			DryRun:     r.DryRun,
@@ -649,6 +665,9 @@ func (s *Server) mcpListRuns(auth *mcpAuth, raw json.RawMessage) (any, error) {
 			it.Took = r.FinishedAt.Sub(r.StartedAt).Round(time.Second).String()
 		}
 		out = append(out, it)
+		if len(out) >= limit {
+			break
+		}
 	}
 	return map[string]any{"workspace": ws.Name, "runs": out}, nil
 }
@@ -1687,52 +1706,110 @@ func (s *Server) mcpUpdateCharter(auth *mcpAuth, raw json.RawMessage) (any, erro
 	return map[string]any{"workspace": ws.Name, "charter_rev": rev}, nil
 }
 
-func (s *Server) mcpTestStep(ctx context.Context, auth *mcpAuth, raw json.RawMessage) (any, error) {
-	if !auth.tok.CanDraft() {
-		return nil, errors.New("testing a step requires a draft- or live-scoped token")
+// hydrateStepValuesFromRun reconstructs upstream output tags ({<tag>}, {<tag>.report}, {<tag>.model},
+// and {input} / {input.report} via incoming links / junctions) from a prior completed workflow run.
+func (s *Server) hydrateStepValuesFromRun(ws *store.Workspace, runID int64, targetNodeID string) (int, map[string]string, error) {
+	run, err := s.st.WorkflowRun(runID)
+	if err != nil || run.WorkspaceID != ws.ID {
+		return 0, nil, fmt.Errorf("from_run_id #%d not found in %s", runID, ws.Name)
 	}
-	var args struct {
-		Workspace  string            `json:"workspace"`
-		Kind       string            `json:"kind"`
-		NodeID     string            `json:"node_id"`
-		SnapshotID int64             `json:"snapshot_id"`
-		Item       int               `json:"item"`
-		Tags       map[string]string `json:"tags"`
-	}
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return nil, err
-	}
-	ws, err := s.mcpWorkspace(auth, args.Workspace)
+	var g workflow.Graph
+	_ = json.Unmarshal([]byte(run.Graph), &g)
+	steps, err := s.st.WorkflowSteps(run.ID)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
-	kind := defaultKind(args.Kind)
-	_, _, g, err := s.mcpLoadGraph(ws, kind, args.SnapshotID)
-	if err != nil {
-		return nil, err
+	rs := &runState{ws: ws, run: run, g: g}
+	values := map[string]string{}
+	outNames := g.OutputNames(run.Kind)
+	byID := map[string]workflow.Node{}
+	for _, n := range g.Nodes {
+		byID[n.ID] = n
+		st := steps[n.ID]
+		if st.Status != "done" {
+			continue
+		}
+		tag := outNames[n.ID]
+		if tag == "" {
+			continue
+		}
+		parts := s.stepParts(rs, source{node: n, step: st})
+		for suffix, v := range parts {
+			values[tag+suffix] = v
+		}
 	}
+	// Resolve {input} / {input.report} / ... by walking backwards from targetNodeID through Junctions
+	// and ModelOverrides along edges that actually fired in run.
+	incoming := map[string][]workflow.Link{}
+	for _, lk := range g.Links {
+		incoming[lk.To] = append(incoming[lk.To], lk)
+	}
+	var firedSources []source
+	seen := map[string]bool{targetNodeID: true}
+	var walk func(id string)
+	walk = func(id string) {
+		for _, lk := range incoming[id] {
+			st, ok := steps[lk.From]
+			if !ok || st.Status != "done" || (lk.Out != "" && st.Port != "" && st.Port != lk.Out) {
+				continue
+			}
+			if seen[lk.From] {
+				continue
+			}
+			seen[lk.From] = true
+			n, ok := byID[lk.From]
+			if !ok {
+				continue
+			}
+			if n.Type == workflow.Junction || n.Type == workflow.ModelOverride {
+				walk(n.ID)
+				continue
+			}
+			firedSources = append(firedSources, source{node: n, step: st})
+		}
+	}
+	walk(targetNodeID)
+	if len(firedSources) > 0 {
+		for k, v := range s.inputValues(rs, firedSources) {
+			values[k] = v
+		}
+	}
+	return run.Item, values, nil
+}
+
+func (s *Server) execSingleStepTest(ctx context.Context, ws *store.Workspace, kind string, g workflow.Graph, nodeID string, item int, extraTags map[string]string, fromRunID int64) (map[string]any, error) {
 	var node *workflow.Node
 	for i := range g.Nodes {
-		if g.Nodes[i].ID == args.NodeID {
+		if g.Nodes[i].ID == nodeID {
 			n := g.Named(g.Nodes[i])
 			node = &n
 			break
 		}
 	}
 	if node == nil {
-		return nil, fmt.Errorf("node %q not found", args.NodeID)
+		return nil, fmt.Errorf("node %q not found", nodeID)
 	}
 	settings, _, err := s.stepTemplates(*node, kind, g.Defaults)
 	if err != nil {
 		return nil, err
 	}
 	values := map[string]string{}
-	maps.Copy(values, args.Tags)
-	if args.Item > 0 {
+	if fromRunID > 0 {
+		runItem, hydrated, err := s.hydrateStepValuesFromRun(ws, fromRunID, nodeID)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(values, hydrated)
+		if item <= 0 {
+			item = runItem
+		}
+	}
+	maps.Copy(values, extraTags)
+	if item > 0 {
 		if kind == workflow.Issue {
-			values["issue"] = fmt.Sprintf("https://github.com/%s/issues/%d", ws.Name, args.Item)
+			values["issue"] = fmt.Sprintf("https://github.com/%s/issues/%d", ws.Name, item)
 		} else {
-			values["pr"] = fmt.Sprintf("https://github.com/%s/pull/%d", ws.Name, args.Item)
+			values["pr"] = fmt.Sprintf("https://github.com/%s/pull/%d", ws.Name, item)
 		}
 	}
 	if err := s.fillFromItem(ctx, ws, values); err != nil {
@@ -1746,26 +1823,109 @@ func (s *Server) mcpTestStep(ctx context.Context, auth *mcpAuth, raw json.RawMes
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"type": "decision", "choice": ans.Choice, "choices": ans.Choices}, nil
+		return map[string]any{"type": "decision", "item": item, "choice": ans.Choice, "choices": ans.Choices}, nil
 	case workflow.ClassifySettings:
 		res, err := s.classify(ctx, ws, st, values)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"type": "classify", "selected": res.Selected, "remove": res.Remove, "summary": res.Summary, "report": res.Report}, nil
+		return map[string]any{"type": "classify", "item": item, "selected": res.Selected, "remove": res.Remove, "summary": res.Summary, "report": res.Report}, nil
 	case workflow.PostSettings:
-		return map[string]any{"type": "post_preview", "where": st.Where(), "trial": st.Trial, "rendered": workflow.Render(st.Message, values)}, nil
+		return map[string]any{"type": "post_preview", "item": item, "where": st.Where(), "trial": st.Trial, "rendered": workflow.Render(st.Message, values)}, nil
 	case workflow.CaseEntrySettings:
-		return map[string]any{"type": "case_entry_preview", "finalize": st.Finalize, "rendered": workflow.Render(st.Entry, values)}, nil
+		return map[string]any{"type": "case_entry_preview", "item": item, "finalize": st.Finalize, "rendered": workflow.Render(st.Entry, values)}, nil
 	case workflow.ApplyLabelsSettings:
 		add := workflow.ParseLabelList(workflow.Render(st.Add, values))
 		rem := workflow.ParseLabelList(workflow.Render(st.Remove, values))
 		cur := workflow.ParseLabelList(values["pr:labels"] + "," + values["issue:labels"])
 		toAdd, toRemove := workflow.ComputeLabelDiff(cur, add, rem, workflow.ParseLabelList(st.ReplacePrefixes))
-		return map[string]any{"type": "apply_labels_preview", "trial": st.Trial, "add": toAdd, "remove": toRemove}, nil
+		return map[string]any{"type": "apply_labels_preview", "item": item, "trial": st.Trial, "add": toAdd, "remove": toRemove}, nil
 	default:
 		return nil, fmt.Errorf("test_step supports decision, classify, post, case_entry, and apply_labels blocks; use start_dry_run to test Agent or full workflows")
 	}
+}
+
+func (s *Server) mcpTestStep(ctx context.Context, auth *mcpAuth, raw json.RawMessage) (any, error) {
+	if !auth.tok.CanDraft() {
+		return nil, errors.New("testing a step requires a draft- or live-scoped token")
+	}
+	var args struct {
+		Workspace       string            `json:"workspace"`
+		Kind            string            `json:"kind"`
+		NodeID          string            `json:"node_id"`
+		SnapshotID      int64             `json:"snapshot_id"`
+		Item            int               `json:"item"`
+		FromRunID       int64             `json:"from_run_id"`
+		FromRunIDs      []int64           `json:"from_run_ids"`
+		CompareWithLive bool              `json:"compare_with_live"`
+		Tags            map[string]string `json:"tags"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return nil, err
+	}
+	ws, err := s.mcpWorkspace(auth, args.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	kind := defaultKind(args.Kind)
+	_, _, targetGraph, err := s.mcpLoadGraph(ws, kind, args.SnapshotID)
+	if err != nil {
+		return nil, err
+	}
+	var liveGraph workflow.Graph
+	if args.CompareWithLive && args.SnapshotID > 0 {
+		_, liveGraph, err = s.loadWorkflow(ws, kind)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Batch mode when from_run_ids is provided (up to 10 historical runs in one MCP call!).
+	if len(args.FromRunIDs) > 0 {
+		if len(args.FromRunIDs) > 10 {
+			return nil, errors.New("from_run_ids supports at most 10 runs per batch")
+		}
+		var results []map[string]any
+		for _, rid := range args.FromRunIDs {
+			entry := map[string]any{"from_run_id": rid}
+			draftRes, derr := s.execSingleStepTest(ctx, ws, kind, targetGraph, args.NodeID, 0, args.Tags, rid)
+			if derr != nil {
+				entry["error"] = derr.Error()
+			} else {
+				entry["result"] = draftRes
+			}
+			if args.CompareWithLive && args.SnapshotID > 0 {
+				liveRes, lerr := s.execSingleStepTest(ctx, ws, kind, liveGraph, args.NodeID, 0, args.Tags, rid)
+				if lerr != nil {
+					entry["live_error"] = lerr.Error()
+				} else {
+					entry["live_result"] = liveRes
+				}
+			}
+			results = append(results, entry)
+		}
+		return map[string]any{
+			"batch":             true,
+			"node_id":           args.NodeID,
+			"snapshot_id":       args.SnapshotID,
+			"compare_with_live": args.CompareWithLive && args.SnapshotID > 0,
+			"results":           results,
+		}, nil
+	}
+
+	res, err := s.execSingleStepTest(ctx, ws, kind, targetGraph, args.NodeID, args.Item, args.Tags, args.FromRunID)
+	if err != nil {
+		return nil, err
+	}
+	if args.CompareWithLive && args.SnapshotID > 0 {
+		liveRes, lerr := s.execSingleStepTest(ctx, ws, kind, liveGraph, args.NodeID, args.Item, args.Tags, args.FromRunID)
+		if lerr != nil {
+			res["live_error"] = lerr.Error()
+		} else {
+			res["live_result"] = liveRes
+		}
+	}
+	return res, nil
 }
 
 func (s *Server) mcpStartDryRun(ctx context.Context, auth *mcpAuth, raw json.RawMessage) (any, error) {

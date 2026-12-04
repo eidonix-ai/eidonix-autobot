@@ -380,6 +380,19 @@ func TestMCPDraftWorkflowGuardrailsDryRunAndPromote(t *testing.T) {
 		t.Fatalf("get_agent_run: isErr=%v msg=%s out=%v", isErr, msg, arOut)
 	}
 
+	// Batch A/B step test hydrating upstream outputs directly from prior runs!
+	isErr, batchRes, msg := mcpToolCall(t, e.srv, draftTok, "test_step", map[string]any{
+		"workspace": ws.Name, "kind": "pr", "snapshot_id": snapID, "node_id": "pst",
+		"from_run_ids": []int64{baseRunID, dryRunID}, "compare_with_live": true,
+	})
+	if isErr || batchRes["batch"] != true || len(batchRes["results"].([]any)) != 2 {
+		t.Fatalf("batch test_step failed: isErr=%v msg=%s out=%v", isErr, msg, batchRes)
+	}
+	firstBatch := batchRes["results"].([]any)[1].(map[string]any)["result"].(map[string]any)
+	if !strings.Contains(firstBatch["rendered"].(string), "Draft prompt ran cleanly!") || !strings.Contains(firstBatch["rendered"].(string), "_Final review by `ds41`._") {
+		t.Fatalf("hydrated batch test_step missing upstream outputs: %v", firstBatch)
+	}
+
 	// 8. Live workflow is STILL untouched before human promotion!
 	curBefore, _ := e.st.Workflow(ws.ID, workflow.PR)
 	if strings.Contains(curBefore.Graph, "DRAFT_PROMPT_MARKER") {
