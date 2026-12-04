@@ -931,3 +931,26 @@ func (s *Store) PruneComments(ws int64, number int, kind string, keep []int64) e
 	}
 	return nil
 }
+
+// HasContributorRecord reports whether author has any merged pull request in workspace ws or has
+// been recorded with a contributor/member/collaborator/owner GitHub association in the local index.
+func (s *Store) HasContributorRecord(ws int64, author string) (bool, error) {
+	if strings.TrimSpace(author) == "" {
+		return false, nil
+	}
+	var ok int
+	err := s.db.QueryRow(`SELECT 1 FROM items
+		WHERE workspace_id = ? AND author = ? COLLATE NOCASE
+		  AND ((kind = 'pr' AND merged = 1) OR association IN ('OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR'))
+		LIMIT 1`, ws, author).Scan(&ok)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = s.db.QueryRow(`SELECT 1 FROM item_comments
+			WHERE workspace_id = ? AND author = ? COLLATE NOCASE
+			  AND association IN ('OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR')
+			LIMIT 1`, ws, author).Scan(&ok)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+	}
+	return ok == 1, err
+}

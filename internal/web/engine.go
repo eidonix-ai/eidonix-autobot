@@ -353,6 +353,9 @@ func (s *Server) startWorkflowOnPort(ctx context.Context, ws *store.Workspace, k
 	if t, _ := workflow.TypeOf(ev.Type); !t.Event {
 		return 0, errors.New("a workflow runs from an event block")
 	}
+	if ev.Type == workflow.PRSuperReview {
+		return 0, errors.New("PR Super Review escalates a completed review; trigger it from a GitHub comment or an authenticated /r/ link")
+	}
 	it, err := s.loadItem(ctx, ws, kind, number)
 	if err != nil {
 		return 0, err
@@ -559,7 +562,7 @@ func (s *Server) drive(rs *runState) {
 		}
 		for _, l := range incoming[id] {
 			src := steps[l.From]
-			if nodes[l.From].Type == workflow.Junction {
+			if nodes[l.From].Type == workflow.Junction || nodes[l.From].Type == workflow.ModelOverride {
 				for _, s := range inputsFrom(l.From) {
 					add(s)
 				}
@@ -582,7 +585,7 @@ func (s *Server) drive(rs *runState) {
 	holding, slotFree := s.holdsSlot(rs.run.ID), 0
 	isSlotFree := func(n workflow.Node) bool {
 		switch n.Type {
-		case workflow.Approval, workflow.TestRun, workflow.Post:
+		case workflow.Approval, workflow.TestRun, workflow.Post, workflow.ModelOverride:
 			return true
 		case workflow.Agent:
 			if a, err := workflow.AgentSettingsOf(n, rs.run.Kind); err == nil && len(a.Machines) > 0 {
@@ -1055,6 +1058,19 @@ func (s *Server) runStep(rs *runState, n workflow.Node, sources []source, tags, 
 	if n.Type == workflow.Junction { // a Node does no work: its output is what came into it
 		return stepOutcome{port: "out", output: s.inputValues(rs, firedOnly(sources))["input"]}
 	}
+	if n.Type == workflow.ModelOverride {
+		mo, err := workflow.SettingsOf(n, workflow.DefaultModelOverride())
+		if err != nil {
+			return stepOutcome{err: err}
+		}
+		if err := mo.Check(); err != nil {
+			return stepOutcome{err: err}
+		}
+		if ref := mo.ResolveModel(rs.g.Defaults); !ref.Set() {
+			return stepOutcome{err: errors.New("model override has no model configured (set a model or workflow Super Agent default)")}
+		}
+		return stepOutcome{port: "out", output: "Model override: " + mo.Summary(rs.g.Defaults)}
+	}
 	values := map[string]string{}
 	for k, v := range tags {
 		values[k] = v
@@ -1144,6 +1160,16 @@ func (s *Server) runStep(rs *runState, n workflow.Node, sources []source, tags, 
 		a, err := s.agentSettings(n, kind)
 		if err == nil {
 			a = a.WithDefaults(rs.g.Defaults)
+			if !a.EffectiveNoTools() {
+				if steps, serr := s.st.WorkflowSteps(rs.run.ID); serr == nil {
+					if ref, tier, ok := s.effectiveModelOverride(rs, steps, n.ID); ok && ref.Set() {
+						a.Model = ref
+						if tier != "" {
+							a.ModelTier = tier
+						}
+					}
+				}
+			}
 			err = a.Check(kind)
 		}
 		if err != nil {

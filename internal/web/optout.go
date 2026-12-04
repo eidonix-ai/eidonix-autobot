@@ -157,6 +157,9 @@ func (s *Server) optedOutBy(ctx context.Context, ws *store.Workspace, g workflow
 	}
 	if len(rules) == 0 {
 		for _, n := range g.Nodes {
+			if n.Type == workflow.PRSuperReview {
+				continue
+			}
 			if t, _ := workflow.TypeOf(n.Type); t.Event {
 				if ev, err := workflow.EventSettingsOf(n); err == nil && strings.TrimSpace(ev.SummonPhrase) != "" {
 					rules = append(rules, summonRule{ev.SummonPhrase, ev.TrustedOnly})

@@ -65,6 +65,30 @@ func (s *Store) SuperReviewToken(token string) (*SuperReviewToken, error) {
 	return &t, nil
 }
 
+// LatestSuperReviewToken returns the most recent escalation token minted for (workspaceID, item, headSHA),
+// whether unused or already claimed, or ErrNotFound when none exists for that commit.
+func (s *Store) LatestSuperReviewToken(workspaceID int64, item int, headSHA string) (*SuperReviewToken, error) {
+	var t SuperReviewToken
+	var createdAt, usedAt int64
+	err := s.db.QueryRow(`SELECT token, workspace_id, source_run, item, head_sha, node_id, created_at, used_at, new_run
+		FROM super_review_tokens
+		WHERE workspace_id = ? AND item = ? AND head_sha = ?
+		ORDER BY created_at DESC, rowid DESC
+		LIMIT 1`, workspaceID, item, headSHA).Scan(
+		&t.Token, &t.WorkspaceID, &t.SourceRun, &t.Item, &t.HeadSHA, &t.NodeID, &createdAt, &usedAt, &t.NewRun)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	t.CreatedAt = time.Unix(createdAt, 0)
+	if usedAt != 0 {
+		t.UsedAt = time.Unix(usedAt, 0)
+	}
+	return &t, nil
+}
+
 // ClaimSuperReviewToken atomically marks token used if it has not been used yet.
 func (s *Store) ClaimSuperReviewToken(token string) (bool, error) {
 	res, err := s.db.Exec(`UPDATE super_review_tokens SET used_at = ? WHERE token = ? AND used_at = 0`, now(), token)

@@ -21,12 +21,14 @@ import (
 	"github.com/eidonix-ai/autobot/internal/workflow"
 )
 
-// superReviewTrigger is stored in workflow_runs.trigger_data for a run launched from a one-time
-// GitHub review escalation link (/r/{token}).
+// superReviewTrigger is stored in workflow_runs.trigger_data for a run launched from a PR Super
+// Review escalation (either via GitHub summon or the authenticated /r/{token} page).
 type superReviewTrigger struct {
 	SuperReviewOf int64  `json:"super_review_of,omitempty"`
 	NodeID        string `json:"node_id,omitempty"`
+	EscNodeID     string `json:"esc_node_id,omitempty"`
 	Model         string `json:"model,omitempty"`
+	RequestedBy   string `json:"requested_by,omitempty"`
 }
 
 func isSuperReviewRun(triggerData string) bool {
@@ -54,6 +56,8 @@ func runTriggerTag(g workflow.Graph, run *store.WorkflowRun) string {
 				return "backlog"
 			case "pr_draft":
 				return "draft"
+			case workflow.PRSuperReview:
+				return "super_review"
 			default:
 				return n.Type
 			}
@@ -62,20 +66,105 @@ func runTriggerTag(g workflow.Graph, run *store.WorkflowRun) string {
 	return ""
 }
 
-// findEscalationNode walks incoming links backwards from postNodeID through junctions and no-tool
-// formatters to find the nearest upstream agent node eligible for Super Agent escalation.
-// It returns ("", false) if the run is dry, non-PR, already escalated, lacks a configured Super Agent
-// default, or if the upstream agent already ran as Super Agent.
-func (s *Server) findEscalationNode(rs *runState, postNodeID string) (string, bool) {
-	if rs == nil || rs.run == nil || rs.run.DryRun || rs.run.Kind != workflow.PR || rs.run.Item == 0 {
-		return "", false
+// findSuperReviewNode locates an explicit PR Super Review event block on the canvas whose outgoing
+// links reach targetNodeID. Escalation is strictly opt-in via a visible canvas block: if no such
+// linked block exists, returns ok=false.
+func findSuperReviewNode(g workflow.Graph, targetNodeID string) (workflow.Node, workflow.EventSettings, bool) {
+	for _, n := range g.Nodes {
+		if n.Type != workflow.PRSuperReview {
+			continue
+		}
+		if g.ReachableFrom(n.ID)[targetNodeID] {
+			ev, err := workflow.EventSettingsOf(n)
+			if err != nil {
+				continue
+			}
+			return n, ev, true
+		}
 	}
-	if isSuperReviewRun(rs.run.TriggerData) || !rs.g.Defaults.Super.Set() {
-		return "", false
+	return workflow.Node{}, workflow.EventSettings{}, false
+}
+
+// effectiveModelOverride walks backwards from targetID along links that fired ("done" on the
+// link's output port) in this run to see whether an upstream Model Override block applies to
+// targetID. A "next"-scoped override stops applying once the path crosses a completed non-NoTools
+// Agent block; a "downstream"-scoped override propagates through all downstream Agent blocks.
+func (s *Server) effectiveModelOverride(rs *runState, steps map[string]store.WorkflowStep, targetID string) (workflow.ModelRef, string, bool) {
+	if rs == nil {
+		return workflow.ModelRef{}, "", false
+	}
+	byID := map[string]workflow.Node{}
+	for _, n := range rs.g.Nodes {
+		byID[n.ID] = n
+	}
+	incoming := map[string][]workflow.Link{}
+	for _, lk := range rs.g.Links {
+		incoming[lk.To] = append(incoming[lk.To], lk)
+	}
+	type visitKey struct {
+		id           string
+		crossedAgent bool
+	}
+	type item struct {
+		id           string
+		crossedAgent bool
+	}
+	seen := map[visitKey]bool{{id: targetID}: true}
+	queue := []item{{id: targetID, crossedAgent: false}}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, lk := range incoming[cur.id] {
+			src, ok := steps[lk.From]
+			if !ok || src.Status != "done" || src.Port != lk.Out {
+				continue
+			}
+			n, ok := byID[lk.From]
+			if !ok {
+				continue
+			}
+			if n.Type == workflow.ModelOverride {
+				mo, err := workflow.SettingsOf(n, workflow.DefaultModelOverride())
+				if err != nil {
+					continue
+				}
+				if cur.crossedAgent && mo.EffectiveScope() != "downstream" {
+					continue
+				}
+				if ref := mo.ResolveModel(rs.g.Defaults); ref.Set() {
+					return ref, mo.ModelTier, true
+				}
+				continue
+			}
+			nextCrossed := cur.crossedAgent
+			if n.Type == workflow.Agent {
+				if a, err := s.agentSettings(n, rs.run.Kind); err == nil && !a.EffectiveNoTools() {
+					nextCrossed = true
+				}
+			}
+			vk := visitKey{id: n.ID, crossedAgent: nextCrossed}
+			if !seen[vk] {
+				seen[vk] = true
+				queue = append(queue, item{id: n.ID, crossedAgent: nextCrossed})
+			}
+		}
+	}
+	return workflow.ModelRef{}, "", false
+}
+
+// findEscalationTarget walks incoming links backwards from postNodeID through junctions and no-tool
+// formatters to find the nearest upstream review agent node that is explicitly linked from a
+// PR Super Review block on the canvas and has an effective override model configured.
+func (s *Server) findEscalationTarget(rs *runState, postNodeID string) (workflow.Node, workflow.EventSettings, string, workflow.ModelRef, bool) {
+	if rs == nil || rs.run == nil || rs.run.DryRun || rs.run.Kind != workflow.PR || rs.run.Item == 0 {
+		return workflow.Node{}, workflow.EventSettings{}, "", workflow.ModelRef{}, false
+	}
+	if isSuperReviewRun(rs.run.TriggerData) {
+		return workflow.Node{}, workflow.EventSettings{}, "", workflow.ModelRef{}, false
 	}
 	steps, err := s.st.WorkflowSteps(rs.run.ID)
 	if err != nil {
-		return "", false
+		return workflow.Node{}, workflow.EventSettings{}, "", workflow.ModelRef{}, false
 	}
 	byID := map[string]workflow.Node{}
 	for _, n := range rs.g.Nodes {
@@ -113,21 +202,37 @@ func (s *Server) findEscalationNode(rs *runState, postNodeID string) (string, bo
 				continue
 			}
 			if a.ModelTier == "super" {
-				return "", false
+				return workflow.Node{}, workflow.EventSettings{}, "", workflow.ModelRef{}, false
 			}
-			return n.ID, true
+			escNode, ev, linked := findSuperReviewNode(rs.g, n.ID)
+			if !linked {
+				return workflow.Node{}, workflow.EventSettings{}, "", workflow.ModelRef{}, false
+			}
+			def := ev.EffectiveSuperModel(rs.g.Defaults)
+			if !def.Set() && len(ev.AllowedModels) > 0 {
+				def = ev.AllowedModels[0]
+			}
+			if !def.Set() {
+				return workflow.Node{}, workflow.EventSettings{}, "", workflow.ModelRef{}, false
+			}
+			// If this review node already executed under a Super Model Override block (e.g. Merge
+			// Risk Decision routed medium/high risk through Model Override: Super), suppress escalation.
+			if overRef, overTier, overridden := s.effectiveModelOverride(rs, steps, n.ID); overridden && (overTier == "super" || overRef == def) {
+				return workflow.Node{}, workflow.EventSettings{}, "", workflow.ModelRef{}, false
+			}
+			return escNode, ev, n.ID, def, true
 		}
-		if n.Type == workflow.Junction {
+		if n.Type == workflow.Junction || n.Type == workflow.ModelOverride {
 			queue = append(queue, incoming[cur]...)
 		}
 	}
-	return "", false
+	return workflow.Node{}, workflow.EventSettings{}, "", workflow.ModelRef{}, false
 }
 
 // fillSuperReviewTags lazily mints a one-time escalation token when a Post block's template
-// references {run:super_review_url} or {run:super_review_callout}. On Super Agent runs, dry runs,
-// or runs without a Super Agent default, both tags render empty so the same Post template works
-// identically for local and frontier reviews.
+// references {run:super_review_url} or {run:super_review_callout} AND an explicit PR Super Review
+// block on the canvas links to the upstream review node. On Super Agent runs, dry runs, or canvases
+// without a linked PR Super Review block, both tags render empty.
 func (s *Server) fillSuperReviewTags(rs *runState, n workflow.Node, msg string, values map[string]string) {
 	wantsURL := strings.Contains(msg, "{run:super_review_url}")
 	wantsCallout := strings.Contains(msg, "{run:super_review_callout}")
@@ -136,12 +241,8 @@ func (s *Server) fillSuperReviewTags(rs *runState, n workflow.Node, msg string, 
 	}
 	values["run:super_review_url"] = ""
 	values["run:super_review_callout"] = ""
-	targetNode, ok := s.findEscalationNode(rs, n.ID)
+	_, ev, targetNode, _, ok := s.findEscalationTarget(rs, n.ID)
 	if !ok {
-		return
-	}
-	base := strings.TrimRight(s.siteAddress(), "/")
-	if base == "" {
 		return
 	}
 	headSHA := ""
@@ -153,8 +254,22 @@ func (s *Server) fillSuperReviewTags(rs *runState, n workflow.Node, msg string, 
 		log.Printf("workflow run %d: minting super review token: %v", rs.run.ID, err)
 		return
 	}
-	url := base + "/r/" + tok
-	values["run:super_review_url"] = url
+	if base := strings.TrimRight(s.siteAddress(), "/"); base != "" {
+		values["run:super_review_url"] = base + "/r/" + tok
+	}
+	who := ev.SuperAudienceLabel()
+	if who == "" {
+		return // GitHub comment triggering disabled (Autobot-authenticated /r/{token} only)
+	}
+	botLogin := ""
+	if id, _ := s.identity(rs.ws); id != nil {
+		botLogin = id.Login
+	}
+	handle := workflow.SuperSummonHandle(ev.SummonPhrase, botLogin)
+	if handle == "" {
+		return
+	}
+	whoCap := strings.ToUpper(who[:1]) + who[1:]
 	short := headSHA
 	if len(short) > 7 {
 		short = short[:7]
@@ -164,8 +279,8 @@ func (s *Server) fillSuperReviewTags(rs *runState, n workflow.Node, msg string, 
 		onCommit = " on `" + short + "`"
 	}
 	values["run:super_review_callout"] = fmt.Sprintf(
-		"> **Want a frontier second opinion?** If these findings look noisy, [request a one-time SuperAgent Review](%s)%s (~3–4 min; re-adjudicates existing findings without re-running discovery).",
-		url, onCommit,
+		"> **Want a frontier second opinion?** %s can comment `%s super` (or `%s:super`) to run a one-time SuperAgent Review%s (~3–4 min; re-adjudicates existing findings without re-running discovery).",
+		whoCap, handle, handle, onCommit,
 	)
 }
 
@@ -213,37 +328,89 @@ type superModelOption struct {
 	Value    string
 	Label    string
 	Selected bool
+	Ref      workflow.ModelRef
 }
 
-func (s *Server) superReviewModels(wsID int64, def workflow.ModelRef) []superModelOption {
+// allowedSuperReviewModels resolves the models offered for a PR Super Review escalation from the
+// canvas block's AllowedModels and default override model. When AllowedModels is empty, only the
+// single effective default override model is allowed (preventing unrelated workspace models like
+// decision/flash models from appearing in the dropdown).
+func (s *Server) allowedSuperReviewModels(wsID int64, g workflow.Graph, ev workflow.EventSettings) ([]superModelOption, map[workflow.ModelRef]bool, workflow.ModelRef) {
+	def := ev.EffectiveSuperModel(g.Defaults)
 	avail, err := s.st.AvailableModels(wsID)
 	if err != nil {
-		return nil
+		return nil, nil, def
 	}
+	want := map[workflow.ModelRef]bool{}
+	if len(ev.AllowedModels) > 0 {
+		for _, ref := range ev.AllowedModels {
+			if ref.Set() {
+				want[ref] = true
+			}
+		}
+	} else if def.Set() {
+		want[def] = true
+	}
+	allowed := map[workflow.ModelRef]bool{}
 	var out []superModelOption
-	defVal := modelValue(def)
 	for _, m := range avail {
 		if !m.Text {
 			continue
 		}
 		ref := workflow.ModelRef{Provider: m.ProviderID, Model: m.Model}
-		val := modelValue(ref)
+		if !want[ref] {
+			continue
+		}
+		allowed[ref] = true
 		lbl := m.Model
 		if m.ProviderName != "" {
 			lbl += " · " + m.ProviderName
 		}
-		sel := val == defVal
-		if sel {
-			lbl += " (Super Agent)"
-		}
-		out = append(out, superModelOption{Value: val, Label: lbl, Selected: sel})
+		out = append(out, superModelOption{
+			Value: modelValue(ref),
+			Label: lbl,
+			Ref:   ref,
+		})
 	}
-	return out
+	// Ensure the default model is within the allowed set; fall back to the first allowed model.
+	if (!def.Set() || !allowed[def]) && len(out) > 0 {
+		def = out[0].Ref
+	}
+	for i := range out {
+		if out[i].Ref == def {
+			out[i].Selected = true
+			out[i].Label += " (Default)"
+		}
+	}
+	return out, allowed, def
 }
 
-func (s *Server) renderSuperReview(w http.ResponseWriter, status int, data map[string]any) {
+// selectSuperModelFromComment lets a caller optionally name one of the block's explicitly allowed
+// models in their GitHub summon comment (e.g. "@flare-autobot super gemini-4-neon"), falling back
+// to def when none or multiple match.
+func selectSuperModelFromComment(text string, opts []superModelOption, def workflow.ModelRef) workflow.ModelRef {
+	if len(opts) <= 1 {
+		return def
+	}
+	lower := strings.ToLower(text)
+	var matched []workflow.ModelRef
+	for _, o := range opts {
+		if o.Ref.Model != "" && strings.Contains(lower, strings.ToLower(o.Ref.Model)) {
+			matched = append(matched, o.Ref)
+		}
+	}
+	if len(matched) == 1 {
+		return matched[0]
+	}
+	return def
+}
+
+func (s *Server) renderSuperReview(w http.ResponseWriter, r *http.Request, status int, data map[string]any) {
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 	w.Header().Set("Cache-Control", "no-store")
+	if sv, ok := r.Context().Value(ctxKey{}).(*session); ok {
+		data["Me"], data["CSRF"] = sv.user, sv.csrf
+	}
 	t, ok := s.pages["super_review.html"]
 	if !ok {
 		http.Error(w, "missing template", http.StatusInternalServerError)
@@ -265,7 +432,7 @@ func (s *Server) superReviewPage(w http.ResponseWriter, r *http.Request) {
 	token := strings.TrimSpace(r.PathValue("token"))
 	tok, err := s.st.SuperReviewToken(token)
 	if errors.Is(err, store.ErrNotFound) {
-		s.renderSuperReview(w, http.StatusNotFound, map[string]any{
+		s.renderSuperReview(w, r, http.StatusNotFound, map[string]any{
 			"Title":   "Invalid link",
 			"Heading": "Review link not found",
 			"State":   "invalid",
@@ -297,31 +464,32 @@ func (s *Server) superReviewPage(w http.ResponseWriter, r *http.Request) {
 	}
 	if !tok.UsedAt.IsZero() {
 		data["State"] = "used"
-		s.renderSuperReview(w, http.StatusOK, data)
+		s.renderSuperReview(w, r, http.StatusOK, data)
 		return
 	}
-	// Resolve default Super Agent from the source run's graph.
-	var def workflow.ModelRef
-	if src, err := s.st.WorkflowRun(tok.SourceRun); err == nil {
-		var g workflow.Graph
-		if json.Unmarshal([]byte(src.Graph), &g) == nil {
-			def = g.Defaults.Super
+	// Resolve the linked PR Super Review canvas block and its configured allowed models.
+	var g workflow.Graph
+	var ev workflow.EventSettings
+	if src, err := s.st.WorkflowRun(tok.SourceRun); err == nil && json.Unmarshal([]byte(src.Graph), &g) == nil {
+		if _, foundEv, ok := findSuperReviewNode(g, tok.NodeID); ok {
+			ev = foundEv
 		}
 	}
+	models, _, _ := s.allowedSuperReviewModels(ws.ID, g, ev)
 	data["State"] = "ready"
 	data["Nonce"] = s.makeSuperReviewNonce(tok.Token, time.Now())
-	data["Models"] = s.superReviewModels(ws.ID, def)
-	s.renderSuperReview(w, http.StatusOK, data)
+	data["Models"] = models
+	s.renderSuperReview(w, r, http.StatusOK, data)
 }
 
 // triggerSuperReview handles POST /r/{token}: validates the signed nonce, atomically claims the
-// one-time token, and queues a fast re-adjudication starting directly at Final review with the
-// chosen (or default Super Agent) model.
+// one-time token, and queues a fast re-adjudication starting directly at the linked review node
+// with the chosen (or default override) model from the PR Super Review block's allowed model list.
 func (s *Server) triggerSuperReview(w http.ResponseWriter, r *http.Request) {
 	token := strings.TrimSpace(r.PathValue("token"))
 	tok, err := s.st.SuperReviewToken(token)
 	if errors.Is(err, store.ErrNotFound) {
-		s.renderSuperReview(w, http.StatusNotFound, map[string]any{
+		s.renderSuperReview(w, r, http.StatusNotFound, map[string]any{
 			"Title":   "Invalid link",
 			"Heading": "Review link not found",
 			"State":   "invalid",
@@ -353,29 +521,13 @@ func (s *Server) triggerSuperReview(w http.ResponseWriter, r *http.Request) {
 	}
 	if !tok.UsedAt.IsZero() {
 		baseData["State"] = "used"
-		s.renderSuperReview(w, http.StatusOK, baseData)
+		s.renderSuperReview(w, r, http.StatusOK, baseData)
 		return
 	}
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "bad form", http.StatusBadRequest)
 		return
 	}
-	if !s.checkSuperReviewNonce(tok.Token, r.PostForm.Get("nonce"), time.Now()) {
-		baseData["State"] = "ready"
-		baseData["Error"] = "Confirmation expired or invalid. Please click Run SuperAgent Review again."
-		baseData["Nonce"] = s.makeSuperReviewNonce(tok.Token, time.Now())
-		var def workflow.ModelRef
-		if src, serr := s.st.WorkflowRun(tok.SourceRun); serr == nil {
-			var g workflow.Graph
-			if json.Unmarshal([]byte(src.Graph), &g) == nil {
-				def = g.Defaults.Super
-			}
-		}
-		baseData["Models"] = s.superReviewModels(ws.ID, def)
-		s.renderSuperReview(w, http.StatusBadRequest, baseData)
-		return
-	}
-
 	src, err := s.st.WorkflowRun(tok.SourceRun)
 	if err != nil {
 		s.fail(w, err)
@@ -386,25 +538,28 @@ func (s *Server) triggerSuperReview(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	// Resolve chosen model: validate against workspace's available chat models, defaulting to Super Agent.
-	chosen := g.Defaults.Super
+	escNode, ev, _ := findSuperReviewNode(g, tok.NodeID)
+	models, allowed, defModel := s.allowedSuperReviewModels(ws.ID, g, ev)
+
+	if !s.checkSuperReviewNonce(tok.Token, r.PostForm.Get("nonce"), time.Now()) {
+		baseData["State"] = "ready"
+		baseData["Error"] = "Confirmation expired or invalid. Please click Run SuperAgent Review again."
+		baseData["Nonce"] = s.makeSuperReviewNonce(tok.Token, time.Now())
+		baseData["Models"] = models
+		s.renderSuperReview(w, r, http.StatusBadRequest, baseData)
+		return
+	}
+
+	// Resolve chosen model: must be in the PR Super Review block's allowed models list.
+	chosen := defModel
 	if rawModel := strings.TrimSpace(r.PostForm.Get("model")); rawModel != "" {
 		ref := parseModel(rawModel)
-		valid := false
-		if avail, aerr := s.st.AvailableModels(ws.ID); aerr == nil {
-			for _, m := range avail {
-				if m.Text && m.ProviderID == ref.Provider && m.Model == ref.Model {
-					valid = true
-					break
-				}
-			}
-		}
-		if !valid {
+		if !allowed[ref] {
 			baseData["State"] = "ready"
-			baseData["Error"] = "That model is not available for this workspace."
+			baseData["Error"] = "That model is not allowed for this SuperAgent review."
 			baseData["Nonce"] = s.makeSuperReviewNonce(tok.Token, time.Now())
-			baseData["Models"] = s.superReviewModels(ws.ID, g.Defaults.Super)
-			s.renderSuperReview(w, http.StatusBadRequest, baseData)
+			baseData["Models"] = models
+			s.renderSuperReview(w, r, http.StatusBadRequest, baseData)
 			return
 		}
 		chosen = ref
@@ -421,11 +576,15 @@ func (s *Server) triggerSuperReview(w http.ResponseWriter, r *http.Request) {
 	}
 	if !claimed {
 		baseData["State"] = "used"
-		s.renderSuperReview(w, http.StatusOK, baseData)
+		s.renderSuperReview(w, r, http.StatusOK, baseData)
 		return
 	}
 
-	newRunID, err := s.launchSuperReview(r.Context(), ws, src, g, tok.NodeID, chosen)
+	requestedBy := ""
+	if u := me(r); u != nil {
+		requestedBy = u.Username
+	}
+	newRunID, err := s.launchSuperReview(r.Context(), ws, src, g, escNode.ID, tok.NodeID, chosen, requestedBy)
 	if err != nil {
 		_ = s.st.ResetSuperReviewToken(tok.Token)
 		s.fail(w, err)
@@ -434,13 +593,13 @@ func (s *Server) triggerSuperReview(w http.ResponseWriter, r *http.Request) {
 	_ = s.st.SetSuperReviewTokenRun(tok.Token, newRunID)
 	baseData["State"] = "queued"
 	baseData["ChosenModel"] = chosen.Model
-	s.renderSuperReview(w, http.StatusOK, baseData)
+	s.renderSuperReview(w, r, http.StatusOK, baseData)
 }
 
-// launchSuperReview clones sourceRun from targetNodeID with targetNodeID pinned to chosen (or Super
-// Agent), preserves all upstream completed steps, and admits the cloned run through the workspace
-// queue (respecting maintenance mode and concurrency slots).
-func (s *Server) launchSuperReview(ctx context.Context, ws *store.Workspace, src *store.WorkflowRun, g workflow.Graph, targetNodeID string, chosen workflow.ModelRef) (int64, error) {
+// launchSuperReview clones sourceRun from targetNodeID with targetNodeID pinned to chosen,
+// marks escNodeID done when present, preserves all upstream completed steps, and admits the cloned
+// run through the workspace queue (respecting maintenance mode and concurrency slots).
+func (s *Server) launchSuperReview(ctx context.Context, ws *store.Workspace, src *store.WorkflowRun, g workflow.Graph, escNodeID, targetNodeID string, chosen workflow.ModelRef, requestedBy string) (int64, error) {
 	srcSteps, err := s.st.WorkflowSteps(src.ID)
 	if err != nil {
 		return 0, err
@@ -475,14 +634,32 @@ func (s *Server) launchSuperReview(ctx context.Context, ws *store.Workspace, src
 	trigJSON, _ := json.Marshal(superReviewTrigger{
 		SuperReviewOf: src.ID,
 		NodeID:        targetNodeID,
+		EscNodeID:     escNodeID,
 		Model:         chosen.Model,
+		RequestedBy:   requestedBy,
 	})
 
 	// Keep every upstream step outside ReachableFrom(targetNodeID) as already done/skipped with its
 	// saved outputs; reset targetNodeID and everything downstream of it to pending.
+	now := time.Now()
 	downstream := g.ReachableFrom(targetNodeID)
 	steps := make(map[string]store.WorkflowStep, len(g.Nodes))
 	for _, n := range g.Nodes {
+		if escNodeID != "" && n.ID == escNodeID {
+			out := "SuperAgent review requested"
+			if requestedBy != "" {
+				out += " by " + requestedBy
+			}
+			steps[n.ID] = store.WorkflowStep{
+				NodeID:     n.ID,
+				Status:     "done",
+				Port:       "out",
+				Output:     out,
+				StartedAt:  now,
+				FinishedAt: now,
+			}
+			continue
+		}
 		if downstream[n.ID] {
 			steps[n.ID] = store.WorkflowStep{NodeID: n.ID, Status: "pending"}
 			continue
@@ -504,17 +681,25 @@ func (s *Server) launchSuperReview(ctx context.Context, ws *store.Workspace, src
 	if !free {
 		status = "queued"
 	}
+	eventNode := src.EventNode
+	if escNodeID != "" {
+		eventNode = escNodeID
+	}
+	note := fmt.Sprintf("SuperAgent re-review requested from run #%d using %s", src.ID, chosen.Model)
+	if requestedBy != "" {
+		note = fmt.Sprintf("SuperAgent re-review requested by %s from run #%d using %s", requestedBy, src.ID, chosen.Model)
+	}
 	run := store.WorkflowRun{
 		WorkspaceID: ws.ID,
 		Kind:        src.Kind,
-		EventNode:   src.EventNode,
+		EventNode:   eventNode,
 		Item:        src.Item,
 		HeadSHA:     src.HeadSHA,
 		TriggerData: string(trigJSON),
 		DryRun:      false,
 		Graph:       string(rawGraph),
 		Status:      status,
-		Note:        fmt.Sprintf("SuperAgent re-review requested from run #%d using %s", src.ID, chosen.Model),
+		Note:        note,
 	}
 	id, err := s.st.StartClonedWorkflowRun(run, steps)
 	if err != nil {

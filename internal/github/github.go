@@ -522,9 +522,10 @@ func Diff(files []ChangedFile) string {
 
 // Comment is one comment on an issue or pull request.
 type Comment struct {
-	Author string
-	Body   string
-	At     time.Time
+	Author      string
+	Body        string
+	At          time.Time
+	Association string
 }
 
 // Comments lists the conversation comments on an issue or pull request, oldest first, up to 300.
@@ -532,8 +533,9 @@ func (c *Client) Comments(ctx context.Context, token, name string, number int) (
 	var out []Comment
 	for page := 1; page <= 3; page++ {
 		var cs []struct {
-			Body string `json:"body"`
-			User struct {
+			Body        string `json:"body"`
+			Association string `json:"author_association"`
+			User        struct {
 				Login string `json:"login"`
 			} `json:"user"`
 			CreatedAt time.Time `json:"created_at"`
@@ -542,7 +544,7 @@ func (c *Client) Comments(ctx context.Context, token, name string, number int) (
 			return nil, err
 		}
 		for _, x := range cs {
-			out = append(out, Comment{x.User.Login, x.Body, x.CreatedAt})
+			out = append(out, Comment{Author: x.User.Login, Body: x.Body, At: x.CreatedAt, Association: x.Association})
 		}
 		if len(cs) < 100 {
 			break

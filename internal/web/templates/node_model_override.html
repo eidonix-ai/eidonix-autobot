@@ -1,0 +1,22 @@
+{{define "content"}}
+<div class="modal-head"><h2>{{.Type.Label}}</h2><button class="close" type="button" data-close aria-label="Close">✕</button></div>
+{{with .Error}}<p class="error">{{.}}</p>{{end}}
+<form method="post" action="{{.Action}}" class="stack wide node-form step-form">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="version" value="">
+  <p class="hint">Passes upstream inputs straight through while overriding the model used by downstream Agent block(s) on this branch. Place behind a Decision, Condition, or PR Super Review block to switch models without duplicating downstream review blocks.</p>
+  <label>Name <input name="name" value="{{.Name}}" maxlength="60" required autocomplete="off"></label>
+  <label>Model override
+    <select name="model">
+      <option value="super"{{if and (not .S.Model.Set) (eq .S.ModelTier "super")}} selected{{end}}>Super Agent (workflow default{{with .WorkflowSuperLabel}}: {{.}}{{end}})</option>
+      <option value="default"{{if and (not .S.Model.Set) (eq .S.ModelTier "")}} selected{{end}}>Default Agent (workflow default{{with .WorkflowAgentLabel}}: {{.}}{{end}})</option>
+      {{range .Models}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+    </select></label>
+  <fieldset>
+    <legend>Scope</legend>
+    <label class="check"><input type="radio" name="scope" value="next"{{if ne .S.EffectiveScope "downstream"}} checked{{end}}> Next Agent block only (skips no-tool formatters)</label>
+    <label class="check"><input type="radio" name="scope" value="downstream"{{if eq .S.EffectiveScope "downstream"}} checked{{end}}> All downstream Agent blocks on this branch</label>
+  </fieldset>
+  <div class="row"><button>Save</button><button type="button" class="secondary" data-close>Cancel</button></div>
+</form>
+{{end}}

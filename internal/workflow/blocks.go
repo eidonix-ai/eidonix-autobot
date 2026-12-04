@@ -302,10 +302,78 @@ const Junction = "junction"
 // form like any other block's.
 type JunctionSettings struct{}
 
+// ModelOverride is a pass-through block (like Node/Junction) that overrides the model used by
+// downstream Agent block(s) reached on the branch that passed through it. It produces no output
+// tag and passes upstream {input} sources straight through, letting a Decision, Condition, or
+// PR Super Review branch switch models without duplicating downstream Agent blocks.
+const ModelOverride = "model_override"
+
+// ModelOverrideSettings configure a Model Override block.
+type ModelOverrideSettings struct {
+	Model     ModelRef `json:"model,omitempty"`      // explicit model override; empty inherits ModelTier
+	ModelTier string   `json:"model_tier,omitempty"` // "super" (workflow Super Agent, default) or "" (Default Agent)
+	Scope     string   `json:"scope,omitempty"`      // "next" (next non-formatter Agent block only, default) or "downstream" (all downstream Agent blocks)
+}
+
+// DefaultModelOverride is a new Model Override node's settings: Super Agent, next Agent block only.
+func DefaultModelOverride() ModelOverrideSettings {
+	return ModelOverrideSettings{ModelTier: "super", Scope: "next"}
+}
+
+// EffectiveScope returns "downstream" or "next" (default).
+func (s ModelOverrideSettings) EffectiveScope() string {
+	if s.Scope == "downstream" {
+		return "downstream"
+	}
+	return "next"
+}
+
+// ResolveModel returns the effective model for this override block given workflow defaults.
+func (s ModelOverrideSettings) ResolveModel(defs ModelDefaults) ModelRef {
+	if s.Model.Set() {
+		return s.Model
+	}
+	if s.ModelTier == "super" {
+		return defs.Super
+	}
+	return defs.Agent
+}
+
+// Check validates a Model Override node's settings.
+func (s ModelOverrideSettings) Check() error {
+	if s.ModelTier != "" && s.ModelTier != "super" {
+		return errors.New("choose a valid model tier")
+	}
+	if s.Scope != "" && s.Scope != "next" && s.Scope != "downstream" {
+		return errors.New("choose whether the override applies to the next agent or all downstream agents")
+	}
+	return nil
+}
+
+// Summary is the one-line subtitle shown on the canvas node.
+func (s ModelOverrideSettings) Summary(defs ModelDefaults) string {
+	who := "Default Agent"
+	if s.Model.Set() {
+		who = s.Model.Model
+	} else if s.ModelTier == "super" {
+		who = "Super Agent"
+		if defs.Super.Set() {
+			who += " (" + defs.Super.Model + ")"
+		}
+	} else if defs.Agent.Set() {
+		who += " (" + defs.Agent.Model + ")"
+	}
+	scope := "next agent"
+	if s.EffectiveScope() == "downstream" {
+		scope = "all downstream"
+	}
+	return who + " · " + scope
+}
+
 // Restartable says whether the node of a graph (as JSON) may simply run again after Autobot restarted
-// while it ran: an Agent, a Decision, a Condition or a Node only compute, and a run of them that was
-// cut off left nothing behind. A Post, a Case Entry, a Test Run or an Approval may have written,
-// posted or started something already, so they are never run twice.
+// while it ran: an Agent, a Decision, a Condition, a Node, or a Model Override only compute, and a
+// run of them that was cut off left nothing behind. A Post, a Case Entry, a Test Run or an Approval
+// may have written, posted or started something already, so they are never run twice.
 func Restartable(graph, node string) bool {
 	var g Graph
 	if json.Unmarshal([]byte(graph), &g) != nil {
@@ -314,7 +382,7 @@ func Restartable(graph, node string) bool {
 	for _, n := range g.Nodes {
 		if n.ID == node {
 			switch n.Type {
-			case Agent, Decision, Classify, Condition, Junction, Loop:
+			case Agent, Decision, Classify, Condition, Junction, ModelOverride, Loop:
 				return true
 			}
 			return false

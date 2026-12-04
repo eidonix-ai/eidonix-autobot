@@ -140,11 +140,12 @@ func (c *Client) ListIssues(ctx context.Context, token, name, state string, sinc
 
 // RepoComment is a comment on any issue or pull request of a repository.
 type RepoComment struct {
-	ID      int64
-	Number  int // the issue or pull request it is on
-	Author  string
-	Body    string
-	Updated time.Time
+	ID          int64
+	Number      int // the issue or pull request it is on
+	Author      string
+	Body        string
+	Updated     time.Time
+	Association string
 }
 
 // RepoComments lists the comments on a repository's issues and pull requests that were created or
@@ -169,11 +170,12 @@ func (c *Client) LatestComment(ctx context.Context, token, name string) (*RepoCo
 
 func (c *Client) repoComments(ctx context.Context, token, path string) ([]RepoComment, error) {
 	var raw []struct {
-		ID        int64     `json:"id"`
-		Body      string    `json:"body"`
-		IssueURL  string    `json:"issue_url"`
-		UpdatedAt time.Time `json:"updated_at"`
-		User      struct {
+		ID          int64     `json:"id"`
+		Body        string    `json:"body"`
+		Association string    `json:"author_association"`
+		IssueURL    string    `json:"issue_url"`
+		UpdatedAt   time.Time `json:"updated_at"`
+		User        struct {
 			Login string `json:"login"`
 		} `json:"user"`
 	}
@@ -186,7 +188,7 @@ func (c *Client) repoComments(ctx context.Context, token, path string) ([]RepoCo
 		if i := strings.LastIndex(x.IssueURL, "/"); i >= 0 {
 			fmt.Sscanf(x.IssueURL[i+1:], "%d", &n)
 		}
-		out = append(out, RepoComment{x.ID, n, x.User.Login, x.Body, x.UpdatedAt})
+		out = append(out, RepoComment{ID: x.ID, Number: n, Author: x.User.Login, Body: x.Body, Updated: x.UpdatedAt, Association: x.Association})
 	}
 	return out, nil
 }

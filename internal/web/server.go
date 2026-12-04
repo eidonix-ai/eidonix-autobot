@@ -242,8 +242,8 @@ func (s *Server) routes() {
 	// Read by contributors' agents: public repositories' cases by uuid; private ones with the secret.
 	s.mux.HandleFunc("GET /api/v1/cases/{uuid}", s.apiCase)
 	s.mux.HandleFunc("GET /p/{name}", s.publishedPage)
-	s.mux.HandleFunc("GET /r/{token}", s.superReviewPage)
-	s.mux.HandleFunc("POST /r/{token}", s.triggerSuperReview)
+	s.mux.Handle("GET /r/{token}", s.auth(s.superReviewPage))
+	s.mux.Handle("POST /r/{token}", s.auth(s.triggerSuperReview))
 
 	s.mux.Handle("GET /admin/users", s.admin(s.users))
 	s.mux.Handle("POST /discord/interactions/{owner}/{repo}", http.HandlerFunc(s.interaction))

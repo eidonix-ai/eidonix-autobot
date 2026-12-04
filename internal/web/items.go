@@ -115,7 +115,7 @@ func (s *Server) renderItems(w http.ResponseWriter, r *http.Request, status int,
 	}
 	var blocks []map[string]string
 	for _, n := range g.Nodes {
-		if t, _ := workflow.TypeOf(n.Type); t.Event {
+		if t, _ := workflow.TypeOf(n.Type); t.Event && n.Type != workflow.PRSuperReview {
 			blocks = append(blocks, map[string]string{"ID": n.ID, "Name": g.NameOf(n)})
 		}
 	}

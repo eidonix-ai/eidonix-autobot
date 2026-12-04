@@ -17,6 +17,7 @@
   {{if eq .State "ready"}}
   <p>Re-adjudicates the existing code review findings for this commit using your chosen model and posts an updated review on GitHub (typically 3–4 minutes; does not re-run discovery). This link is one-time use.</p>
   <form method="post" action="/r/{{.Token}}" class="stack">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
     <input type="hidden" name="nonce" value="{{.Nonce}}">
     <label>Model
       <select name="model">

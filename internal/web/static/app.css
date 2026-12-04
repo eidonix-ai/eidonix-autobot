@@ -276,6 +276,7 @@ nav.tabs a.on { color: var(--text); border-color: var(--line); background: var(-
 .wf-canvas .drawflow .drawflow-node.wf-problem { border-color: var(--error); border-width: 2px; }
 .wf-canvas .wf-problem .wf-sub { color: var(--error); font-weight: 600; }
 .wf-pr_ready, .wf-pr_draft, .wf-pr_activity, .wf-pr_backlog, .wf-issue_opened, .wf-issue_backlog, .wf-discord_mention, .wf-lfa_kickoff { border-left: 4px solid #2ea043 !important; }
+.wf-pr_super_review, .wf-model_override { border-left: 4px solid #8957e5 !important; }
 .wf-pages-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin: 0.45rem 0 0.55rem; }
 .wf-pages-bar .wf-pages { display: flex; flex-wrap: wrap; gap: 0.35rem; }
 .wf-page-pop { position: relative; }

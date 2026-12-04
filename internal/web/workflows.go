@@ -1029,6 +1029,8 @@ func (s *Server) nodeSettings(w http.ResponseWriter, r *http.Request) {
 		settings, err = workflow.SettingsOf(n, workflow.DefaultOpenPR(kind))
 	case workflow.Junction:
 		settings = workflow.JunctionSettings{}
+	case workflow.ModelOverride:
+		settings, err = workflow.SettingsOf(n, workflow.DefaultModelOverride())
 	default:
 		settings, err = workflow.EventSettingsOf(n)
 	}
@@ -1123,6 +1125,20 @@ func (s *Server) nodeForm(w http.ResponseWriter, r *http.Request, status int, ws
 		page = "node_open_pr.html"
 	case workflow.JunctionSettings:
 		page = "node_junction.html"
+	case workflow.ModelOverrideSettings:
+		page = "node_model_override.html"
+		opts, err := s.modelOptions(ws, false, st.Model)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		data["Models"] = opts
+		if g.Defaults.Super.Set() {
+			data["WorkflowSuperLabel"] = g.Defaults.Super.Model
+		}
+		if g.Defaults.Agent.Set() {
+			data["WorkflowAgentLabel"] = g.Defaults.Agent.Model
+		}
 	case workflow.TestRunSettings:
 		page = "node_testrun.html"
 		machines, err := s.st.Machines(ws.ID)
@@ -1134,6 +1150,40 @@ func (s *Server) nodeForm(w http.ResponseWriter, r *http.Request, status int, ws
 	default:
 		data["Activities"] = workflow.Activities
 		data["OptOut"] = s.optOut(ws)
+		if n.Type == workflow.PRSuperReview {
+			ev, _ := settings.(workflow.EventSettings)
+			overrideOpts, err := s.modelOptions(ws, false, ev.SuperModel)
+			if err != nil {
+				s.fail(w, err)
+				return
+			}
+			data["SuperOverrideModels"] = overrideOpts
+			if g.Defaults.Super.Set() {
+				data["WorkflowSuperLabel"] = g.Defaults.Super.Model
+			}
+			avail, err := s.st.AvailableModels(ws.ID)
+			if err != nil {
+				s.fail(w, err)
+				return
+			}
+			allowedSet := map[workflow.ModelRef]bool{}
+			for _, ref := range ev.AllowedModels {
+				allowedSet[ref] = true
+			}
+			var allowedOpts []modelOption
+			for _, a := range avail {
+				if !a.Text {
+					continue
+				}
+				ref := workflow.ModelRef{Provider: a.ProviderID, Model: a.Model}
+				allowedOpts = append(allowedOpts, modelOption{
+					Value:    modelValue(ref),
+					Label:    a.Model + " · " + a.ProviderName,
+					Selected: allowedSet[ref],
+				})
+			}
+			data["SuperAllowedModels"] = allowedOpts
+		}
 		if workflow.IsBacklogEvent(n.Type) {
 			draftFilter := -1
 			if n.Type == workflow.PRBacklog {
@@ -1339,9 +1389,32 @@ func (s *Server) saveNodeSettings(w http.ResponseWriter, r *http.Request) {
 		settings = op
 	case workflow.Junction:
 		settings = workflow.JunctionSettings{}
+	case workflow.ModelOverride:
+		ref, tier := parseAgentModelChoice(f.Get("model"))
+		scope := f.Get("scope")
+		if scope != "downstream" {
+			scope = "next"
+		}
+		mo := workflow.ModelOverrideSettings{Model: ref, ModelTier: tier, Scope: scope}
+		err = mo.Check()
+		if err == nil && mo.Model.Set() {
+			err = s.checkModel(ws, mo.Model, false)
+		}
+		settings = mo
 	default:
 		e := workflow.EventFromForm(n.Type, f.Get, func(k string) []string { return f[k] })
 		err = e.Check(n.Type)
+		if err == nil && n.Type == workflow.PRSuperReview {
+			if e.SuperModel.Set() {
+				err = s.checkModel(ws, e.SuperModel, false)
+			}
+			for _, ref := range e.AllowedModels {
+				if err != nil {
+					break
+				}
+				err = s.checkModel(ws, ref, false)
+			}
+		}
 		if kind != workflow.Discord && !workflow.IsLFA(kind) {
 			if tag := s.optOut(ws); err == nil && workflow.Stops(e.SummonPhrase, tag) {
 				err = fmt.Errorf("the summon phrase matches the workspace's opt-out tag “%s”, so every summons would opt out", tag)

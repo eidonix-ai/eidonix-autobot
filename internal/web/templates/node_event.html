@@ -16,6 +16,32 @@
   <label><span class="lbl">Ignore channels <span class="info" tabindex="0" data-tip="Comma-separated channel names or IDs to skip even when listening everywhere.">ⓘ</span></span>
     <input name="ignore_channels" value="{{.S.IgnoreChannels}}" placeholder="Optional" autocomplete="off"></label>
   <label>Per-channel cooldown (seconds, 0 for none) <input type="number" name="cooldown_seconds" min="0" max="3600" value="{{.S.CooldownSeconds}}"></label>
+  {{else if eq .Node.Type "pr_super_review"}}
+  <p class="hint">Escalates a completed PR review without re-running upstream discovery/lenses. Link this block to the review Agent block(s) you want it to re-run (e.g. <strong>Final review</strong>, <strong>Re-review</strong>, or the router ahead of them) with the override model below.</p>
+  <label><span class="lbl">Summon handle <span class="info" tabindex="0" data-tip="Accepts flexible forms on GitHub such as '@flare-autobot super', '@flare-autobot:super', '@flare-autobot super-review', '@flare-autobot superagent', or '@flare-autobot please run a super review'. Quoted lines and code blocks are ignored.">ⓘ</span></span>
+    <input name="summon_phrase" value="{{.S.SummonPhrase}}" maxlength="100" required autocomplete="off" placeholder="@flare-autobot"></label>
+  <fieldset>
+    <legend>Who can trigger on GitHub</legend>
+    <label class="check"><input type="checkbox" name="allow_author"{{if .S.AllowAuthor}} checked{{end}}> PR author (initiator)</label>
+    <label class="check"><input type="checkbox" name="allow_contributor"{{if .S.AllowContributor}} checked{{end}}> GitHub contributors (merged PR / CONTRIBUTOR)</label>
+    <label class="check"><input type="checkbox" name="allow_maintainer"{{if .S.AllowMaintainer}} checked{{end}}> Maintainers &amp; collaborators (write access)</label>
+    <p class="hint">The general public is excluded. The web escalation link (<code>/r/&lt;token&gt;</code>) always requires Autobot sign-in.</p>
+  </fieldset>
+  <label>Default override model
+    <select name="super_model">
+      <option value="super"{{if not .S.SuperModel.Set}} selected{{end}}>Super Agent (workflow default{{with .WorkflowSuperLabel}}: {{.}}{{end}})</option>
+      {{range .SuperOverrideModels}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+    </select></label>
+  <fieldset>
+    <legend>Allowed models offered</legend>
+    {{if .SuperAllowedModels}}
+      {{range .SuperAllowedModels}}<label class="check"><input type="checkbox" name="allowed_models" value="{{.Value}}"{{if .Selected}} checked{{end}}> {{.Label}}</label>{{end}}
+    {{else}}
+      <p class="hint">No workspace text models configured yet.</p>
+    {{end}}
+    <p class="hint">Controls which models appear in the confirmation dropdown and may be requested. Leave all unchecked to allow only the default override model above.</p>
+  </fieldset>
+  <p class="optout">Stops on {{if .OptOut}}<code>{{.OptOut}}</code>{{else}}<span class="muted">no tag</span>{{end}} <a href="{{.WS.Path}}/settings#opt-out">(workspace setting)</a></p>
   {{else if or (eq .Node.Type "pr_backlog") (eq .Node.Type "issue_backlog")}}
   <p class="hint">Low-priority catch-up: while this workflow is Live and the workspace is idle (nothing queued or waiting on approvals), picks open {{if eq .Kind "pr"}}pull requests{{else}}issues{{end}} that have no case file yet.{{with .BacklogRemaining}} ({{.}} unreviewed right now.){{end}}</p>
   <div class="row">

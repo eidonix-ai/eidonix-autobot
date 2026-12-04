@@ -276,9 +276,20 @@ func (s *Server) pollWorkspace(ctx context.Context, ws *store.Workspace, wfs []s
 	}
 	for _, kind := range workflow.Kinds {
 		for _, n := range pw.nodes[kind] {
+			if n.Type == workflow.PRSuperReview {
+				continue
+			}
 			if err := pw.decideNode(ctx, kind, n); err != nil {
 				return err
 			}
+		}
+	}
+	for _, n := range pw.nodes[workflow.PR] {
+		if n.Type != workflow.PRSuperReview {
+			continue
+		}
+		if err := pw.decideSuperReviewNode(ctx, n); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -648,9 +659,17 @@ func (pw *pollWS) decideItem(ctx context.Context, kind string, n workflow.Node, 
 	if len(stored) == 0 || !it.Open {
 		return done()
 	}
-	events := make([]workflow.Event, len(stored))
-	for i, e := range stored {
-		events[i] = workflow.Event{ID: e.ID, Kind: e.Kind, Who: e.Who, Text: e.Text, At: e.At}
+	events := make([]workflow.Event, 0, len(stored))
+	for _, e := range stored {
+		// Comments that match a visible PR Super Review block's super-summon belong to that block
+		// and should not also fire a duplicate normal PR review/re-review.
+		if kind == workflow.PR && e.Kind == workflow.EvComments && pw.isAnySuperSummon(e.Text) {
+			continue
+		}
+		events = append(events, workflow.Event{ID: e.ID, Kind: e.Kind, Who: e.Who, Text: e.Text, At: e.At})
+	}
+	if len(events) == 0 {
+		return done()
 	}
 	// The cheap look first: most events call for nothing, and a quiet period only waits.
 	trig := workflow.Trigger(ev, n.Type, events, pw.now, false, true)
@@ -887,4 +906,252 @@ func (pw *pollWS) role(ctx context.Context, user string) (string, error) {
 	p.roles[key] = roleSeen{role, pw.now}
 	p.mu.Unlock()
 	return role, nil
+}
+
+// matchesSuperSummon reports whether text matches a PR Super Review block's summon handle (or
+// "@<botLogin>" as a fallback) using flexible syntax.
+func (pw *pollWS) matchesSuperSummon(ev workflow.EventSettings, text string) bool {
+	h := workflow.SuperSummonHandle(ev.SummonPhrase, pw.login)
+	if h != "" && workflow.SuperSummons(text, h, pw.optOut) {
+		return true
+	}
+	if pw.login != "" {
+		botHandle := "@" + strings.TrimPrefix(pw.login, "@")
+		if !strings.EqualFold(botHandle, h) && workflow.SuperSummons(text, botHandle, pw.optOut) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAnySuperSummon reports whether text matches any PR Super Review block on the live PR canvas.
+func (pw *pollWS) isAnySuperSummon(text string) bool {
+	for _, n := range pw.nodes[workflow.PR] {
+		if n.Type != workflow.PRSuperReview {
+			continue
+		}
+		ev, err := workflow.EventSettingsOf(n)
+		if err != nil {
+			continue
+		}
+		if pw.matchesSuperSummon(ev, text) {
+			return true
+		}
+	}
+	return false
+}
+
+// decideSuperReviewNode checks pending PR comments for one explicit PR Super Review canvas block,
+// verifies caller authorization (PR author / contributor / maintainer per block settings), and
+// clones the latest completed review on the PR's current head commit using an allowed model.
+func (pw *pollWS) decideSuperReviewNode(ctx context.Context, n workflow.Node) error {
+	numbers, err := pw.s.st.PollPending(pw.ws.ID, workflow.PR, n.ID)
+	if err != nil {
+		return err
+	}
+	for _, num := range numbers {
+		if err := pw.decideSuperReviewItem(ctx, n, num); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (pw *pollWS) decideSuperReviewItem(ctx context.Context, n workflow.Node, number int) error {
+	st := pw.s.st
+	ev, _ := workflow.EventSettingsOf(n)
+	ev = ev.WithOptOut(pw.optOut)
+	it, err := st.PollItem(pw.ws.ID, number)
+	if err != nil {
+		return err
+	}
+	after, _, err := st.PollCursor(pw.ws.ID, workflow.PR, number, n.ID)
+	if err != nil {
+		return err
+	}
+	stored, err := st.PollEvents(pw.ws.ID, number, after)
+	if err != nil {
+		return err
+	}
+	done := func() error { return st.SetPollCursor(pw.ws.ID, number, n.ID, max(it.LastEvent, after)) }
+	if len(stored) == 0 || !it.Open {
+		return done()
+	}
+
+	var matched []store.PollEvent
+	for _, e := range stored {
+		if e.Kind == workflow.EvComments && pw.matchesSuperSummon(ev, e.Text) {
+			matched = append(matched, e)
+		}
+	}
+	if len(matched) == 0 {
+		return done()
+	}
+	if !ev.AllowAuthor && !ev.AllowContributor && !ev.AllowMaintainer {
+		pw.log(workflow.PR, number, n.ID, "Skipped: GitHub triggering is turned off on this block", 0)
+		return done()
+	}
+
+	pr, err := pw.s.gh.PullRequest(ctx, pw.token, pw.ws.Name, number)
+	if errors.Is(err, github.ErrNoRepo) {
+		pw.log(workflow.PR, number, n.ID, "Skipped: GitHub no longer shows it", 0)
+		return done()
+	}
+	if err != nil {
+		return err
+	}
+	if pr.State != "open" {
+		return done()
+	}
+
+	// Lazily fetch PR comments once if we need GitHub author_association for a non-author caller.
+	var comments []github.Comment
+	commentsLoaded := false
+	assocOf := func(who string) (string, error) {
+		if !commentsLoaded {
+			var cerr error
+			comments, cerr = pw.s.gh.Comments(ctx, pw.token, pw.ws.Name, number)
+			if cerr != nil {
+				return "", cerr
+			}
+			commentsLoaded = true
+		}
+		for i := len(comments) - 1; i >= 0; i-- {
+			if strings.EqualFold(comments[i].Author, who) && comments[i].Association != "" {
+				return strings.ToUpper(comments[i].Association), nil
+			}
+		}
+		return "", nil
+	}
+
+	var authorized *store.PollEvent
+	var lastDenied string
+	for i := range matched {
+		e := matched[i]
+		ok, aerr := pw.canTriggerSuperReview(ctx, ev, pr.Author, e.Who, assocOf)
+		if aerr != nil {
+			return aerr
+		}
+		if ok {
+			authorized = &e
+			break
+		}
+		lastDenied = e.Who
+	}
+	if authorized == nil {
+		pw.log(workflow.PR, number, n.ID, fmt.Sprintf("Skipped: SuperAgent summon by @%s ignored (not authorized)", lastDenied), 0)
+		return done()
+	}
+
+	shortSHA := pr.HeadSHA
+	if len(shortSHA) > 7 {
+		shortSHA = shortSHA[:7]
+	}
+	tok, err := st.LatestSuperReviewToken(pw.ws.ID, number, pr.HeadSHA)
+	if errors.Is(err, store.ErrNotFound) {
+		active, aerr := st.ItemHasActiveRun(pw.ws.ID, workflow.PR, number)
+		if aerr != nil {
+			return aerr
+		}
+		if active {
+			// A review on this PR is already running; wait for it to finish and mint its token.
+			return nil
+		}
+		pw.log(workflow.PR, number, n.ID, fmt.Sprintf("Skipped: no eligible review on %s to escalate (requested by @%s)", shortSHA, authorized.Who), 0)
+		return done()
+	}
+	if err != nil {
+		return err
+	}
+	if !tok.UsedAt.IsZero() {
+		pw.log(workflow.PR, number, n.ID, fmt.Sprintf("Skipped: SuperAgent review already ran on %s (requested by @%s)", shortSHA, authorized.Who), 0)
+		return done()
+	}
+
+	liveGraph := pw.graphs[workflow.PR]
+	if !liveGraph.ReachableFrom(n.ID)[tok.NodeID] {
+		pw.log(workflow.PR, number, n.ID, fmt.Sprintf("Skipped: block is not linked to %s", tok.NodeID), 0)
+		return done()
+	}
+	if pw.starts >= maxStarts {
+		return nil
+	}
+
+	src, err := st.WorkflowRun(tok.SourceRun)
+	if err != nil {
+		return err
+	}
+	var srcGraph workflow.Graph
+	if err := json.Unmarshal([]byte(src.Graph), &srcGraph); err != nil {
+		return err
+	}
+	// Resolve allowed models from the live canvas block (falling back to source defaults if unset).
+	defs := liveGraph.Defaults
+	if !defs.Super.Set() {
+		defs.Super = srcGraph.Defaults.Super
+	}
+	opts, _, defModel := pw.s.allowedSuperReviewModels(pw.ws.ID, workflow.Graph{Defaults: defs}, ev)
+	chosen := selectSuperModelFromComment(authorized.Text, opts, defModel)
+	if !chosen.Set() {
+		pw.log(workflow.PR, number, n.ID, "Skipped: no allowed SuperAgent model configured", 0)
+		return done()
+	}
+
+	claimed, err := st.ClaimSuperReviewToken(tok.Token)
+	if err != nil {
+		return err
+	}
+	if !claimed {
+		pw.log(workflow.PR, number, n.ID, fmt.Sprintf("Skipped: SuperAgent review already ran on %s", shortSHA), 0)
+		return done()
+	}
+
+	newRunID, err := pw.s.launchSuperReview(ctx, pw.ws, src, srcGraph, n.ID, tok.NodeID, chosen, "@"+authorized.Who)
+	if err != nil {
+		_ = st.ResetSuperReviewToken(tok.Token)
+		return err
+	}
+	_ = st.SetSuperReviewTokenRun(tok.Token, newRunID)
+	pw.starts++
+	pw.log(workflow.PR, number, n.ID, fmt.Sprintf("Started: SuperAgent review (%s) requested by @%s", chosen.Model, authorized.Who), newRunID)
+	return done()
+}
+
+// canTriggerSuperReview checks whether commenter satisfies the PR Super Review block's configured
+// GitHub caller permissions (PR author, contributor, or maintainer/collaborator).
+func (pw *pollWS) canTriggerSuperReview(ctx context.Context, ev workflow.EventSettings, prAuthor, commenter string, assocOf func(string) (string, error)) (bool, error) {
+	if ev.AllowAuthor && prAuthor != "" && strings.EqualFold(commenter, prAuthor) {
+		return true, nil
+	}
+	if !ev.AllowContributor && !ev.AllowMaintainer {
+		return false, nil
+	}
+	assoc, err := assocOf(commenter)
+	if err != nil {
+		return false, err
+	}
+	if ev.AllowMaintainer {
+		switch assoc {
+		case "OWNER", "MEMBER", "COLLABORATOR":
+			return true, nil
+		}
+		role, rerr := pw.role(ctx, commenter)
+		if rerr != nil {
+			return false, rerr
+		}
+		if writes(role) {
+			return true, nil
+		}
+	}
+	if ev.AllowContributor {
+		if assoc == "CONTRIBUTOR" || assoc == "OWNER" || assoc == "MEMBER" || assoc == "COLLABORATOR" {
+			return true, nil
+		}
+		if ok, cerr := pw.s.st.HasContributorRecord(pw.ws.ID, commenter); cerr != nil {
+			return false, cerr
+		} else if ok {
+			return true, nil
+		}
+	}
+	return false, nil
 }

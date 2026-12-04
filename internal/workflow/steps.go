@@ -1196,6 +1196,10 @@ func stepWhat(n Node, kind string, d ModelDefaults, models func(ModelRef) string
 			return "Appends a finalized entry"
 		}
 		return "Keeps a draft entry"
+	case ModelOverride:
+		if s, err := SettingsOf(n, DefaultModelOverride()); err == nil {
+			return s.Summary(d)
+		}
 	}
 	return ""
 }

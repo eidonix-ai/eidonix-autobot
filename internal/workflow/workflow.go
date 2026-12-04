@@ -55,9 +55,12 @@ func LFAKind(pageID string) string { return LFA + ":" + pageID }
 
 // PRBacklog and IssueBacklog are idle catch-up event blocks: while the workflow is Live and the
 // workspace is idle, they pick open items with no case file yet.
+// PRSuperReview is an explicit canvas trigger block for escalating a completed PR review with an
+// override model.
 const (
-	PRBacklog    = "pr_backlog"
-	IssueBacklog = "issue_backlog"
+	PRBacklog     = "pr_backlog"
+	IssueBacklog  = "issue_backlog"
+	PRSuperReview = "pr_super_review"
 )
 
 // IsBacklogEvent reports whether typ is an idle backlog catch-up event block.
@@ -97,6 +100,7 @@ var Types = []NodeType{
 	{Type: "pr_draft", Kind: PR, Label: "PR Draft", Event: true},
 	{Type: "pr_activity", Kind: PR, Label: "PR Activity", Event: true},
 	{Type: PRBacklog, Kind: PR, Label: "PR Backlog", Event: true},
+	{Type: PRSuperReview, Kind: PR, Label: "PR Super Review", Event: true},
 	{Type: "issue_opened", Kind: Issue, Label: "Issue Opened", Event: true},
 	{Type: IssueBacklog, Kind: Issue, Label: "Issue Backlog", Event: true},
 	{Type: DiscordMention, Kind: Discord, Label: "Discord Mention", Event: true},
@@ -112,6 +116,7 @@ var Types = []NodeType{
 	{Type: Approval, Label: "Human Approval", OnlyItems: true},
 	{Type: Loop, Label: "Loop"},
 	{Type: OpenPR, Label: "Open PR", OnlyItems: true},
+	{Type: ModelOverride, Label: "Model Override"},
 	{Type: Junction, Label: "Node"},
 	// The two blocks Post replaced: graphs saved with them load as Post nodes, but a run from before
 	// that kept one in its snapshot still names it, and the palette does not offer them.
@@ -329,6 +334,11 @@ func (g Graph) Check(kind string) error {
 			_, err = SettingsOf(n, DefaultLoop())
 		case OpenPR:
 			_, err = SettingsOf(n, DefaultOpenPR(kind))
+		case ModelOverride:
+			var mo ModelOverrideSettings
+			if mo, err = SettingsOf(n, DefaultModelOverride()); err == nil {
+				err = mo.Check()
+			}
 		}
 		if err != nil {
 			return err
@@ -431,6 +441,14 @@ type EventSettings struct {
 
 	// LFA Kick Off only: optional prompt guide shown in the Kick Off modal.
 	KickOffGuide string `json:"kickoff_guide,omitempty"`
+
+	// PR Super Review only: explicit canvas-configured escalation trigger, override model, allowed
+	// model list, and GitHub caller permissions.
+	SuperModel       ModelRef   `json:"super_model,omitempty"`       // override model; unset inherits workflow's Super Agent default
+	AllowedModels    []ModelRef `json:"allowed_models,omitempty"`    // models offered on confirmation / selectable; empty = only the default override model
+	AllowAuthor      bool       `json:"allow_author,omitempty"`      // PR initiator may trigger via GitHub comment
+	AllowContributor bool       `json:"allow_contributor,omitempty"` // repo contributors (merged PR / CONTRIBUTOR) may trigger
+	AllowMaintainer  bool       `json:"allow_maintainer,omitempty"`  // repo maintainers & collaborators may trigger
 }
 
 // Activities are the kinds of activity on an open pull request that can run PR Activity, in the
@@ -459,6 +477,14 @@ func DefaultEvent(typ string) EventSettings {
 			s.Authors, s.OverLimit, s.WaitCI = "skip_bots", "skip", "finished"
 		}
 		return s
+	}
+	if typ == PRSuperReview {
+		return EventSettings{
+			SummonPhrase:     "@autobot",
+			AllowAuthor:      true,
+			AllowContributor: true,
+			AllowMaintainer:  true,
+		}
 	}
 	s := EventSettings{Mode: "always", SummonPhrase: "@autobot review", TrustedOnly: true}
 	if t.Kind == Issue {
@@ -530,6 +556,12 @@ func (s EventSettings) Check(typ string) error {
 			if b = strings.TrimSpace(b); b != "" && !branchRE.MatchString(b) {
 				return fmt.Errorf("%q is not a branch name", b)
 			}
+		}
+		return nil
+	}
+	if typ == PRSuperReview {
+		if strings.TrimSpace(s.SummonPhrase) == "" || len(s.SummonPhrase) > 100 {
+			return errors.New("the summon handle must be 1 to 100 characters")
 		}
 		return nil
 	}
@@ -659,7 +691,62 @@ func (s EventSettings) SummaryFor(typ string) string {
 		}
 		return strings.Join(parts, " · ")
 	}
+	if typ == PRSuperReview {
+		handle := SuperSummonHandle(s.SummonPhrase, "")
+		if handle == "" {
+			handle = "@autobot"
+		}
+		parts := []string{handle + " super"}
+		if who := s.SuperAudienceLabel(); who != "" {
+			parts = append(parts, who)
+		} else {
+			parts = append(parts, "Autobot users only")
+		}
+		if len(s.AllowedModels) > 1 {
+			parts = append(parts, fmt.Sprintf("%d models", len(s.AllowedModels)))
+		} else if len(s.AllowedModels) == 1 {
+			parts = append(parts, s.AllowedModels[0].Model)
+		} else if s.SuperModel.Set() {
+			parts = append(parts, s.SuperModel.Model)
+		} else {
+			parts = append(parts, "Super Agent")
+		}
+		return strings.Join(parts, " · ")
+	}
 	return s.Summary()
+}
+
+// SuperAudienceLabel describes who may trigger a PR Super Review on GitHub, or "" if none are enabled.
+func (s EventSettings) SuperAudienceLabel() string {
+	var who []string
+	if s.AllowAuthor {
+		who = append(who, "PR authors")
+	}
+	if s.AllowContributor {
+		who = append(who, "contributors")
+	}
+	if s.AllowMaintainer {
+		who = append(who, "maintainers")
+	}
+	switch len(who) {
+	case 0:
+		return ""
+	case 1:
+		return who[0]
+	case 2:
+		return who[0] + " and " + who[1]
+	default:
+		return strings.Join(who[:len(who)-1], ", ") + ", and " + who[len(who)-1]
+	}
+}
+
+// EffectiveSuperModel returns the default override model for a PR Super Review block, falling back
+// to the workflow's Super Agent default when the block does not pick a specific model.
+func (s EventSettings) EffectiveSuperModel(defs ModelDefaults) ModelRef {
+	if s.SuperModel.Set() {
+		return s.SuperModel
+	}
+	return defs.Super
 }
 
 // MatchesDiscordChannel reports whether a Discord Mention event node handles messages in a channel
@@ -719,6 +806,37 @@ func EventFromForm(typ string, get func(string) string, all func(string) []strin
 			s.WaitCI = get("wait_ci")
 		}
 		return s
+	}
+	if typ == PRSuperReview {
+		parseRef := func(raw string) ModelRef {
+			raw = strings.TrimSpace(raw)
+			if raw == "" || raw == "super" {
+				return ModelRef{}
+			}
+			p, m, ok := strings.Cut(raw, ":")
+			if !ok {
+				return ModelRef{}
+			}
+			id, _ := strconv.ParseInt(p, 10, 64)
+			return ModelRef{Provider: id, Model: m}
+		}
+		var allowed []ModelRef
+		seen := map[ModelRef]bool{}
+		for _, raw := range all("allowed_models") {
+			ref := parseRef(raw)
+			if ref.Set() && !seen[ref] {
+				seen[ref] = true
+				allowed = append(allowed, ref)
+			}
+		}
+		return EventSettings{
+			SummonPhrase:     strings.TrimSpace(get("summon_phrase")),
+			SuperModel:       parseRef(get("super_model")),
+			AllowedModels:    allowed,
+			AllowAuthor:      get("allow_author") == "on",
+			AllowContributor: get("allow_contributor") == "on",
+			AllowMaintainer:  get("allow_maintainer") == "on",
+		}
 	}
 	s := EventSettings{
 		Mode:         get("mode"),
