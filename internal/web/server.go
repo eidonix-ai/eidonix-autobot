@@ -170,6 +170,8 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /logout", s.auth(s.logout))
 	s.mux.Handle("GET /account", s.auth(s.account))
 	s.mux.Handle("POST /account/password", s.auth(s.changePassword))
+	s.mux.Handle("POST /account/tokens", s.auth(s.createAPIToken))
+	s.mux.Handle("POST /account/tokens/{id}/revoke", s.auth(s.revokeAPIToken))
 
 	s.mux.Handle("GET /{$}", s.auth(s.home))
 	s.mux.Handle("POST /workspaces", s.admin(s.createWorkspace))
@@ -214,6 +216,9 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/live", s.auth(s.setLive))
 	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/models", s.auth(s.saveWorkflowModels))
 	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/library", s.auth(s.saveLibrarySnapshot))
+	s.mux.Handle("GET /w/{owner}/{repo}/workflows/{kind}/library/{id}", s.auth(s.viewLibrarySnapshot))
+	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/library/{id}/promote", s.auth(s.promoteLibrarySnapshot))
+	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/library/{id}/dry-run", s.auth(s.dryRunLibrarySnapshot))
 	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/library/{id}/load", s.auth(s.loadLibrarySnapshot))
 	s.mux.Handle("POST /w/{owner}/{repo}/workflows/{kind}/library/{id}/delete", s.auth(s.deleteLibrarySnapshot))
 	s.mux.Handle("GET /w/{owner}/{repo}/workflows/{kind}/repo-labels", s.auth(s.repoLabelsJSON))
@@ -241,6 +246,9 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /w/{owner}/{repo}/dry-cases/{run}", s.auth(s.dryCasePage))
 	s.mux.Handle("GET /w/{owner}/{repo}/cases/{number}/edit", s.auth(s.caseEdit))
 	s.mux.Handle("POST /w/{owner}/{repo}/cases/{number}", s.auth(s.caseSave))
+	// Native MCP server (Streamable HTTP, Bearer personal access token auth).
+	s.mux.HandleFunc("/mcp", s.handleMCP)
+
 	// Read by contributors' agents: public repositories' cases by uuid; private ones with the secret.
 	s.mux.HandleFunc("GET /api/v1/cases/{uuid}", s.apiCase)
 	s.mux.HandleFunc("GET /p/{name}", s.publishedPage)

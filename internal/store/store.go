@@ -160,8 +160,27 @@ ALTER TABLE agent_runs ADD COLUMN provider_owner TEXT    NOT NULL DEFAULT '';
 ALTER TABLE providers  ADD COLUMN max_concurrent INTEGER NOT NULL DEFAULT 0;
 `
 
+// schemaAPITokens stores scoped personal access tokens for MCP and API access. Raw tokens are never
+// stored; only SHA-256 hashes are persisted.
+const schemaAPITokens = `
+CREATE TABLE api_tokens (
+	id           INTEGER PRIMARY KEY,
+	user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	name         TEXT    NOT NULL,
+	prefix       TEXT    NOT NULL,
+	token_hash   TEXT    NOT NULL UNIQUE,
+	scope        TEXT    NOT NULL,
+	workspace_id INTEGER NOT NULL DEFAULT 0,
+	created_at   INTEGER NOT NULL,
+	expires_at   INTEGER NOT NULL DEFAULT 0,
+	last_used_at INTEGER NOT NULL DEFAULT 0,
+	revoked_at   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX api_tokens_user ON api_tokens (user_id, created_at DESC);
+`
+
 // migrations[i] takes the schema from version i to i+1. Append only; never edit a released entry.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens}
 
 const schemaV1 = `
 CREATE TABLE users (

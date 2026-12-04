@@ -1,0 +1,100 @@
+{{define "content"}}
+<p class="crumbs"><a href="/">Workspaces</a> / <a href="{{.WS.Path}}">{{.WS.Name}}</a> / <a href="{{.Base}}">Workflows</a> /</p>
+<h1>Draft review: {{.Snapshot.Name}}</h1>
+<p class="status">
+  Snapshot #{{.Snapshot.ID}} (from v{{.Snapshot.SourceVersion}}) · saved {{ts .Snapshot.CreatedAt}}{{with .Snapshot.CreatedBy}} by {{.}}{{end}}
+  · Current canvas: v{{.Current.Version}} ({{if .Current.Live}}<strong>Live</strong>{{else}}Draft{{end}})
+</p>
+{{with .Snapshot.Description}}<p class="muted">{{.}}</p>{{end}}
+
+{{if .Problems}}
+<section class="panel danger">
+  <h2>Validation problems</h2>
+  <ul class="plain">{{range .Problems}}<li>{{.}}</li>{{end}}</ul>
+</section>
+{{end}}
+
+<section class="panel">
+  <h2>Actions</h2>
+  <div class="row">
+    <form method="post" action="{{.Base}}/library/{{.Snapshot.ID}}/promote" data-confirm="Promote &quot;{{.Snapshot.Name}}&quot; onto the active canvas? The current canvas (v{{.Current.Version}}) will be archived automatically in the Workflow Library first.">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <button{{if .Problems}} disabled{{end}}>{{if .Current.Live}}Promote to live canvas{{else}}Apply to canvas{{end}}</button>
+    </form>
+    <form method="post" action="{{.Base}}/library/{{.Snapshot.ID}}/delete" data-confirm="Delete saved draft &quot;{{.Snapshot.Name}}&quot;?">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <button class="danger">Delete draft</button>
+    </form>
+  </div>
+  <p class="hint">Promoting automatically archives the current canvas (v{{.Current.Version}}) into the Workflow Library so you can roll back in one click.</p>
+  {{if .CanDryRun}}
+  <form method="post" action="{{.Base}}/library/{{.Snapshot.ID}}/dry-run" class="row spaced">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input name="item" placeholder="{{if eq .Kind "issue"}}Issue #{{else}}PR #{{end}}" inputmode="numeric" required autocomplete="off">
+    <button class="secondary"{{if .Problems}} disabled{{end}}>Run dry run against draft</button>
+  </form>
+  {{end}}
+</section>
+
+<section class="panel">
+  <h2>Changes vs current canvas (v{{.Current.Version}})</h2>
+  {{if .Diff.Empty}}
+  <p class="muted">No semantic changes compared to the current canvas.</p>
+  {{else}}
+    {{if .Diff.DefaultsChanges}}
+    <h3>Model defaults</h3>
+    <ul class="plain">{{range .Diff.DefaultsChanges}}<li><code>{{.Field}}</code>: <code>{{.Before}}</code> → <code>{{.After}}</code></li>{{end}}</ul>
+    {{end}}
+    {{if .Diff.NodesAdded}}
+    <h3>Nodes added</h3>
+    <ul class="plain">{{range .Diff.NodesAdded}}<li><strong>{{.Name}}</strong> <span class="muted">({{.Type}} · {{.ID}})</span></li>{{end}}</ul>
+    {{end}}
+    {{if .Diff.NodesRemoved}}
+    <h3>Nodes removed</h3>
+    <ul class="plain">{{range .Diff.NodesRemoved}}<li><strong>{{.Name}}</strong> <span class="muted">({{.Type}} · {{.ID}})</span></li>{{end}}</ul>
+    {{end}}
+    {{if .Diff.NodesModified}}
+    <h3>Nodes modified</h3>
+    {{range .Diff.NodesModified}}
+    <details open>
+      <summary><strong>{{.Name}}</strong>{{with .OldName}} <span class="muted">(renamed from {{.}})</span>{{end}} <span class="muted">{{.Type}} · {{.ID}}</span></summary>
+      <ul class="plain">
+        {{range .Changes}}
+        <li><code>{{.Field}}</code>:{{if .LineDiff}}<pre class="code">{{.LineDiff}}</pre>{{else}} <code>{{.Before}}</code> → <code>{{.After}}</code>{{end}}</li>
+        {{end}}
+      </ul>
+    </details>
+    {{end}}
+    {{end}}
+    {{if or .Diff.LinksAdded .Diff.LinksRemoved}}
+    <h3>Links</h3>
+    <ul class="plain">
+      {{range .Diff.LinksAdded}}<li>+ <code>{{.From}}.{{.Out}} → {{.To}}.{{.In}}</code></li>{{end}}
+      {{range .Diff.LinksRemoved}}<li>- <code>{{.From}}.{{.Out}} → {{.To}}.{{.In}}</code></li>{{end}}
+    </ul>
+    {{end}}
+  {{end}}
+</section>
+
+<section class="panel">
+  <h2>Dry runs against this draft</h2>
+  {{if .DryRuns}}
+  <div class="scroll"><table class="list">
+    <thead><tr><th>Run</th><th>Item</th><th>Status</th><th>Started</th><th>Case</th></tr></thead>
+    <tbody>
+    {{range .DryRuns}}
+    <tr>
+      <td><a href="{{$.WS.Path}}/workflow-runs/{{.ID}}">#{{.ID}}</a></td>
+      <td>#{{.Item}}</td>
+      <td><span class="dot {{if eq .Status "running"}}busy{{else if eq .Status "done"}}on{{else}}off{{end}}"></span> {{.Status}}</td>
+      <td>{{tsShort .StartedAt}}{{with .StartedBy}} by {{.}}{{end}}</td>
+      <td><a href="{{$.WS.Path}}/dry-cases/{{.ID}}">dry case</a></td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table></div>
+  {{else}}
+  <p class="muted">No dry runs have been executed against this draft yet.</p>
+  {{end}}
+</section>
+{{end}}

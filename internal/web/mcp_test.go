@@ -1,0 +1,426 @@
+package web
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/eidonix-ai/autobot/internal/store"
+	"github.com/eidonix-ai/autobot/internal/workflow"
+)
+
+func mcpCall(t *testing.T, srv *httptest.Server, token, method string, params any) (int, rpcResponse) {
+	t.Helper()
+	var rawParams json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawParams = b
+	}
+	payload, _ := json.Marshal(rpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`1`),
+		Method:  method,
+		Params:  rawParams,
+	})
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/mcp", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	var out rpcResponse
+	_ = json.Unmarshal(body, &out)
+	return res.StatusCode, out
+}
+
+func mcpToolCall(t *testing.T, srv *httptest.Server, token, tool string, args map[string]any) (bool, map[string]any, string) {
+	t.Helper()
+	code, resp := mcpCall(t, srv, token, "tools/call", map[string]any{
+		"name":      tool,
+		"arguments": args,
+	})
+	if code != http.StatusOK || resp.Error != nil {
+		t.Fatalf("tools/call %s: http=%d rpcErr=%+v", tool, code, resp.Error)
+	}
+	b, _ := json.Marshal(resp.Result)
+	var res struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(b, &res); err != nil {
+		t.Fatalf("decode tool result: %v", err)
+	}
+	text := ""
+	if len(res.Content) > 0 {
+		text = res.Content[0].Text
+	}
+	var parsed map[string]any
+	if !res.IsError {
+		_ = json.Unmarshal([]byte(text), &parsed)
+	}
+	return res.IsError, parsed, text
+}
+
+func TestAPITokenLifecycleAndMCPAuth(t *testing.T) {
+	e := newEnv(t)
+	derek := e.user("derek", true)
+	ws1, _ := e.st.CreateWorkspace("o/r", derek, "bot", "tok-good")
+	ws2, _ := e.st.CreateWorkspace("o/r2", derek, "bot", "tok-good")
+
+	// Unauthenticated request to /mcp returns 401.
+	if code, _ := mcpCall(t, e.srv, "", "initialize", nil); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", code)
+	}
+
+	// Create token via /account/tokens UI, locked to ws1.
+	b := e.signIn("derek")
+	code, _, body := b.post("/account/tokens", url.Values{
+		"csrf":         {b.csrf()},
+		"name":         {"Antigravity"},
+		"scope":        {store.TokenScopeDraft},
+		"workspace_id": {itoa(ws1.ID)},
+		"ttl_days":     {"30"},
+	})
+	if code != http.StatusOK || !strings.Contains(body, "ab_") || !strings.Contains(body, "mcpServers") {
+		t.Fatalf("create token UI failed (%d):\n%s", code, body)
+	}
+	toks, err := e.st.APITokens(derek.ID)
+	if err != nil || len(toks) != 1 || toks[0].WorkspaceID != ws1.ID || toks[0].Scope != store.TokenScopeDraft {
+		t.Fatalf("saved tokens = %+v err=%v", toks, err)
+	}
+
+	// Extract raw token from rendered <pre class="code">ab_...</pre>.
+	idx := strings.Index(body, "ab_")
+	end := strings.Index(body[idx:], "</pre>")
+	rawTok := strings.TrimSpace(body[idx : idx+end])
+
+	// Initialize + resources + prompts + tools/list work with the minted token.
+	code, initResp := mcpCall(t, e.srv, rawTok, "initialize", map[string]any{"protocolVersion": "2025-03-26"})
+	if code != http.StatusOK || initResp.Error != nil {
+		t.Fatalf("initialize: %d %+v", code, initResp)
+	}
+	code, guideResp := mcpCall(t, e.srv, rawTok, "resources/read", map[string]any{"uri": mcpGuideURI})
+	if code != http.StatusOK || guideResp.Error != nil {
+		t.Fatalf("resources/read: %d %+v", code, guideResp)
+	}
+	code, listResp := mcpCall(t, e.srv, rawTok, "tools/list", nil)
+	if code != http.StatusOK || listResp.Error != nil {
+		t.Fatalf("tools/list: %d %+v", code, listResp)
+	}
+
+	// Token locked to ws1 sees ws1 but is denied ws2.
+	isErr, wsList, _ := mcpToolCall(t, e.srv, rawTok, "list_workspaces", nil)
+	if isErr {
+		t.Fatalf("list_workspaces failed")
+	}
+	if arr, _ := wsList["workspaces"].([]any); len(arr) != 1 {
+		t.Fatalf("expected 1 workspace for locked token, got %v", arr)
+	}
+	isErr, _, errText := mcpToolCall(t, e.srv, rawTok, "get_workspace", map[string]any{"workspace": ws2.Name})
+	if !isErr || !strings.Contains(errText, "not permitted") {
+		t.Fatalf("expected workspace lock rejection, got isErr=%v text=%q", isErr, errText)
+	}
+
+	// Revoke via UI and confirm immediate 401 on /mcp.
+	code, _, _ = b.post("/account/tokens/"+itoa(toks[0].ID)+"/revoke", url.Values{"csrf": {b.csrf()}})
+	if code != http.StatusSeeOther {
+		t.Fatalf("revoke status = %d", code)
+	}
+	if code, _ := mcpCall(t, e.srv, rawTok, "ping", nil); code != http.StatusUnauthorized {
+		t.Fatalf("revoked token should get 401, got %d", code)
+	}
+}
+
+func TestMCPDraftWorkflowGuardrailsDryRunAndPromote(t *testing.T) {
+	gh := &recordingGH{}
+	e := newEnvWith(t, gh)
+	derek := e.user("derek", true)
+	ws, _ := e.st.CreateWorkspace("o/r", derek, "bot", "tok-good")
+
+	// Mock OpenAI server that echoes a marker showing whether the draft prompt ran.
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		report := "Old prompt ran."
+		if strings.Contains(string(body), "DRAFT_PROMPT_MARKER") {
+			report = "Draft prompt ran cleanly!"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		resp := map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []map[string]any{{
+						"id":   "c1",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "finish",
+							"arguments": `{"status":"met","report":"` + report + `"}`,
+						},
+					}},
+				},
+			}},
+			"usage": map[string]any{"prompt_tokens": 12, "completion_tokens": 6},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	prov, _ := e.st.CreateProvider(store.ProviderEdit{Name: "DonorNode", Kind: store.KindOpenAI, Endpoint: llmSrv.URL + "/v1", Key: "k"}, derek)
+	e.st.SetProviderModels(prov.ID, []string{"ds41"})
+	e.st.LendProvider(prov, []int64{ws.ID}, derek)
+
+	raw := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+	ag := workflow.DefaultAgent(workflow.PR)
+	ag.Persona = "custom"
+	ag.NoTools = true
+	ag.NoCitationMarks = true
+	ag.Model = workflow.ModelRef{Provider: 0, Model: "ds41"} // pooled!
+	ag.Instruction = "Original review instruction for {pr:title}"
+	ag.Goal = "Write review"
+	ag.OutputTo = "final_review"
+
+	post := workflow.PostSettings{
+		Message: "{final_review.report}\n\n_Final review by `{final_review.model}`._",
+		GitHub:  true,
+		Trial:   true,
+	}
+
+	g := workflow.Graph{
+		Defaults: workflow.ModelDefaults{Agent: workflow.ModelRef{Provider: 0, Model: "ds41"}},
+		Nodes: []workflow.Node{
+			{ID: "ev", Type: "pr_ready", X: 0, Y: 0},
+			{ID: "rev", Type: workflow.Agent, Name: "Final Review", X: 300, Y: 0, Settings: raw(ag)},
+			{ID: "pst", Type: workflow.Post, Name: "Post Review", X: 600, Y: 0, Settings: raw(post)},
+		},
+		Links: []workflow.Link{
+			{From: "ev", Out: "out", To: "rev", In: "in"},
+			{From: "rev", Out: "out", To: "pst", In: "in"},
+		},
+	}
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(raw(g)), derek); err != nil {
+		t.Fatal(err)
+	}
+	// Mark PR workflow LIVE!
+	if err := e.st.SetWorkflowLive(ws.ID, workflow.PR, true, derek); err != nil {
+		t.Fatal(err)
+	}
+
+	_, readTok, err := e.st.CreateAPIToken(derek, "reader", store.TokenScopeRead, 0, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, draftTok, err := e.st.CreateAPIToken(derek, "tuner", store.TokenScopeDraft, 0, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Read token can inspect workflow/node, cannot create drafts or edit.
+	isErr, wfOut, _ := mcpToolCall(t, e.srv, readTok, "get_workflow", map[string]any{"workspace": ws.Name, "kind": "pr"})
+	if isErr || wfOut["live"] != true {
+		t.Fatalf("get_workflow: isErr=%v out=%v", isErr, wfOut)
+	}
+	isErr, nodeOut, _ := mcpToolCall(t, e.srv, readTok, "get_node", map[string]any{"workspace": ws.Name, "kind": "pr", "node_id": "pst"})
+	if isErr || !strings.Contains(strings.Join(anyStrings(nodeOut["valid_tags"]), ","), "final_review.model") {
+		t.Fatalf("get_node missing final_review.model valid tag: %v", nodeOut)
+	}
+	if isErr, _, _ := mcpToolCall(t, e.srv, readTok, "manage_drafts", map[string]any{"workspace": ws.Name, "action": "create", "name": "nope"}); !isErr {
+		t.Fatal("read token should not create drafts")
+	}
+
+	// 2. Draft token CANNOT edit the live workflow directly.
+	isErr, _, msg := mcpToolCall(t, e.srv, draftTok, "edit_workflow", map[string]any{
+		"workspace": ws.Name,
+		"kind":      "pr",
+		"ops": []map[string]any{{
+			"op": "update_node", "node_id": "rev",
+			"settings": map[string]any{"instruction": "Direct edit should fail"},
+		}},
+	})
+	if !isErr || !strings.Contains(msg, "currently LIVE") {
+		t.Fatalf("expected live workflow guard error, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	// 3. Draft token creates a draft snapshot cloned from live.
+	isErr, created, msg := mcpToolCall(t, e.srv, draftTok, "manage_drafts", map[string]any{
+		"workspace":   ws.Name,
+		"kind":        "pr",
+		"action":      "create",
+		"name":        "draft: sharper review prompt",
+		"description": "Tighten Final Review instructions",
+	})
+	if isErr {
+		t.Fatalf("create draft failed: %s", msg)
+	}
+	snapID := int64(created["snapshot_id"].(float64))
+
+	// 4. Draft token CANNOT disable trial mode on Post block inside the draft!
+	isErr, _, msg = mcpToolCall(t, e.srv, draftTok, "edit_workflow", map[string]any{
+		"workspace":   ws.Name,
+		"kind":        "pr",
+		"snapshot_id": snapID,
+		"ops": []map[string]any{{
+			"op": "update_node", "node_id": "pst",
+			"settings": map[string]any{"trial": false},
+		}},
+	})
+	if !isErr || !strings.Contains(msg, "trial mode") {
+		t.Fatalf("expected trial lock rejection, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	// 5. Draft token previews edit with dry_check=true, then saves edit to draft snapshot.
+	editOps := []map[string]any{{
+		"op": "update_node", "node_id": "rev",
+		"settings": map[string]any{"instruction": "DRAFT_PROMPT_MARKER review for {pr:title}"},
+	}}
+	isErr, preview, msg := mcpToolCall(t, e.srv, draftTok, "edit_workflow", map[string]any{
+		"workspace": ws.Name, "kind": "pr", "snapshot_id": snapID, "dry_check": true, "ops": editOps,
+	})
+	if isErr || !strings.Contains(preview["diff_markdown"].(string), "DRAFT_PROMPT_MARKER") {
+		t.Fatalf("dry_check failed: isErr=%v msg=%s out=%v", isErr, msg, preview)
+	}
+	isErr, saved, msg := mcpToolCall(t, e.srv, draftTok, "edit_workflow", map[string]any{
+		"workspace": ws.Name, "kind": "pr", "snapshot_id": snapID, "ops": editOps,
+	})
+	if isErr || saved["saved"] != true {
+		t.Fatalf("save draft edit failed: isErr=%v msg=%s out=%v", isErr, msg, saved)
+	}
+
+	// 6. Draft token CANNOT promote to live!
+	if isErr, _, msg := mcpToolCall(t, e.srv, draftTok, "manage_drafts", map[string]any{
+		"workspace": ws.Name, "kind": "pr", "action": "promote", "snapshot_id": snapID,
+	}); !isErr || !strings.Contains(msg, "live-scoped") {
+		t.Fatalf("draft token should not promote: isErr=%v msg=%q", isErr, msg)
+	}
+
+	// 7. Draft token tests Post preview, runs a baseline dry run on live, then A/B replays it
+	// against the draft snapshot using source_run_id + wait_seconds + compare_run_id!
+	isErr, stepTest, msg := mcpToolCall(t, e.srv, draftTok, "test_step", map[string]any{
+		"workspace": ws.Name, "kind": "pr", "snapshot_id": snapID, "node_id": "pst", "item": 7,
+		"tags": map[string]string{"final_review.report": "ok", "final_review.model": "ds41"},
+	})
+	if isErr || !strings.Contains(stepTest["rendered"].(string), "_Final review by `ds41`._") {
+		t.Fatalf("test_step failed: isErr=%v msg=%s out=%v", isErr, msg, stepTest)
+	}
+
+	// Baseline dry run on the current live canvas (no snapshot_id).
+	isErr, baseStart, msg := mcpToolCall(t, e.srv, draftTok, "start_dry_run", map[string]any{
+		"workspace": ws.Name, "kind": "pr", "item": 7, "wait_seconds": 15,
+	})
+	if isErr || baseStart["status"] != "done" {
+		t.Fatalf("baseline dry run failed: isErr=%v msg=%s out=%v", isErr, msg, baseStart)
+	}
+	baseRunID := int64(baseStart["run_id"].(float64))
+
+	// Replay baseline run against the draft snapshot with wait_seconds!
+	isErr, dryStart, msg := mcpToolCall(t, e.srv, draftTok, "start_dry_run", map[string]any{
+		"workspace": ws.Name, "source_run_id": baseRunID, "snapshot_id": snapID, "wait_seconds": 15,
+	})
+	if isErr || dryStart["status"] != "done" {
+		t.Fatalf("start_dry_run replay failed: isErr=%v msg=%s out=%v", isErr, msg, dryStart)
+	}
+	dryRunID := int64(dryStart["run_id"].(float64))
+
+	// Zero external GitHub comments posted; get_run with compare_run_id shows the A/B diff!
+	if len(gh.comments) != 0 {
+		t.Fatalf("dry run posted to GitHub: %v", gh.comments)
+	}
+	isErr, runDetail, msg := mcpToolCall(t, e.srv, draftTok, "get_run", map[string]any{
+		"workspace": ws.Name, "run_id": dryRunID, "compare_run_id": baseRunID,
+	})
+	if isErr || runDetail["status"] != "done" || int64(runDetail["snapshot_id"].(float64)) != snapID {
+		t.Fatalf("get_run: isErr=%v msg=%s out=%v", isErr, msg, runDetail)
+	}
+	cmpObj, ok := runDetail["comparison"].(map[string]any)
+	if !ok || int64(cmpObj["baseline_run_id"].(float64)) != baseRunID {
+		t.Fatalf("missing A/B comparison object: %v", runDetail["comparison"])
+	}
+	foundRevDiff := false
+	for _, rawC := range cmpObj["steps"].([]any) {
+		sc := rawC.(map[string]any)
+		if sc["node_id"] == "rev" && sc["output_changed"] == true &&
+			strings.Contains(sc["baseline_output"].(string), "Old prompt ran") &&
+			strings.Contains(sc["new_output"].(string), "Draft prompt ran cleanly") {
+			foundRevDiff = true
+		}
+	}
+	if !foundRevDiff {
+		t.Fatalf("expected A/B comparison diff on rev step, got %v", cmpObj["steps"])
+	}
+	// Verify agent run saw DRAFT_PROMPT_MARKER and captured internal provider DonorNode.
+	var agentRunID int64
+	for _, rawStep := range runDetail["steps"].([]any) {
+		st := rawStep.(map[string]any)
+		if st["node_id"] == "rev" {
+			agentRunID = int64(st["agent_run_id"].(float64))
+			if st["provider_name"] != "DonorNode" || st["model"] != "ds41" {
+				t.Fatalf("step attribution = %v", st)
+			}
+		}
+	}
+	isErr, arOut, msg := mcpToolCall(t, e.srv, draftTok, "get_agent_run", map[string]any{
+		"workspace": ws.Name, "agent_run_id": agentRunID, "include_transcript": true,
+	})
+	if isErr || arOut["report"] != "Draft prompt ran cleanly!" {
+		t.Fatalf("get_agent_run: isErr=%v msg=%s out=%v", isErr, msg, arOut)
+	}
+
+	// 8. Live workflow is STILL untouched before human promotion!
+	curBefore, _ := e.st.Workflow(ws.ID, workflow.PR)
+	if strings.Contains(curBefore.Graph, "DRAFT_PROMPT_MARKER") {
+		t.Fatal("live workflow was modified before human promotion!")
+	}
+
+	// 9. Human opens Draft Review page, sees semantic diff + dry run link, and clicks Promote!
+	b := e.signIn("derek")
+	code, reviewBody := b.get("/w/o/r/workflows/pr/library/" + itoa(snapID))
+	if code != http.StatusOK || !strings.Contains(reviewBody, "DRAFT_PROMPT_MARKER") || !strings.Contains(reviewBody, "/workflow-runs/"+itoa(dryRunID)) {
+		t.Fatalf("draft review page (%d) missing diff or dry run:\n%s", code, reviewBody)
+	}
+	code, _, _ = b.post("/w/o/r/workflows/pr/library/"+itoa(snapID)+"/promote", url.Values{"csrf": {b.csrf()}})
+	if code != http.StatusSeeOther {
+		t.Fatalf("promote status = %d", code)
+	}
+
+	// Live workflow now has DRAFT_PROMPT_MARKER, AND an auto-backup snapshot of the prior live version exists!
+	curAfter, _ := e.st.Workflow(ws.ID, workflow.PR)
+	if !strings.Contains(curAfter.Graph, "DRAFT_PROMPT_MARKER") || !curAfter.Live {
+		t.Fatalf("promoted workflow did not take effect: ver=%d live=%v", curAfter.Version, curAfter.Live)
+	}
+	snaps, _ := e.st.WorkflowSnapshots(ws.ID, workflow.PR)
+	foundBackup := false
+	for _, sn := range snaps {
+		if strings.HasPrefix(sn.Name, "auto-backup-v") && strings.Contains(sn.Graph, "Original review instruction") {
+			foundBackup = true
+		}
+	}
+	if !foundBackup {
+		t.Fatalf("expected auto-backup snapshot of prior live workflow, got %+v", snaps)
+	}
+}
+
+func anyStrings(v any) []string {
+	arr, _ := v.([]any)
+	out := make([]string, 0, len(arr))
+	for _, x := range arr {
+		if s, ok := x.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}

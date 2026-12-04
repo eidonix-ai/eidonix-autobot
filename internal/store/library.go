@@ -94,6 +94,28 @@ func (s *Store) WorkflowSnapshotByID(workspaceID, id int64) (*WorkflowSnapshot, 
 	return &sn, nil
 }
 
+// UpdateWorkflowSnapshot replaces the graph (and optionally description) of an existing library
+// snapshot in place, allowing iterative draft editing without touching the live canvas.
+func (s *Store) UpdateWorkflowSnapshot(workspaceID, id int64, graph, description string, actor *User) (*WorkflowSnapshot, error) {
+	sn, err := s.WorkflowSnapshotByID(workspaceID, id)
+	if err != nil {
+		return nil, err
+	}
+	desc := sn.Description
+	if description != "" {
+		desc = strings.TrimSpace(description)
+		if len(desc) > 400 {
+			return nil, invalid("Description must be at most 400 characters.")
+		}
+	}
+	if _, err := s.db.Exec(`UPDATE workflow_library SET graph = ?, description = ? WHERE workspace_id = ? AND id = ?`,
+		graph, desc, workspaceID, id); err != nil {
+		return nil, err
+	}
+	_ = addEvent(s.db, workspaceID, actor, "updated workflow snapshot \""+sn.Name+"\" ("+sn.Kind+")")
+	return s.WorkflowSnapshotByID(workspaceID, id)
+}
+
 // DeleteWorkflowSnapshot removes a saved snapshot from workspaceID's library.
 func (s *Store) DeleteWorkflowSnapshot(workspaceID, id int64, actor *User) error {
 	sn, err := s.WorkflowSnapshotByID(workspaceID, id)

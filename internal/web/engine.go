@@ -334,12 +334,18 @@ func eventPort(run *store.WorkflowRun) string {
 // an event node (such as "out" or "code_not_changed"), and returns its id.
 // A workspace that already has as many runs going as its settings allow gets a queued run instead.
 func (s *Server) startWorkflowOnPort(ctx context.Context, ws *store.Workspace, kind, eventNode, port string, number int, dry bool, by *store.User) (int64, error) {
-	if port == "" {
-		port = "out"
-	}
 	_, g, err := s.loadWorkflow(ws, kind)
 	if err != nil {
 		return 0, err
+	}
+	return s.startWorkflowGraph(ctx, ws, kind, g, eventNode, port, number, dry, by, 0, "")
+}
+
+// startWorkflowGraph starts a workflow run using the explicit graph g (used by normal runs and by
+// dry runs against a Workflow Library draft snapshot).
+func (s *Server) startWorkflowGraph(ctx context.Context, ws *store.Workspace, kind string, g workflow.Graph, eventNode, port string, number int, dry bool, by *store.User, snapshotID int64, snapshotName string) (int64, error) {
+	if port == "" {
+		port = "out"
 	}
 	var ev *workflow.Node
 	for i, n := range g.Nodes {
@@ -386,16 +392,25 @@ func (s *Server) startWorkflowOnPort(ctx context.Context, ws *store.Workspace, k
 	if !pass {
 		head = "The event would not have started it; run by hand anyway."
 	}
+	if snapshotID > 0 {
+		head = fmt.Sprintf("Draft snapshot #%d (%s)\n%s", snapshotID, snapshotName, head)
+	}
 	graph, _ := json.Marshal(g)
 	var ids []string
 	for _, n := range g.Nodes {
 		ids = append(ids, n.ID)
 	}
 	trigData := ""
-	if port != "out" {
-		tb, _ := json.Marshal(struct {
-			EventPort string `json:"event_port"`
-		}{EventPort: port})
+	if port != "out" || snapshotID > 0 {
+		meta := struct {
+			EventPort    string `json:"event_port,omitempty"`
+			SnapshotID   int64  `json:"snapshot_id,omitempty"`
+			SnapshotName string `json:"snapshot_name,omitempty"`
+		}{SnapshotID: snapshotID, SnapshotName: snapshotName}
+		if port != "out" {
+			meta.EventPort = port
+		}
+		tb, _ := json.Marshal(meta)
 		trigData = string(tb)
 	}
 	headSHA := ""

@@ -17,4 +17,69 @@
   <button>Change password</button>
 </form>
 </section>
+
+<section class="panel">
+<h2>Agent &amp; MCP API tokens</h2>
+<p class="hint">Connect frontier coding agents (Antigravity, Claude Code, Codex, Cursor) to Autobot's MCP server at <code>{{.MCPURL}}</code>. Tokens inherit your workspace permissions and never expose provider API keys or GitHub tokens.</p>
+
+{{if .CreatedToken}}
+<div class="notice">
+  <p><strong>New token ({{.CreatedMeta.Name}} · {{.CreatedMeta.Scope}}):</strong></p>
+  <pre class="code">{{.CreatedToken}}</pre>
+  <p class="hint">Copy this MCP client configuration (shown once):</p>
+  <pre class="code">{{.CreatedSnippet}}</pre>
+</div>
+{{end}}
+
+{{if .Tokens}}
+<div class="scroll">
+<table class="list">
+<thead><tr><th>Name</th><th>Prefix</th><th>Scope</th><th>Workspace</th><th>Last used</th><th>Status</th><th></th></tr></thead>
+<tbody>
+{{range .Tokens}}
+<tr>
+  <td>{{.Name}}</td>
+  <td><code>{{.Prefix}}…</code></td>
+  <td>{{.Scope}}</td>
+  <td>{{if .WorkspaceName}}{{.WorkspaceName}}{{else}}<span class="muted">all yours</span>{{end}}</td>
+  <td>{{if not .LastUsedAt.IsZero}}{{tsShort .LastUsedAt}}{{else}}<span class="muted">never</span>{{end}}</td>
+  <td>{{if not .RevokedAt.IsZero}}<span class="muted">revoked</span>{{else if not .Active}}<span class="muted">expired</span>{{else}}<span class="dot on"></span> active{{if not .ExpiresAt.IsZero}} <span class="muted">(until {{tsShort .ExpiresAt}})</span>{{end}}{{end}}</td>
+  <td>{{if .Active}}<form method="post" action="/account/tokens/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="danger">Revoke</button></form>{{end}}</td>
+</tr>
+{{end}}
+</tbody>
+</table>
+</div>
+{{else}}
+<p class="muted">No API tokens yet.</p>
+{{end}}
+
+<form method="post" action="/account/tokens" class="stack spaced">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>Token name <input name="name" value="{{.Form.Get "name"}}" placeholder="e.g. Antigravity workflow tuning" maxlength="80" required autocomplete="off"></label>
+  <label>Scope
+    <select name="scope">
+      <option value="draft"{{if eq (or (.Form.Get "scope") "draft") "draft"}} selected{{end}}>draft — inspect, edit draft snapshots &amp; non-live canvases, run dry runs (recommended)</option>
+      <option value="read"{{if eq (.Form.Get "scope") "read"}} selected{{end}}>read — read-only inspection of workflows, runs, transcripts &amp; cases</option>
+      <option value="live"{{if eq (.Form.Get "scope") "live"}} selected{{end}}>live — draft + promote drafts to live workflows</option>
+    </select>
+  </label>
+  <label>Workspace restriction
+    <select name="workspace_id">
+      <option value="0">All workspaces you have access to</option>
+      {{range .Workspaces}}<option value="{{.ID}}">{{.Name}}</option>{{end}}
+    </select>
+  </label>
+  <label>Expiration
+    <select name="ttl_days">
+      <option value="90" selected>90 days</option>
+      <option value="30">30 days</option>
+      <option value="7">7 days</option>
+      <option value="365">1 year</option>
+      <option value="0">Never</option>
+    </select>
+  </label>
+  <button>Create token</button>
+</form>
+</section>
 {{end}}

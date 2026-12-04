@@ -144,12 +144,20 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, status int,
 		s.fail(w, err)
 		return
 	}
+	tokens, err := s.st.APITokens(me(r).ID)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
 	if data == nil {
 		data = map[string]any{}
 	}
-	data["Title"], data["Workspaces"] = "Your account", wss
+	data["Title"], data["Workspaces"], data["Tokens"], data["MCPURL"] = "Your account", wss, tokens, s.mcpEndpointURL(r)
 	if r.URL.Query().Has("changed") {
 		data["Notice"] = "Your password has been changed. Your other sessions were signed out."
+	}
+	if r.URL.Query().Has("revoked") {
+		data["Notice"] = "API token revoked."
 	}
 	s.render(w, r, status, "account.html", data)
 }
