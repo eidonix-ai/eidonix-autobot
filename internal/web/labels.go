@@ -31,8 +31,7 @@ func (s *Server) classify(ctx context.Context, ws *store.Workspace, c workflow.C
 	if err != nil {
 		return nil, err
 	}
-	p, key, err := s.stepModel(ws, c.Model, true)
-	if err != nil {
+	if err := s.checkModel(ws, c.Model, true); err != nil {
 		return nil, err
 	}
 	type qMeta struct {
@@ -87,7 +86,12 @@ func (s *Server) classify(ctx context.Context, ws *store.Workspace, c workflow.C
 	var allAnswers []decisions.Answer
 	for start := 0; start < len(qs); start += 32 {
 		end := min(start+32, len(qs))
-		ans, err := decisions.Ask(ctx, p.DecisionAPI(), p.Endpoint, key, c.Model.Model, input, qs[start:end])
+		var ans []decisions.Answer
+		_, err := s.runDecisionWithFailover(ctx, ws, c.Model, "classify", func(p *store.Provider, key string) error {
+			var err error
+			ans, err = decisions.Ask(ctx, p.DecisionAPI(), p.Endpoint, key, c.Model.Model, input, qs[start:end])
+			return err
+		})
 		if err != nil {
 			return nil, fmt.Errorf("classification failed: %w", err)
 		}

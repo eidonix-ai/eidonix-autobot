@@ -769,8 +769,14 @@ type modelOption struct {
 func modelValue(m workflow.ModelRef) string { return strconv.FormatInt(m.Provider, 10) + ":" + m.Model }
 
 func parseModel(v string) workflow.ModelRef {
-	p, m, _ := strings.Cut(v, ":")
-	id, _ := strconv.ParseInt(p, 10, 64)
+	p, m, ok := strings.Cut(strings.TrimSpace(v), ":")
+	if !ok || strings.TrimSpace(m) == "" {
+		return workflow.ModelRef{}
+	}
+	id, err := strconv.ParseInt(p, 10, 64)
+	if err != nil || id < 0 {
+		return workflow.ModelRef{}
+	}
 	return workflow.ModelRef{Provider: id, Model: m}
 }
 
@@ -846,34 +852,58 @@ func usable(a store.AvailableModel, decisions bool) bool {
 	return a.Text
 }
 
-// modelOptions lists the models a step may choose: the workspace's text or decision models, with
+// modelOptions lists the models a step may choose: pooled ("Any provider") options first for every
+// distinct usable model in the workspace, followed by each individual provider-pinned option, with
 // the current choice first when it is no longer assigned.
 func (s *Server) modelOptions(ws *store.Workspace, decisions bool, cur workflow.ModelRef) ([]modelOption, error) {
 	all, err := s.st.AvailableModels(ws.ID)
 	if err != nil {
 		return nil, err
 	}
-	var out []modelOption
+	counts := map[string]int{}
+	var modelOrder []string
+	var pinned []modelOption
 	found := false
 	for _, a := range all {
 		if !usable(a, decisions) {
 			continue
 		}
+		if counts[a.Model] == 0 {
+			modelOrder = append(modelOrder, a.Model)
+		}
+		counts[a.Model]++
 		ref := workflow.ModelRef{Provider: a.ProviderID, Model: a.Model}
 		sel := ref == cur
 		found = found || sel
-		out = append(out, modelOption{modelValue(ref), a.Model + " · " + a.ProviderName, sel})
+		pinned = append(pinned, modelOption{modelValue(ref), a.Model + " · " + a.ProviderName, sel})
 	}
+	slices.Sort(modelOrder)
+	var out []modelOption
+	for _, m := range modelOrder {
+		ref := workflow.ModelRef{Provider: 0, Model: m}
+		sel := ref == cur
+		found = found || sel
+		lbl := m + " · Any provider"
+		if n := counts[m]; n > 1 {
+			lbl = fmt.Sprintf("%s · Any provider (%d pooled)", m, n)
+		}
+		out = append(out, modelOption{modelValue(ref), lbl, sel})
+	}
+	out = append(out, pinned...)
 	if cur.Set() && !found {
 		out = append([]modelOption{{modelValue(cur), cur.Model + " (no longer assigned)", true}}, out...)
 	}
 	return out, nil
 }
 
-// modelLabel names a model and its provider, as a model dropdown does; "" for none.
+// modelLabel names a model and its provider (or "Any provider" when pooled), as a model dropdown
+// does; "" for none.
 func (s *Server) modelLabel(m workflow.ModelRef) string {
 	if !m.Set() {
 		return ""
+	}
+	if m.Pooled() {
+		return m.Model + " · Any provider"
 	}
 	if p, err := s.st.Provider(m.Provider); err == nil {
 		return m.Model + " · " + p.Name
@@ -921,7 +951,7 @@ func (s *Server) checkModel(ws *store.Workspace, m workflow.ModelRef, decisions 
 		return err
 	}
 	for _, a := range all {
-		if a.ProviderID == m.Provider && a.Model == m.Model && usable(a, decisions) {
+		if a.Model == m.Model && usable(a, decisions) && (m.Pooled() || a.ProviderID == m.Provider) {
 			return nil
 		}
 	}
@@ -1170,18 +1200,39 @@ func (s *Server) nodeForm(w http.ResponseWriter, r *http.Request, status int, ws
 			for _, ref := range ev.AllowedModels {
 				allowedSet[ref] = true
 			}
-			var allowedOpts []modelOption
+			counts := map[string]int{}
+			var modelOrder []string
+			var pinnedAllowed []modelOption
 			for _, a := range avail {
 				if !a.Text {
 					continue
 				}
+				if counts[a.Model] == 0 {
+					modelOrder = append(modelOrder, a.Model)
+				}
+				counts[a.Model]++
 				ref := workflow.ModelRef{Provider: a.ProviderID, Model: a.Model}
-				allowedOpts = append(allowedOpts, modelOption{
+				pinnedAllowed = append(pinnedAllowed, modelOption{
 					Value:    modelValue(ref),
 					Label:    a.Model + " · " + a.ProviderName,
 					Selected: allowedSet[ref],
 				})
 			}
+			slices.Sort(modelOrder)
+			var allowedOpts []modelOption
+			for _, m := range modelOrder {
+				ref := workflow.ModelRef{Provider: 0, Model: m}
+				lbl := m + " · Any provider"
+				if n := counts[m]; n > 1 {
+					lbl = fmt.Sprintf("%s · Any provider (%d pooled)", m, n)
+				}
+				allowedOpts = append(allowedOpts, modelOption{
+					Value:    modelValue(ref),
+					Label:    lbl,
+					Selected: allowedSet[ref],
+				})
+			}
+			allowedOpts = append(allowedOpts, pinnedAllowed...)
 			data["SuperAllowedModels"] = allowedOpts
 		}
 		if workflow.IsBacklogEvent(n.Type) {

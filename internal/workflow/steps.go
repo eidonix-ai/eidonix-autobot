@@ -62,15 +62,19 @@ func CaseEntryFromForm(get func(string) string) CaseEntrySettings {
 	return CaseEntrySettings{Entry: strings.TrimSpace(get("entry")), Finalize: get("finalize") == "on"}
 }
 
-// ModelRef names a model on a provider. Which models a workspace may use is the web layer's to
-// check, at the moment a node's settings are saved and again when it runs.
+// ModelRef names a model on a specific provider (Provider > 0) or across all healthy providers
+// lent to the workspace that serve Model (Provider == 0, pooled). Which models a workspace may use
+// is the web layer's to check, at the moment a node's settings are saved and again when it runs.
 type ModelRef struct {
 	Provider int64  `json:"provider,omitempty"`
 	Model    string `json:"model,omitempty"`
 }
 
-// Set reports whether a model has been chosen.
-func (m ModelRef) Set() bool { return m.Provider != 0 && m.Model != "" }
+// Set reports whether a model has been chosen (either pinned to one provider or pooled across any).
+func (m ModelRef) Set() bool { return m.Provider >= 0 && strings.TrimSpace(m.Model) != "" }
+
+// Pooled reports whether the ref routes across all eligible providers serving Model.
+func (m ModelRef) Pooled() bool { return m.Provider == 0 && strings.TrimSpace(m.Model) != "" }
 
 // AgentSettings are an agent node's settings.
 type AgentSettings struct {
@@ -539,6 +543,7 @@ var OutputParts = []Tag{
 	{"summary", "the summary", false},
 	{"report", "the full report", false},
 	{"scratchpad", "its notes in full", false},
+	{"model", "the model that ran", false},
 }
 
 // DecisionParts are the parts of a Decision's output: the tag itself is the choice.
@@ -588,6 +593,7 @@ var inputTags = []Tag{
 	{"input.summary", "their summaries", false},
 	{"input.report", "their full reports", false},
 	{"input.scratchpad", "their notes in full", false},
+	{"input.model", "the model that ran", false},
 }
 
 var prTags = []Tag{

@@ -60,8 +60,9 @@ type Server struct {
 	backlog      *backlogState
 	discordHub   *discordHub
 	repos        *repo.Mirrors
-	running      liveRuns // the workflow runs and agent runs going on, to stop them (see stop.go)
-	slots        slots    // the runs that count against their workspace's limit (see queue.go)
+	running      liveRuns      // the workflow runs and agent runs going on, to stop them (see stop.go)
+	slots        slots         // the runs that count against their workspace's limit (see queue.go)
+	pool         *providerPool // load-balancing & failover state across providers (see providerpool.go)
 }
 
 // GitHub is what the web interface asks of GitHub. *github.Client is the real one; tests use a fake.
@@ -127,6 +128,7 @@ func New(st *store.Store, gh GitHub) (*Server, error) {
 		poll:       newPoller(),
 		backlog:    newBacklogState(),
 		discordHub: newDiscordHub(),
+		pool:       newProviderPool(),
 		pages:      map[string]*template.Template{},
 		// Goldmark escapes raw HTML and drops javascript: links unless told otherwise; keep it that way.
 		md:  goldmark.New(goldmark.WithExtensions(extension.GFM), goldmark.WithParserOptions(parser.WithAutoHeadingID())),

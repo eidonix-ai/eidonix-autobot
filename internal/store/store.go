@@ -151,8 +151,17 @@ ALTER TABLE workflow_runs ADD COLUMN head_sha TEXT NOT NULL DEFAULT '';
 CREATE INDEX workflow_runs_item_sha ON workflow_runs (workspace_id, kind, item, head_sha) WHERE dry_run = 0 AND head_sha != '';
 `
 
+// schemaProviderPoolAndAttribution records which provider served each agent run (for internal logs
+// and debugging when a donated endpoint misbehaves) and adds an optional per-provider concurrency cap.
+const schemaProviderPoolAndAttribution = `
+ALTER TABLE agent_runs ADD COLUMN provider_id    INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE agent_runs ADD COLUMN provider_name  TEXT    NOT NULL DEFAULT '';
+ALTER TABLE agent_runs ADD COLUMN provider_owner TEXT    NOT NULL DEFAULT '';
+ALTER TABLE providers  ADD COLUMN max_concurrent INTEGER NOT NULL DEFAULT 0;
+`
+
 // migrations[i] takes the schema from version i to i+1. Append only; never edit a released entry.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution}
 
 const schemaV1 = `
 CREATE TABLE users (

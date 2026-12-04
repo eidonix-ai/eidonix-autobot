@@ -353,10 +353,17 @@ func (s *Server) allowedSuperReviewModels(wsID int64, g workflow.Graph, ev workf
 	}
 	allowed := map[workflow.ModelRef]bool{}
 	var out []superModelOption
+	pooledCounts := map[string]int{}
+	var pooledOrder []string
+	var pinnedOut []superModelOption
 	for _, m := range avail {
 		if !m.Text {
 			continue
 		}
+		if pooledCounts[m.Model] == 0 {
+			pooledOrder = append(pooledOrder, m.Model)
+		}
+		pooledCounts[m.Model]++
 		ref := workflow.ModelRef{Provider: m.ProviderID, Model: m.Model}
 		if !want[ref] {
 			continue
@@ -366,12 +373,29 @@ func (s *Server) allowedSuperReviewModels(wsID int64, g workflow.Graph, ev workf
 		if m.ProviderName != "" {
 			lbl += " · " + m.ProviderName
 		}
+		pinnedOut = append(pinnedOut, superModelOption{
+			Value: modelValue(ref),
+			Label: lbl,
+			Ref:   ref,
+		})
+	}
+	for _, model := range pooledOrder {
+		ref := workflow.ModelRef{Provider: 0, Model: model}
+		if !want[ref] {
+			continue
+		}
+		allowed[ref] = true
+		lbl := model + " · Any provider"
+		if n := pooledCounts[model]; n > 1 {
+			lbl = fmt.Sprintf("%s · Any provider (%d pooled)", model, n)
+		}
 		out = append(out, superModelOption{
 			Value: modelValue(ref),
 			Label: lbl,
 			Ref:   ref,
 		})
 	}
+	out = append(out, pinnedOut...)
 	// Ensure the default model is within the allowed set; fall back to the first allowed model.
 	if (!def.Set() || !allowed[def]) && len(out) > 0 {
 		def = out[0].Ref

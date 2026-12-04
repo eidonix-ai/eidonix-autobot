@@ -20,9 +20,11 @@ import (
 // live is what each machine's connector last reported, kept in memory: a connector reports every
 // two seconds, so after a restart it is back within moments.
 type live struct {
-	mu      sync.Mutex
-	started time.Time
-	byID    map[int64]liveStatus
+	mu           sync.Mutex
+	started      time.Time
+	byID         map[int64]liveStatus
+	assignSeq    uint64
+	lastAssigned map[int64]uint64 // monotonic dispatch sequence per machine, for LRU fairness
 }
 
 type liveStatus struct {
@@ -52,6 +54,24 @@ func (l *live) lastSeen(id int64) time.Time {
 		return st.Seen
 	}
 	return l.started
+}
+
+// assignRank returns the monotonic dispatch sequence when machine id was last assigned (0 if never).
+func (l *live) assignRank(id int64) uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lastAssigned[id]
+}
+
+// markAssigned records that machine id was just dispatched a sandbox session.
+func (l *live) markAssigned(id int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.lastAssigned == nil {
+		l.lastAssigned = map[int64]uint64{}
+	}
+	l.assignSeq++
+	l.lastAssigned[id] = l.assignSeq
 }
 
 // connectorAPI admits requests carrying a machine's token.

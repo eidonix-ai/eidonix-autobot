@@ -10,7 +10,7 @@ import (
 // fields Autobot fills from a built-in parent. Misspellings are refused when a block is saved.
 func TestCheckTemplatesOutputParts(t *testing.T) {
 	outs := OutputSet{"gather": Agent, "verdict": Decision, "plain": CaseEntry} // an Agent's output, a Decision's and a plain step's
-	for _, ok := range []string{"{gather} {gather.summary} {gather.report} {gather.scratchpad}", "{verdict} {verdict.confidence} {verdict.reason}", "{plain}", "{{gather.report}}"} {
+	for _, ok := range []string{"{gather} {gather.summary} {gather.report} {gather.scratchpad} {gather.model}", "{verdict} {verdict.confidence} {verdict.reason}", "{plain}", "{{gather.report}}"} {
 		if err := CheckTemplates(PR, outs, ok); err != nil {
 			t.Errorf("%s refused: %v", ok, err)
 		}
@@ -18,8 +18,8 @@ func TestCheckTemplatesOutputParts(t *testing.T) {
 	for _, tc := range []struct{ tpl, want string }{
 		{"{plain.report}", "this one is one value"},
 		{"{verdict.report}", "a Decision's parts are confidence and reason"},
-		{"{gather.confidence}", "an Agent's parts are summary, report and scratchpad"},
-		{"{gather.notes}", "{gather.notes}: an Agent's parts are summary, report and scratchpad"},
+		{"{gather.confidence}", "an Agent's parts are summary, report, scratchpad and model"},
+		{"{gather.notes}", "{gather.notes}: an Agent's parts are summary, report, scratchpad and model"},
 		{"{gather:report}", "use a dot, such as {gather.report}"},
 		{"{verdict:confidence}", "use a dot, such as {verdict.reason}"},
 		{"{plain:report}", "this one is one value"},
@@ -48,7 +48,7 @@ func TestCheckTemplatesOutputParts(t *testing.T) {
 // {previous_output} is still accepted and still means {input.report}, but is not listed.
 func TestInputTag(t *testing.T) {
 	for _, kind := range []string{PR, Issue} {
-		if err := CheckTemplates(kind, nil, "{input} {input.summary} {input.report} {input.scratchpad} {previous_output}"); err != nil {
+		if err := CheckTemplates(kind, nil, "{input} {input.summary} {input.report} {input.scratchpad} {input.model} {previous_output}"); err != nil {
 			t.Errorf("%s: %v", kind, err)
 		}
 		listed := map[string]Tag{}
@@ -119,7 +119,7 @@ func TestOutputTagList(t *testing.T) {
 		}
 		got = append(got, tag.Name+"|"+tag.About+"|"+map[bool]string{true: "field", false: ""}[tag.Field()])
 	}
-	want := "gather|its summary, report and notes|;gather.summary|the summary|field;gather.report|the full report|field;gather.scratchpad|its notes in full|field;" +
+	want := "gather|its summary, report and notes|;gather.summary|the summary|field;gather.report|the full report|field;gather.scratchpad|its notes in full|field;gather.model|the model that ran|field;" +
 		"note|another step's output|;verdict|the choice|;verdict.confidence|the chosen answer's probability, as a percentage|field;verdict.reason|the description given to the chosen choice|field"
 	if strings.Join(got, ";") != want {
 		t.Fatalf("got  %s\nwant %s", strings.Join(got, ";"), want)

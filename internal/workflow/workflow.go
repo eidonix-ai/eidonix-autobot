@@ -814,10 +814,13 @@ func EventFromForm(typ string, get func(string) string, all func(string) []strin
 				return ModelRef{}
 			}
 			p, m, ok := strings.Cut(raw, ":")
-			if !ok {
+			if !ok || strings.TrimSpace(m) == "" {
 				return ModelRef{}
 			}
-			id, _ := strconv.ParseInt(p, 10, 64)
+			id, err := strconv.ParseInt(p, 10, 64)
+			if err != nil || id < 0 {
+				return ModelRef{}
+			}
 			return ModelRef{Provider: id, Model: m}
 		}
 		var allowed []ModelRef

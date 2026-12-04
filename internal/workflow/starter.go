@@ -153,7 +153,7 @@ func starterPRGraph(repo, summon string) Graph {
 			{ID: "mbjimr8t3g73", Type: Junction, X: 1173, Y: -289},
 			{ID: "ofh5lv0e0k54", Type: Junction, Name: "Gather Review", X: 1829, Y: -267},
 			{ID: "b5fv0dfck9bg", Type: Post, Name: "Post Review", X: 3640, Y: -490, Settings: mustRaw(PostSettings{
-				Message: "## Autobot Review\n[[final_review.report|Full Review]] · [[value_proposition.report|Value Proposition]] · [[case|Case File]]\n\n{post_summary}\n\nHave your agent review the [[final_review.report|Full Review]] for complete verified findings, `file:line` citations, and suggested changes.\n\n{run:super_review_callout}\n\nTo opt out, include `#autobot:ignore` in your post or comment.",
+				Message: "## Autobot Review\n[[final_review.report|Full Review]] · [[value_proposition.report|Value Proposition]] · [[case|Case File]]\n\n{post_summary}\n\nHave your agent review the [[final_review.report|Full Review]] for complete verified findings, `file:line` citations, and suggested changes.\n\n{run:super_review_callout}\n\n_Final review by `{final_review.model}`._\n\nTo opt out, include `#autobot:ignore` in your post or comment.",
 				GitHub:  true, Trial: true,
 			})},
 			{ID: "hg1ml88cfe75", Type: Decision, Name: "decide malicious", X: -1179, Y: -248, Settings: mustRaw(DecisionSettings{
@@ -547,7 +547,7 @@ Head commit: {pr:head_sha}
 				Instruction:     starterPostSummaryInstruction,
 			})},
 			{ID: "postrerev001", Type: Post, Name: "Post Re-review", X: 3640, Y: -80, Settings: mustRaw(PostSettings{
-				Message: "## Autobot Review\n[[re_review.report|Full Review]] · [[value_proposition.report|Value Proposition]] · [[case|Case File]]\n\n{re_review_summary}\n\nHave your agent review the [[re_review.report|Full Review]] for complete verified findings, `file:line` citations, and suggested changes.\n\n{run:super_review_callout}\n\nTo opt out, include `#autobot:ignore` in your post or comment.",
+				Message: "## Autobot Review\n[[re_review.report|Full Review]] · [[value_proposition.report|Value Proposition]] · [[case|Case File]]\n\n{re_review_summary}\n\nHave your agent review the [[re_review.report|Full Review]] for complete verified findings, `file:line` citations, and suggested changes.\n\n{run:super_review_callout}\n\n_Re-review by `{re_review.model}`._\n\nTo opt out, include `#autobot:ignore` in your post or comment.",
 				GitHub:  true, Trial: true,
 			})},
 			{ID: "prverifyjnc1", Type: Junction, Name: "Gather Final Review", X: 3300, Y: -280},

@@ -128,9 +128,27 @@ func (s *Server) providersPage(w http.ResponseWriter, r *http.Request, status in
 	s.render(w, r, status, "providers.html", data)
 }
 
+func parseMaxConcurrent(raw string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, inputf("Max concurrent requests must be a whole number from 0 (no limit) to 100.")
+	}
+	return n, nil
+}
+
 func (s *Server) createProvider(w http.ResponseWriter, r *http.Request) {
 	f := r.PostForm
-	e := store.ProviderEdit{Name: f.Get("name"), Kind: store.KindOpenAI, Endpoint: f.Get("endpoint"), Key: f.Get("api_key")}
+	mc, err := parseMaxConcurrent(f.Get("max_concurrent"))
+	if msg, ok := inputError(err); ok {
+		f.Del("api_key")
+		s.providersPage(w, r, http.StatusBadRequest, map[string]any{"Error": msg, "Form": f})
+		return
+	}
+	e := store.ProviderEdit{Name: f.Get("name"), Kind: store.KindOpenAI, Endpoint: f.Get("endpoint"), Key: f.Get("api_key"), MaxConcurrent: mc}
 	pre, ok := findPreset(f.Get("preset"))
 	if ok {
 		e.Kind = pre.Kind
@@ -248,6 +266,7 @@ func (s *Server) providerPage(w http.ResponseWriter, r *http.Request, status int
 	}
 	data["Windows"] = windowLines(known)
 	data["IsOwner"], data["Workspaces"], data["Loans"] = p.OwnerID == me(r).ID, workspaces, loans
+	data["Pool"] = s.pool.snapshot(p.ID)
 	s.render(w, r, status, "provider.html", data)
 }
 
@@ -274,10 +293,13 @@ func (s *Server) updateProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f := r.PostForm
-	err := s.st.UpdateProvider(p.ID, store.ProviderEdit{
-		Name: f.Get("name"), Kind: f.Get("kind"), Endpoint: f.Get("endpoint"),
-		Key: f.Get("api_key"), RemoveKey: f.Get("remove_key") == "on",
-	})
+	mc, err := parseMaxConcurrent(f.Get("max_concurrent"))
+	if err == nil {
+		err = s.st.UpdateProvider(p.ID, store.ProviderEdit{
+			Name: f.Get("name"), Kind: f.Get("kind"), Endpoint: f.Get("endpoint"),
+			Key: f.Get("api_key"), RemoveKey: f.Get("remove_key") == "on", MaxConcurrent: mc,
+		})
+	}
 	if msg, ok := inputError(err); ok {
 		f.Del("api_key") // never send a key back to the browser
 		s.providerPage(w, r, http.StatusBadRequest, p, nil, nil, map[string]any{"Error": msg, "Form": f})

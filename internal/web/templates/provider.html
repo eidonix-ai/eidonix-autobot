@@ -6,7 +6,7 @@
 <section class="panel">
 <h2>Connection</h2>
 {{if not .IsOwner}}
-<ul class="plain"><li>Kind: {{.P.Kind}}</li><li>Endpoint: {{.P.Endpoint}}</li><li>API key: {{if .P.HasKey}}set{{else}}not set{{end}}</li></ul>
+<ul class="plain"><li>Kind: {{.P.Kind}}</li><li>Endpoint: {{.P.Endpoint}}</li><li>API key: {{if .P.HasKey}}set{{else}}not set{{end}}</li><li>Max concurrent: {{if .P.MaxConcurrent}}{{.P.MaxConcurrent}}{{else}}unlimited{{end}}</li></ul>
 {{else}}
 <form method="post" action="/providers/{{.P.ID}}" class="stack">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -25,8 +25,13 @@
   <label>Endpoint <input name="endpoint" value="{{or (.Form.Get "endpoint") .P.Endpoint}}" required autocomplete="off" autocapitalize="none" spellcheck="false"></label>
   <label>API key <input type="password" name="api_key" autocomplete="off" placeholder="{{if .P.HasKey}}A key is saved. Leave blank to keep it.{{else}}No key is saved.{{end}}"></label>
   {{if .P.HasKey}}<label class="check"><input type="checkbox" name="remove_key"{{if .Form.Get "remove_key"}} checked{{end}}> Remove the key</label>{{end}}
+  <label><span class="lbl">Max concurrent requests <span class="info" tabindex="0" data-tip="Optional limit on simultaneous runs or requests sent to this provider when load-balancing across a pool. Leave at 0 for no limit.">ⓘ</span></span>
+    <input type="number" name="max_concurrent" min="0" max="100" value="{{if .Form.Has "max_concurrent"}}{{.Form.Get "max_concurrent"}}{{else}}{{.P.MaxConcurrent}}{{end}}"></label>
   <button>Save</button>
 </form>
+{{end}}
+{{if or .Pool.InFlight (not .Pool.CoolUntil.IsZero)}}
+<p class="status">{{if .Pool.InFlight}}<span class="dot busy"></span> {{.Pool.InFlight}} in flight{{end}}{{if not .Pool.CoolUntil.IsZero}}{{if .Pool.InFlight}} · {{end}}<span class="dot off"></span> Cooling down until {{ts .Pool.CoolUntil}}{{with .Pool.LastErr}} ({{.}}){{end}}{{end}}</p>
 {{end}}
 {{$search := or (eq .P.Kind "tavily") (eq .P.Kind "brave")}}
 {{if not $search}}

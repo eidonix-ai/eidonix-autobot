@@ -43,7 +43,7 @@ func TestTemplateProblemsSayWhatIsWrong(t *testing.T) {
 		}
 	}
 	g.Nodes[2] = agentNode("us", "Uses", "")
-	if err := g.CheckNodeTemplates(PR, "lt", "{uses.report} {uses.notes}"); err == nil || err.Error() != "{uses.notes}: an Agent's parts are summary, report and scratchpad" {
+	if err := g.CheckNodeTemplates(PR, "lt", "{uses.report} {uses.notes}"); err == nil || err.Error() != "{uses.notes}: an Agent's parts are summary, report, scratchpad and model" {
 		t.Errorf("an agent's parts: %v", err)
 	}
 	// The Condition's tag says the same.

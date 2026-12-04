@@ -47,6 +47,7 @@ type Provider struct {
 	DecisionsRoute bool      // the endpoint was found to serve /decisions
 	SystemOneRoute bool      // the endpoint was found to serve /systemone
 	RoutesChecked  time.Time // when that was last asked; zero if never
+	MaxConcurrent  int       // optional concurrency cap across runs; 0 = unlimited
 }
 
 // Text reports whether the provider answers chat requests (the text models an agent uses).
@@ -87,6 +88,7 @@ type ProviderEdit struct {
 	Name, Kind, Endpoint string
 	Key                  string
 	RemoveKey            bool
+	MaxConcurrent        int
 }
 
 // A provider's API key is bound to its row, so a sealed value copied elsewhere will not open.
@@ -125,6 +127,9 @@ func checkProviderEdit(e ProviderEdit) (ProviderEdit, error) {
 	if strings.ContainsFunc(e.Key, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 		return e, invalid("The API key cannot contain spaces or line breaks.")
 	}
+	if e.MaxConcurrent < 0 || e.MaxConcurrent > 100 {
+		return e, invalid("Max concurrent requests must be between 0 (no limit) and 100.")
+	}
 	return e, nil
 }
 
@@ -136,7 +141,7 @@ func ValidModelID(id string) bool {
 	return !strings.ContainsFunc(id, func(r rune) bool { return !unicode.IsPrint(r) || unicode.IsSpace(r) })
 }
 
-const providerCols = `p.id, p.owner_id, ` + authorName + `, p.name, p.kind, p.endpoint, length(p.api_key) > 0, p.updated_at, p.decisions_route, p.systemone_route, p.routes_checked`
+const providerCols = `p.id, p.owner_id, ` + authorName + `, p.name, p.kind, p.endpoint, length(p.api_key) > 0, p.updated_at, p.decisions_route, p.systemone_route, p.routes_checked, p.max_concurrent`
 
 const providerFrom = ` FROM providers p LEFT JOIN users u ON u.id = p.owner_id`
 
@@ -144,7 +149,7 @@ func scanProvider(row scanner, extra ...any) (*Provider, error) {
 	var p Provider
 	var at, checked int64
 	dest := append([]any{&p.ID, &p.OwnerID, &p.Owner, &p.Name, &p.Kind, &p.Endpoint, &p.HasKey, &at,
-		&p.DecisionsRoute, &p.SystemOneRoute, &checked}, extra...)
+		&p.DecisionsRoute, &p.SystemOneRoute, &checked, &p.MaxConcurrent}, extra...)
 	if err := row.Scan(dest...); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -242,8 +247,8 @@ func (s *Store) CreateProvider(e ProviderEdit, actor *User) (*Provider, error) {
 	} else if taken {
 		return nil, invalid("You already have a provider named %s.", e.Name)
 	}
-	res, err := tx.Exec(`INSERT INTO providers (name, kind, endpoint, owner_id, updated_at) VALUES (?, ?, ?, ?, ?)`,
-		e.Name, e.Kind, e.Endpoint, actor.ID, now())
+	res, err := tx.Exec(`INSERT INTO providers (name, kind, endpoint, owner_id, updated_at, max_concurrent) VALUES (?, ?, ?, ?, ?, ?)`,
+		e.Name, e.Kind, e.Endpoint, actor.ID, now(), e.MaxConcurrent)
 	if err != nil {
 		return nil, err
 	}
@@ -291,8 +296,8 @@ func (s *Store) UpdateProvider(id int64, e ProviderEdit) error {
 	} else if taken {
 		return invalid("You already have another provider named %s.", e.Name)
 	}
-	res, err := tx.Exec(`UPDATE providers SET name = ?, kind = ?, endpoint = ?, updated_at = ? WHERE id = ?`,
-		e.Name, e.Kind, e.Endpoint, now(), id)
+	res, err := tx.Exec(`UPDATE providers SET name = ?, kind = ?, endpoint = ?, max_concurrent = ?, updated_at = ? WHERE id = ?`,
+		e.Name, e.Kind, e.Endpoint, e.MaxConcurrent, now(), id)
 	if err != nil {
 		return err
 	}
@@ -424,14 +429,15 @@ func (s *Store) DeleteProvider(id int64) error {
 
 // AvailableModel is a model a workspace may use: permitted on a provider lent to it.
 type AvailableModel struct {
-	ProviderID   int64
-	ProviderName string
-	OwnerID      int64
-	Owner        string // who lends it, and pays for it
-	Kind         string
-	Model        string
-	Text         bool   // it answers chat requests
-	DecisionAPI  string // the protocol it answers decisions with, or ""
+	ProviderID    int64
+	ProviderName  string
+	OwnerID       int64
+	Owner         string // who lends it, and pays for it
+	Kind          string
+	Model         string
+	Text          bool   // it answers chat requests
+	DecisionAPI   string // the protocol it answers decisions with, or ""
+	MaxConcurrent int    // optional per-provider concurrency cap; 0 = unlimited
 }
 
 // Use says what the model can be used for: "text", "decisions" or both.
@@ -479,7 +485,7 @@ func (s *Store) SearchProviders(workspaceID int64) ([]AvailableModel, error) {
 // model of every provider lent to it whose owner is still enabled and still assigned to the
 // workspace (or an admin). A provider with no permitted models, or lent nowhere, contributes nothing.
 func (s *Store) AvailableModels(workspaceID int64) ([]AvailableModel, error) {
-	rows, err := s.db.Query(`SELECT p.id, p.name, p.owner_id, `+authorName+`, p.kind, m.model_id, p.decisions_route, p.systemone_route`+
+	rows, err := s.db.Query(`SELECT p.id, p.name, p.owner_id, `+authorName+`, p.kind, m.model_id, p.decisions_route, p.systemone_route, p.max_concurrent`+
 		lentFrom+` JOIN provider_models m ON m.provider_id = p.id`+lentWhere+` AND p.kind NOT IN ('`+KindTavily+`', '`+KindBrave+`')
 		ORDER BY p.name, m.model_id`, workspaceID)
 	if err != nil {
@@ -490,7 +496,7 @@ func (s *Store) AvailableModels(workspaceID int64) ([]AvailableModel, error) {
 	for rows.Next() {
 		var a AvailableModel
 		var decisions, systemone bool
-		if err := rows.Scan(&a.ProviderID, &a.ProviderName, &a.OwnerID, &a.Owner, &a.Kind, &a.Model, &decisions, &systemone); err != nil {
+		if err := rows.Scan(&a.ProviderID, &a.ProviderName, &a.OwnerID, &a.Owner, &a.Kind, &a.Model, &decisions, &systemone, &a.MaxConcurrent); err != nil {
 			return nil, err
 		}
 		a.Text, a.DecisionAPI = textKind(a.Kind), decisionAPI(a.Kind, decisions, systemone)

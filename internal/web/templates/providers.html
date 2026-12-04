@@ -4,7 +4,7 @@
 {{if .Providers}}
 <div class="scroll">
 <table class="list">
-<thead><tr><th>Name</th><th>Kind</th><th>Endpoint</th><th>Models</th><th>API key</th></tr></thead>
+<thead><tr><th>Name</th><th>Kind</th><th>Endpoint</th><th>Models</th><th>Max concurrent</th><th>API key</th></tr></thead>
 <tbody>
 {{range .Providers}}
 <tr>
@@ -12,6 +12,7 @@
   <td>{{if eq .Kind "anthropic"}}Anthropic{{else if eq .Kind "decisions"}}Decisions{{else if eq .Kind "systemone"}}System One{{else if eq .Kind "tavily"}}Tavily{{else if eq .Kind "brave"}}Brave Search{{else}}OpenAI-compatible{{end}}</td>
   <td>{{.Endpoint}}</td>
   <td>{{if or (eq .Kind "tavily") (eq .Kind "brave")}}web search{{else if .ModelCount}}{{.ModelCount}}{{else}}<span class="muted">none: cannot be used</span>{{end}}</td>
+  <td>{{if .MaxConcurrent}}{{.MaxConcurrent}}{{else}}<span class="muted">unlimited</span>{{end}}</td>
   <td>{{if .HasKey}}set{{else}}<span class="muted">not set</span>{{end}}</td>
 </tr>
 {{end}}

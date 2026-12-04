@@ -23,15 +23,16 @@ var machinePoll = 5 * time.Second
 // dependencies before the agent starts.
 const sandboxSetup = 15 * time.Minute
 
-// openSandbox opens a session for an agent on the first of the machines its settings list that is
-// enabled, online and idle, for the repository at commit (or, with none, the default branch's head).
-// It returns the session and a note for the agent's system prompt saying where it is. With no
-// machines listed it returns nil. When none is free it says so, and why.
+// openSandbox opens a session for an agent on the least-recently-used machine among its settings
+// list that is enabled, online and idle, for the repository at commit (or, with none, the default
+// branch's head). It returns the session and a note for the agent's system prompt saying where it
+// is. With no machines listed it returns nil. When none is free it says so, and why.
 func (s *Server) openSandbox(ctx context.Context, ws *store.Workspace, a workflow.AgentSettings, token, commit string, by *store.User, waitBusy bool) (*Session, string, error) {
 	if len(a.Machines) == 0 {
 		return nil, "", nil
 	}
 	var chosen *machineView
+	var chosenRank uint64
 	var why []string
 	anyBusy := false
 	for _, id := range a.Machines {
@@ -44,8 +45,13 @@ func (s *Server) openSandbox(ctx context.Context, ws *store.Workspace, a workflo
 			return nil, "", err
 		}
 		if v.Ready() {
-			chosen = &v
-			break
+			rank := s.live.assignRank(m.ID)
+			if chosen == nil || rank < chosenRank {
+				vv := v
+				chosen = &vv
+				chosenRank = rank
+			}
+			continue
 		}
 		if v.Enabled && v.Online && v.Live.Problem == "" && v.Run != nil {
 			anyBusy = true
@@ -83,6 +89,7 @@ func (s *Server) openSandbox(ctx context.Context, ws *store.Workspace, a workflo
 		}
 		return nil, "", err
 	}
+	s.live.markAssigned(chosen.ID)
 	return se, sandboxNote(ws.Name, commit, *chosen), nil
 }
 

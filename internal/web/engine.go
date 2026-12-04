@@ -806,8 +806,8 @@ func (src source) why() string {
 }
 
 // outputParts are the suffixes of the values a step hands on, as keepTag stores an output tag's:
-// "" is the whole, then the summary, the report and the notes.
-var outputParts = []string{"", ".summary", ".report", ".scratchpad"}
+// "" is the whole, then the summary, the report, the notes, and the model that ran.
+var outputParts = []string{"", ".summary", ".report", ".scratchpad", ".model"}
 
 // inputValues are the values of {input} and its parts for a step, from the links that fired into
 // it: one step's as they are, several each under the name of the node it came from. Then come the
@@ -868,7 +868,7 @@ func (s *Server) stepParts(rs *runState, src source) map[string]string {
 		}
 	}
 	out := src.step.Output
-	return map[string]string{"": out, ".summary": out, ".report": out, ".scratchpad": ""}
+	return map[string]string{"": out, ".summary": out, ".report": out, ".scratchpad": "", ".model": ""}
 }
 
 // keepTag stores a finished step's output under its output tag (its own, or its name's: see
@@ -1690,7 +1690,7 @@ func (s *Server) agentParts(closing bool, run *store.AgentRun) (agent.Transcript
 	if notes != "" {
 		whole += "\n\n## Notes\n\n" + notes
 	}
-	return tr, map[string]string{"": whole, ".summary": summary, ".report": tr.Report, ".scratchpad": notes}
+	return tr, map[string]string{"": whole, ".summary": summary, ".report": tr.Report, ".scratchpad": notes, ".model": run.Model}
 }
 
 // runWorkflow starts a run from the event node in the URL, on the item (or Discord message) in the form.
@@ -1782,6 +1782,7 @@ func (s *Server) runWorkflow(w http.ResponseWriter, r *http.Request) {
 type stepView struct {
 	Name, Label, Status, Port, Output, Error string
 	AgentRun                                 int64
+	Model, Provider                          string // internal attribution for agent steps
 	Took                                     string
 	Approval                                 *store.Approval // a Human Approval's request
 }
@@ -1834,6 +1835,17 @@ func (s *Server) workflowRun(w http.ResponseWriter, r *http.Request) {
 		st := steps[n.ID]
 		t, _ := workflow.TypeOf(n.Type)
 		v := stepView{Name: g.NameOf(n), Label: t.Label, Status: st.Status, Port: st.Port, Output: st.Output, Error: st.Error, AgentRun: st.AgentRun}
+		if st.AgentRun != 0 {
+			if ar, err := s.st.AgentRun(st.AgentRun); err == nil {
+				v.Model = ar.Model
+				if ar.ProviderName != "" {
+					v.Provider = ar.ProviderName
+					if ar.ProviderOwner != "" {
+						v.Provider += " / " + ar.ProviderOwner
+					}
+				}
+			}
+		}
 		if !st.FinishedAt.IsZero() && !st.StartedAt.IsZero() && st.Status != "skipped" {
 			v.Took = st.FinishedAt.Sub(st.StartedAt).Round(time.Second).String()
 		}

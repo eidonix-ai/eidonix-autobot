@@ -29,7 +29,7 @@
 {{range .Steps}}
 <li class="{{.Status}}">
   <div class="step-head"><span class="dot {{if or (eq .Status "running") (eq .Status "waiting")}}busy{{else if eq .Status "done"}}on{{else}}off{{end}}"></span>
-    <strong>{{.Name}}</strong> <span class="muted">{{.Label}} · {{.Status}}{{with .Port}} → {{.}}{{end}}{{with .Took}} · {{.}}{{end}}</span>
+    <strong>{{.Name}}</strong> <span class="muted">{{.Label}} · {{.Status}}{{with .Port}} → {{.}}{{end}}{{if .Model}} · {{.Model}}{{if .Provider}} ({{.Provider}}){{end}}{{end}}{{with .Took}} · {{.}}{{end}}</span>
     {{if .AgentRun}}<a href="{{$.WS.Path}}/agent-runs/{{.AgentRun}}">transcript</a>{{end}}</div>
   {{with .Error}}<p class="{{if eq $.Run.Status "failed"}}error{{else}}muted{{end}}">{{.}}</p>{{end}}
   {{with .Approval}}{{if .Request}}<blockquote class="request">{{.Request}}</blockquote>{{end}}

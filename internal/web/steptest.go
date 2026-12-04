@@ -252,17 +252,19 @@ type decisionAnswer struct {
 
 // decide asks a decision's model its question, with its context.
 func (s *Server) decide(ctx context.Context, ws *store.Workspace, d workflow.DecisionSettings, values map[string]string) (*decisionAnswer, error) {
-	p, key, err := s.stepModel(ws, d.Model, true)
-	if err != nil {
-		return nil, err
-	}
 	q := decisions.Question{Name: "decision", Type: "choice", Instructions: workflow.Render(d.Question, values)}
 	for _, c := range d.Choices {
 		q.Options = append(q.Options, decisions.Option{Name: c.Name, Description: c.Description})
 	}
+	input := workflow.Render(d.Context, values)
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	as, err := decisions.Ask(ctx, p.DecisionAPI(), p.Endpoint, key, d.Model.Model, workflow.Render(d.Context, values), []decisions.Question{q})
+	var as []decisions.Answer
+	_, err := s.runDecisionWithFailover(ctx, ws, d.Model, "decision", func(p *store.Provider, key string) error {
+		var err error
+		as, err = decisions.Ask(ctx, p.DecisionAPI(), p.Endpoint, key, d.Model.Model, input, []decisions.Question{q})
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("the decision failed: %v", err)
 	}
@@ -274,23 +276,6 @@ func (s *Server) decide(ctx context.Context, ws *store.Workspace, d workflow.Dec
 		}{c.Name, as[0].Probabilities[c.Name]})
 	}
 	return out, nil
-}
-
-// stepModel finds the provider of a step's model, checking the workspace may still use it, and
-// its key.
-func (s *Server) stepModel(ws *store.Workspace, m workflow.ModelRef, decisions bool) (*store.Provider, string, error) {
-	if err := s.checkModel(ws, m, decisions); err != nil {
-		return nil, "", err
-	}
-	p, err := s.st.Provider(m.Provider)
-	if err != nil {
-		return nil, "", err
-	}
-	key, err := s.st.ProviderKey(p.ID)
-	if err != nil {
-		return nil, "", err
-	}
-	return p, key, nil
 }
 
 // searcher is the workspace's web search, or nil when it has none lent to it (fetch_url still works).
@@ -313,14 +298,19 @@ func (s *Server) searcher(ws *store.Workspace) (func(context.Context, string, in
 }
 
 // verifier asks a decision model whether a report shows the goal met.
-func verifier(p *store.Provider, key, model string) func(context.Context, string, string) (bool, string, error) {
+func (s *Server) verifier(ws *store.Workspace, ref workflow.ModelRef) func(context.Context, string, string) (bool, string, error) {
 	return func(ctx context.Context, goal, report string) (bool, string, error) {
 		q := decisions.Question{Name: "met", Type: "choice", Instructions: "Does the report show that the goal is met?",
 			Options: []decisions.Option{{Name: "met", Description: "The report shows the goal is met."},
 				{Name: "not_met", Description: "The goal is not yet met, or the report does not show that it is."}}}
 		ctx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
-		as, err := decisions.Ask(ctx, p.DecisionAPI(), p.Endpoint, key, model, "Goal: "+goal+"\n\nReport:\n"+report, []decisions.Question{q})
+		var as []decisions.Answer
+		_, err := s.runDecisionWithFailover(ctx, ws, ref, "verify", func(p *store.Provider, key string) error {
+			var err error
+			as, err = decisions.Ask(ctx, p.DecisionAPI(), p.Endpoint, key, ref.Model, "Goal: "+goal+"\n\nReport:\n"+report, []decisions.Question{q})
+			return err
+		})
 		if err != nil {
 			return true, "", err // a check that fails to answer does not hold the agent back
 		}

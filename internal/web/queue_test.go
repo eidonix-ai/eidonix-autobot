@@ -386,9 +386,9 @@ func TestMaxRunsSetting(t *testing.T) {
 	if _, body := e.b.get("/w/o/r/settings"); !strings.Contains(body, `name="max_runs" value="1"`) {
 		t.Fatalf("the Settings page does not show the limit:\n%s", body)
 	}
-	for _, bad := range []string{"0", "21", "-1", "three", "", "2.5"} {
+	for _, bad := range []string{"0", "51", "-1", "three", "", "2.5"} {
 		code, body := post(a, bad)
-		if code != http.StatusBadRequest || !strings.Contains(body, "whole number from 1 to 20") || e.st.MaxRuns(e.ws.ID) != 1 {
+		if code != http.StatusBadRequest || !strings.Contains(body, "whole number from 1 to 50") || e.st.MaxRuns(e.ws.ID) != 1 {
 			t.Fatalf("%q: %d, limit %d\n%s", bad, code, e.st.MaxRuns(e.ws.ID), body)
 		}
 	}
@@ -397,7 +397,7 @@ func TestMaxRunsSetting(t *testing.T) {
 		t.Fatalf("a non-member: %d, limit %d", code, e.st.MaxRuns(e.ws.ID))
 	}
 	// A member may change it, and the lowest and highest are allowed.
-	for _, ok := range []string{"20", "1"} {
+	for _, ok := range []string{"50", "1"} {
 		if code, _ := post(a, ok); code != http.StatusSeeOther || fmt.Sprint(e.st.MaxRuns(e.ws.ID)) != ok {
 			t.Fatalf("%q: %d, limit %d", ok, code, e.st.MaxRuns(e.ws.ID))
 		}

@@ -12,7 +12,7 @@ import (
 const (
 	DefaultMaxRuns = 3
 	MinMaxRuns     = 1
-	MaxMaxRuns     = 20
+	MaxMaxRuns     = 50
 )
 
 func maxRunsKey(workspaceID int64) string { return "max_runs/" + strconv.FormatInt(workspaceID, 10) }

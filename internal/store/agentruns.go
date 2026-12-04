@@ -36,6 +36,9 @@ type AgentRun struct {
 	Item               int  // the pull request or issue; 0 for a test with none
 	Test               bool // started from the canvas, not by a workflow
 	Model              string
+	ProviderID         int64  // internal attribution: which provider served this run (never posted externally)
+	ProviderName       string // provider display name at run time
+	ProviderOwner      string // provider owner display name at run time
 	Status             string
 	Summary            string
 	StartedBy          string
@@ -81,9 +84,9 @@ func (s *Store) StartAgentRun(r AgentRun, by *User) (run, conv, thread int64, er
 	if conv, err = s.newConversation(tx, r); err != nil {
 		return 0, 0, 0, err
 	}
-	res, err := tx.Exec(`INSERT INTO agent_runs (workspace_id, kind, node_id, node_name, item, test, model, status, started_by, started_at,
-		conversation, thread, msgs_from, msgs_to, turns_from) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)`,
-		r.WorkspaceID, r.Kind, r.NodeID, r.NodeName, r.Item, r.Test, r.Model, uid, now(), conv, thread, r.MsgsFrom, r.MsgsFrom, r.TurnsFrom)
+	res, err := tx.Exec(`INSERT INTO agent_runs (workspace_id, kind, node_id, node_name, item, test, model, provider_id, provider_name, provider_owner, status, started_by, started_at,
+		conversation, thread, msgs_from, msgs_to, turns_from) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)`,
+		r.WorkspaceID, r.Kind, r.NodeID, r.NodeName, r.Item, r.Test, r.Model, r.ProviderID, r.ProviderName, r.ProviderOwner, uid, now(), conv, thread, r.MsgsFrom, r.MsgsFrom, r.TurnsFrom)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
 			return 0, 0, 0, ErrThreadBusy
@@ -166,11 +169,11 @@ func (s *Store) StopAgentRun(id int64, by string) (bool, error) {
 func (s *Store) AgentRun(id int64) (*AgentRun, error) {
 	var r AgentRun
 	var started, finished, stopped int64
-	err := s.db.QueryRow(`SELECT a.id, a.workspace_id, a.kind, a.node_id, a.node_name, a.item, a.test, a.model, a.status, a.summary,
+	err := s.db.QueryRow(`SELECT a.id, a.workspace_id, a.kind, a.node_id, a.node_name, a.item, a.test, a.model, a.provider_id, a.provider_name, a.provider_owner, a.status, a.summary,
 		`+authorName+`, a.started_at, a.finished_at, a.conversation, a.writer_conversation, a.thread, a.msgs_from, a.msgs_to, a.turns_from,
 		a.stopped_by, a.stopped_at
 		FROM agent_runs a LEFT JOIN users u ON u.id = a.started_by WHERE a.id = ?`, id).
-		Scan(&r.ID, &r.WorkspaceID, &r.Kind, &r.NodeID, &r.NodeName, &r.Item, &r.Test, &r.Model, &r.Status, &r.Summary,
+		Scan(&r.ID, &r.WorkspaceID, &r.Kind, &r.NodeID, &r.NodeName, &r.Item, &r.Test, &r.Model, &r.ProviderID, &r.ProviderName, &r.ProviderOwner, &r.Status, &r.Summary,
 			&r.StartedBy, &started, &finished, &r.Conversation, &r.WriterConversation, &r.Thread, &r.MsgsFrom, &r.MsgsTo, &r.TurnsFrom,
 			&r.StoppedBy, &stopped)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -192,7 +195,7 @@ func (s *Store) AgentRun(id int64) (*AgentRun, error) {
 // CanvasTests lists a workspace's most recent agent runs started from the canvas (a shift-click on an
 // Agent block), not as a step of a workflow run, newest first, without their reports.
 func (s *Store) CanvasTests(workspaceID int64, limit int) ([]AgentRun, error) {
-	rows, err := s.db.Query(`SELECT a.id, a.workspace_id, a.kind, a.node_id, a.node_name, a.item, a.model, a.status, `+authorName+`, a.started_at, a.finished_at
+	rows, err := s.db.Query(`SELECT a.id, a.workspace_id, a.kind, a.node_id, a.node_name, a.item, a.model, a.provider_id, a.provider_name, a.provider_owner, a.status, `+authorName+`, a.started_at, a.finished_at
 		FROM agent_runs a LEFT JOIN users u ON u.id = a.started_by WHERE a.workspace_id = ? AND a.test = 1 ORDER BY a.id DESC LIMIT ?`, workspaceID, limit)
 	if err != nil {
 		return nil, err
@@ -202,7 +205,7 @@ func (s *Store) CanvasTests(workspaceID int64, limit int) ([]AgentRun, error) {
 	for rows.Next() {
 		r := AgentRun{Test: true}
 		var started, finished int64
-		if err := rows.Scan(&r.ID, &r.WorkspaceID, &r.Kind, &r.NodeID, &r.NodeName, &r.Item, &r.Model, &r.Status, &r.StartedBy, &started, &finished); err != nil {
+		if err := rows.Scan(&r.ID, &r.WorkspaceID, &r.Kind, &r.NodeID, &r.NodeName, &r.Item, &r.Model, &r.ProviderID, &r.ProviderName, &r.ProviderOwner, &r.Status, &r.StartedBy, &started, &finished); err != nil {
 			return nil, err
 		}
 		r.StartedAt = time.Unix(started, 0)

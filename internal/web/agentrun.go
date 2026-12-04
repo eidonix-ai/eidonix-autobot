@@ -134,10 +134,16 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 		return 0, err
 	}
 	ref := a.Model
-	p, key, err := s.stepModel(ws, ref, false)
+	p, key, releaseProvider, _, err := s.acquireStepModel(parent, ws, ref, false, nil, true)
 	if err != nil {
 		return 0, err
 	}
+	started := false
+	defer func() {
+		if !started {
+			releaseProvider(nil)
+		}
+	}()
 	if p.Kind != store.KindOpenAI {
 		return 0, errors.New("agents run on OpenAI-compatible providers for now; Anthropic's API comes next")
 	}
@@ -147,7 +153,7 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 	noTools := a.EffectiveNoTools()
 	closing := !noTools && a.EffectiveClosing(kind) == workflow.ClosingReport
 	base := preambleText(ws.Name, false) // the writing session's: its report is the final one
-	cfg := agent.Config{Model: model, System: agentPreamble(ws.Name, closing, noTools), MaxTurns: a.MaxTurns, Window: s.st.ModelWindow(ref.Provider, ref.Model),
+	cfg := agent.Config{Model: model, System: agentPreamble(ws.Name, closing, noTools), MaxTurns: a.MaxTurns, Window: s.st.ModelWindow(p.ID, ref.Model),
 		NoCitationMarks: !a.EffectiveCitationMarks()}
 
 	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
@@ -220,7 +226,6 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 		cfg.Task += "\n\n---\n\nRevision feedback (attempt " + att + "):\n" + fb
 	}
 	var sess *Session
-	started := false
 	var subs *agent.SubAgents
 	if !noTools {
 		// Once the workspace's copy of its pull requests and issues is complete, the agent can search and read it.
@@ -276,16 +281,15 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 		}
 	}
 	if a.Verify.Set() {
-		vp, vkey, err := s.stepModel(ws, a.Verify, true)
-		if err != nil {
+		if err := s.checkModel(ws, a.Verify, true); err != nil {
 			return 0, fmt.Errorf("the check's model: %v", err)
 		}
-		cfg.Verify = verifier(vp, vkey, a.Verify.Model)
+		cfg.Verify = s.verifier(ws, a.Verify)
 	}
 	if !noTools && a.SubAgents > 0 {
 		// Sub-agents have the read-only tools, and the web only if the block allows it: no shell, no sub-agents.
 		subTools := subAgentTools(cfg.Tools, a.Internet)
-		subs = &agent.SubAgents{St: s.st, ModelName: ref.Model, Provider: ref.Provider, System: fmt.Sprintf(subPreamble, ws.Name), Tools: subTools,
+		subs = &agent.SubAgents{St: s.st, ModelName: ref.Model, Provider: p.ID, System: fmt.Sprintf(subPreamble, ws.Name), Tools: subTools,
 			Model: func(session string) agent.Model {
 				return &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: ref.Model, Session: session}
 			},
@@ -296,9 +300,9 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 	}
 	var conv *agent.Conversation
 	if noTools {
-		conv = agent.NewPlainConversation(ref.Model, ref.Provider, cfg.System)
+		conv = agent.NewPlainConversation(ref.Model, p.ID, cfg.System)
 	} else {
-		conv = agent.NewResearchConversation(ref.Model, ref.Provider, cfg.System, cfg.Tools, closing)
+		conv = agent.NewResearchConversation(ref.Model, p.ID, cfg.System, cfg.Tools, closing)
 	}
 	model.Session = conv.Session
 	var threadID int64
@@ -306,10 +310,11 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 		threadID = th.ID
 	}
 	id, convID, threadID, err := s.st.StartAgentRun(store.AgentRun{WorkspaceID: ws.ID, Kind: kind, NodeID: n.ID, NodeName: workflow.DisplayName(n),
-		Item: item, Test: test, Model: ref.Model, Thread: threadID}, by)
+		Item: item, Test: test, Model: ref.Model, ProviderID: p.ID, ProviderName: p.Name, ProviderOwner: p.Owner, Thread: threadID}, by)
 	if err != nil {
 		return 0, err
 	}
+	log.Printf("agent run %d (%s #%d %s): model=%s provider=%d:%s (%s)", id, ws.Name, item, workflow.DisplayName(n), ref.Model, p.ID, p.Name, p.Owner)
 	pad := s.st.Pad(threadID)
 	cfg.RunID, cfg.Pad = id, pad
 	if subs != nil {
@@ -326,7 +331,7 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 			return 0, err
 		}
 		wtools := slices.DeleteFunc(slices.Clone(cfg.Tools), func(t agent.Tool) bool { return !slices.Contains(readOnlyTools, t.Spec.Name) })
-		wconv = agent.NewWriterConversation(ref.Model, ref.Provider, base, wtools)
+		wconv = agent.NewWriterConversation(ref.Model, p.ID, base, wtools)
 		wmodel := &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: ref.Model, Session: wconv.Session}
 		writer = agent.Writer{Config: agent.Config{Model: wmodel, System: base, Tools: wtools, MaxTurns: a.EffectiveReportTurns(), RunID: id, Window: cfg.Window, NoCitationMarks: cfg.NoCitationMarks},
 			Conv: wconv, Intro: intro, SummaryFormat: strings.TrimSpace(workflow.Render(a.EffectiveSummaryFormat(kind), values)), Time: reportMinutes * time.Minute, WarnPercent: a.EffectiveTimeWarn()}
@@ -379,6 +384,8 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 	rctx, stop := context.WithCancelCause(parent)
 	release := s.running.add(liveKey{agent: true, id: id}, stop)
 	go func() {
+		var providerErr error
+		defer func() { releaseProvider(providerErr) }()
 		defer release()
 		defer survive(fmt.Sprintf("agent run %d", id), func(msg string) {
 			// A crash keeps what the run had: the written report if there is one, else the research's,
@@ -467,6 +474,9 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 		} else {
 			tr = agent.Run(ctx, cfg, conv)
 			captureAndClose(tr)
+		}
+		if tr != nil && tr.Outcome == agent.Failed && agent.IsTransientMessage(tr.Error) {
+			providerErr = errors.New(tr.Error)
 		}
 		finish(tr)
 	}()
