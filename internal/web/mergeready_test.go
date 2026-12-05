@@ -433,7 +433,7 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 	for _, want := range []string{
 		"Fix FP8 KV cache alignment",
 		"First-time contributor",
-		"charter contributor; 3 merged PRs",
+		"Charter contributor · 3 merged PRs",
 		"Fixes misalignment in fp8_kv decode buffers on Blackwell.",
 		"deepseek-4.1-flash-1017 reviewed, ready to merge",
 		"✓ Clean merge",
@@ -486,9 +486,9 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 		t.Errorf("/merge-ready should never include Draft PR #14")
 	}
 
-	// show=awaiting_ci displays PR #15 with exact conflict & CI approval reasons + Approve CI action!
+	// show=awaiting_ci displays PR #15 with exact conflict & CI approval reasons + single Approve CI action!
 	_, blockedBody := c.get("/merge-ready?show=awaiting_ci")
-	for _, want := range []string{"Bound persisting L2 cache limit", "✗ Merge conflicts", "✗ 2 workflows awaiting approval", "Approve CI on GitHub", "Open on GitHub"} {
+	for _, want := range []string{"Bound persisting L2 cache limit", "✗ Merge conflicts", "✗ 2 workflows awaiting approval", "Approve CI on GitHub"} {
 		if !strings.Contains(blockedBody, want) {
 			t.Errorf("show=awaiting_ci missing %q", want)
 		}

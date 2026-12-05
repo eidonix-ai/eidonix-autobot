@@ -461,8 +461,13 @@ func parseExploreBackground(explore string) (authorNote, motivationMD string) {
 			if i := strings.Index(rest, "("); i >= 0 {
 				if j := strings.LastIndex(rest, ")"); j > i {
 					note := strings.TrimSpace(rest[i+1 : j])
-					if len(note) > 140 {
-						note = strings.TrimSpace(note[:137]) + "…"
+					note = strings.ReplaceAll(note, "`", "")
+					note = strings.ReplaceAll(note, "; ", " · ")
+					if len(note) > 0 && note[0] >= 'a' && note[0] <= 'z' {
+						note = strings.ToUpper(note[:1]) + note[1:]
+					}
+					if len(note) > 160 {
+						note = strings.TrimSpace(note[:157]) + "…"
 					}
 					authorNote = note
 				}
@@ -627,22 +632,82 @@ func plainPurpose(motivationMD, recMD string) string {
 	return s
 }
 
+// fileRelevanceTier orders touched files & subsystems from highest blast-radius / most relevant
+// first to lowest last:
+//   0 = core production code / kernels / runtime subsystems (helios, selene, ignition, b12x, etc.)
+//   1 = build, packaging, CI, scripts, config files
+//   2 = tests and benchmarks
+//   3 = documentation and markdown files
+func fileRelevanceTier(path string) int {
+	p := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(path), "/"))
+	parts := strings.Split(p, "/")
+	base := parts[len(parts)-1]
+	top := parts[0]
+
+	if top == "docs" || top == "doc" || strings.HasSuffix(base, ".md") || strings.HasSuffix(base, ".rst") || strings.HasPrefix(base, "readme") || strings.HasPrefix(base, "license") {
+		return 3
+	}
+	if top == "tests" || top == "test" || top == "benchmarks" || top == "bench" ||
+		strings.Contains(p, "/tests/") || strings.Contains(p, "/test/") ||
+		strings.HasPrefix(base, "test_") || strings.HasSuffix(base, "_test.go") ||
+		strings.HasSuffix(base, "_test.py") || strings.HasSuffix(base, "_test.rs") || strings.HasSuffix(base, "_test.cu") {
+		return 2
+	}
+	if top == ".github" || top == "scripts" || top == "ci" || top == "docker" || top == "cmake" ||
+		base == "cargo.toml" || base == "cargo.lock" || base == "pyproject.toml" || base == "setup.py" ||
+		base == "makefile" || base == "cmakelists.txt" || strings.HasSuffix(base, ".yml") || strings.HasSuffix(base, ".yaml") {
+		return 1
+	}
+	return 0
+}
+
+// sortFilesByRelevance returns a copy of files ordered most critical / dangerous first (core code
+// before build/CI before tests before docs), breaking ties by largest diff then path.
+func sortFilesByRelevance(files []store.ItemFile) []store.ItemFile {
+	if len(files) <= 1 {
+		return files
+	}
+	out := append([]store.ItemFile(nil), files...)
+	slices.SortStableFunc(out, func(a, b store.ItemFile) int {
+		if ta, tb := fileRelevanceTier(a.Path), fileRelevanceTier(b.Path); ta != tb {
+			return ta - tb
+		}
+		da, db := a.Additions+a.Deletions, b.Additions+b.Deletions
+		if da != db {
+			return db - da
+		}
+		return strings.Compare(a.Path, b.Path)
+	})
+	return out
+}
+
 // summarizeTouches derives concise subsystem / area names (e.g. "helios", "selene", "ignition",
-// "b12x/moe", "tests", "docs") from the PR's changed file paths so reviewers see what a PR touches
-// at a glance without reading full paths.
+// "b12x/moe", "tests", "docs") ordered from highest risk / most relevant first.
 func summarizeTouches(files []store.ItemFile) []string {
 	if len(files) == 0 {
 		return nil
 	}
-	seen := map[string]bool{}
-	var out []string
-	add := func(s string) {
-		s = strings.TrimSpace(s)
-		if s == "" || seen[s] {
+	type touchItem struct {
+		name string
+		tier int
+		diff int
+	}
+	byName := map[string]*touchItem{}
+	var order []string
+	record := func(name string, tier, diff int) {
+		name = strings.TrimSpace(name)
+		if name == "" {
 			return
 		}
-		seen[s] = true
-		out = append(out, s)
+		if cur, ok := byName[name]; ok {
+			if tier < cur.tier {
+				cur.tier = tier
+			}
+			cur.diff += diff
+			return
+		}
+		byName[name] = &touchItem{name: name, tier: tier, diff: diff}
+		order = append(order, name)
 	}
 	for _, f := range files {
 		p := strings.TrimPrefix(strings.TrimSpace(f.Path), "/")
@@ -650,30 +715,42 @@ func summarizeTouches(files []store.ItemFile) []string {
 		if len(parts) == 0 || parts[0] == "" {
 			continue
 		}
+		tier := fileRelevanceTier(p)
+		diff := f.Additions + f.Deletions
 		top := parts[0]
 		switch {
 		case len(parts) == 1:
-			add(top)
+			record(top, tier, diff)
 		case top == "flashinfer" && len(parts) >= 4 && parts[1] == "experimental":
-			add(parts[2] + "/" + parts[3])
+			record(parts[2]+"/"+parts[3], tier, diff)
 		case top == "flashinfer" && len(parts) >= 3 && parts[1] == "experimental":
-			add(parts[2])
+			record(parts[2], tier, diff)
 		case (top == "flashinfer" || top == "src" || top == "crates" || top == "packages" || top == "python" || top == "internal") && len(parts) >= 2:
-			add(parts[1])
+			record(parts[1], tier, diff)
 		case top == "tests" || top == "test":
-			add("tests")
+			record("tests", tier, diff)
 		case top == "docs" || top == "doc":
-			add("docs")
+			record("docs", tier, diff)
 		case top == ".github":
-			add("ci/github")
+			record("ci/github", tier, diff)
 		default:
-			add(top)
-		}
-		if len(out) >= 6 {
-			break
+			record(top, tier, diff)
 		}
 	}
-	return out
+	slices.SortStableFunc(order, func(a, b string) int {
+		ia, ib := byName[a], byName[b]
+		if ia.tier != ib.tier {
+			return ia.tier - ib.tier
+		}
+		if ia.diff != ib.diff {
+			return ib.diff - ia.diff
+		}
+		return strings.Compare(a, b)
+	})
+	if len(order) > 6 {
+		order = order[:6]
+	}
+	return order
 }
 
 // workspaceTestNode returns the workflow's Test Engineer (or TestRun) node and its online
@@ -1101,6 +1178,7 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		valURL = fmt.Sprintf("%s/cases/%d/value-proposition", ws.Path(), it.Number)
 	}
 
+	sortedFiles := sortFilesByRelevance(it.Files)
 	card := mergeCard{
 		WorkspaceID:         it.WorkspaceID,
 		WorkspaceName:       it.WorkspaceName,
@@ -1122,9 +1200,9 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		Stale:               stale,
 		Additions:           it.Additions,
 		Deletions:           it.Deletions,
-		FileCount:           len(it.Files),
-		Files:               it.Files,
-		Touches:             summarizeTouches(it.Files),
+		FileCount:           len(sortedFiles),
+		Files:               sortedFiles,
+		Touches:             summarizeTouches(sortedFiles),
 		Labels:              it.Labels,
 		Priority:            prio,
 		PriorityRank:        prioRank,
