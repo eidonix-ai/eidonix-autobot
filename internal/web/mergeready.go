@@ -2976,12 +2976,38 @@ func (s *Server) syncMergeTextChannelOrdered(ctx context.Context, channelID stri
 	return s.syncMergeTextChannelOrderedLocked(ctx, channelID, b, wsByID, items, gatesByKey, fromReviewWS, fromReviewNum)
 }
 
+func (s *Server) botUserID(ctx context.Context, b *discord.Bot) string {
+	if b == nil || b.Token == "" {
+		return ""
+	}
+	s.botIDMu.Lock()
+	if id := s.botIDByTok[b.Token]; id != "" {
+		s.botIDMu.Unlock()
+		return id
+	}
+	s.botIDMu.Unlock()
+	mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	me, err := b.Me(mctx)
+	if err != nil || me == nil || me.ID == "" {
+		return ""
+	}
+	s.botIDMu.Lock()
+	if s.botIDByTok == nil {
+		s.botIDByTok = map[string]string{}
+	}
+	s.botIDByTok[b.Token] = me.ID
+	s.botIDMu.Unlock()
+	return me.ID
+}
+
 func (s *Server) syncMergeTextChannelOrderedLocked(ctx context.Context, channelID string, b *discord.Bot, wsByID map[int64]*store.Workspace, items []store.MergeReadyItem, gatesByKey map[string]*github.PRGate, fromReviewWS int64, fromReviewNum int) syncMergeQueueResult {
 	var res syncMergeQueueResult
 	if channelID == "" || b == nil {
 		return res
 	}
 	var desired []orderedDiscordCard
+	reservedSlots := map[string]bool{}
 	for _, it := range items {
 		ws := wsByID[it.WorkspaceID]
 		if ws == nil || s.facts(ctx, ws).private {
@@ -2990,14 +3016,17 @@ func (s *Server) syncMergeTextChannelOrderedLocked(ctx context.Context, channelI
 		verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
 		stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
 		gate := gatesByKey[fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)]
+		vals, _ := s.st.CaseValues(it.CaseUUID)
 		if verdict == "ready" && !stale && gate == nil {
 			// Never guess Green or evict an existing card when GitHub's live gate could not be fetched.
+			if ch, msgID, _ := strings.Cut(vals["merge_ready:forum_post"], ":"); ch == channelID && msgID != "" {
+				reservedSlots[msgID] = true
+			}
 			continue
 		}
 		prURL := fmt.Sprintf("https://github.com/%s/pull/%d", ws.Name, it.Number)
 		ghBlocked, awaitingCI, ciFailed, hasConflict, ciURL, ghPills := evaluatePRGate(gate, prURL)
 
-		vals, _ := s.st.CaseValues(it.CaseUUID)
 		hasActivePost := vals["merge_ready:forum_post"] != "" && vals["merge_ready:archived"] != "1"
 		dismissed := vals["merge_ready:dismissed_sha"]
 
@@ -3083,29 +3112,47 @@ func (s *Server) syncMergeTextChannelOrderedLocked(ctx context.Context, channelI
 		return cmp.Compare(a.it.Number, b.it.Number)
 	})
 
-	// Gather all active message slots currently in this #text channel, oldest (top) first.
+	// Gather the actual live non-pinned bot messages currently in this #text channel (1 API call),
+	// so any orphaned or duplicate bot cards (from externally merged PRs or transient edit errors)
+	// are automatically reused in order or deleted — keeping the channel strictly 1:1 with desired.
+	type slotInfo struct {
+		id        string
+		timestamp time.Time
+	}
 	seenSlot := map[string]bool{}
-	var slots []string
-	for _, d := range desired {
-		if d.hasActivePost && d.savedCh == channelID && d.savedMsg != "" && !seenSlot[d.savedMsg] {
-			seenSlot[d.savedMsg] = true
-			slots = append(slots, d.savedMsg)
+	var slots []slotInfo
+	if liveMsgs, lerr := b.ListOwnBotMessages(ctx, channelID, s.botUserID(ctx, b)); lerr == nil && len(liveMsgs) > 0 {
+		for _, m := range liveMsgs {
+			if m.ID != "" && !reservedSlots[m.ID] && !seenSlot[m.ID] {
+				seenSlot[m.ID] = true
+				slots = append(slots, slotInfo{id: m.ID, timestamp: m.Timestamp})
+			}
+		}
+	} else {
+		// Fallback when the channel is empty (or in unit tests where GET /messages returns []).
+		for _, d := range desired {
+			if d.hasActivePost && d.savedCh == channelID && d.savedMsg != "" && !reservedSlots[d.savedMsg] && !seenSlot[d.savedMsg] {
+				seenSlot[d.savedMsg] = true
+				slots = append(slots, slotInfo{id: d.savedMsg})
+			}
 		}
 	}
-	slices.SortFunc(slots, compareDiscordMsgID)
+	slices.SortFunc(slots, func(a, b slotInfo) int { return compareDiscordMsgID(a.id, b.id) })
 
 	slotIdx := 0
 	for _, d := range desired {
 		placed := false
+		editFailedTransient := false
 		for slotIdx < len(slots) {
-			targetMsg := slots[slotIdx]
+			targetMsg := slots[slotIdx].id
 			slotIdx++
 			if d.hasActivePost && d.savedCh == channelID && d.savedMsg == targetMsg && d.prevNotified == d.dedupeKey {
 				placed = true
 				break
 			}
 			msg := s.mergeReadyDiscordMessage(d.ws, d.card, "")
-			if err := b.Edit(ctx, channelID, targetMsg, msg); err == nil {
+			err := b.Edit(ctx, channelID, targetMsg, msg)
+			if err == nil {
 				_ = s.st.SetCaseValue(d.it.CaseUUID, "merge_ready:forum_post", channelID+":"+targetMsg, "merge_ready")
 				_ = s.st.SetCaseValue(d.it.CaseUUID, "merge_ready:notified", d.dedupeKey, "merge_ready")
 				_ = s.st.SetCaseValue(d.it.CaseUUID, "merge_ready:archived", "", "merge_ready")
@@ -3113,8 +3160,18 @@ func (s *Server) syncMergeTextChannelOrderedLocked(ctx context.Context, channelI
 				placed = true
 				break
 			}
+			var de *discord.Error
+			if errors.As(err, &de) && de.Status == http.StatusNotFound {
+				// Message was deleted externally in Discord; skip this dead slot and try the next one.
+				continue
+			}
+			// Transient error (e.g. 429/5xx): never abandon targetMsg to Send a duplicate; retry next tick.
+			res.Errors++
+			editFailedTransient = true
+			log.Printf("merge-ready discord text edit (%s #%d msg %s): %v", d.ws.Name, d.it.Number, targetMsg, err)
+			break
 		}
-		if !placed {
+		if !placed && !editFailedTransient {
 			msg := s.mergeReadyDiscordMessage(d.ws, d.card, "")
 			posted, err := b.Send(ctx, channelID, msg)
 			if err != nil {
@@ -3126,6 +3183,39 @@ func (s *Server) syncMergeTextChannelOrderedLocked(ctx context.Context, channelI
 			_ = s.st.SetCaseValue(d.it.CaseUUID, "merge_ready:notified", d.dedupeKey, "merge_ready")
 			_ = s.st.SetCaseValue(d.it.CaseUUID, "merge_ready:archived", "", "merge_ready")
 			res.Created++
+		}
+	}
+
+	// Delete any leftover extra/orphan bot messages beyond len(desired) so duplicates never linger.
+	if slotIdx < len(slots) {
+		now := s.clockNow()
+		bulkCutoff := now.Add(-13 * 24 * time.Hour)
+		var bulkIDs, singleIDs []string
+		for _, sl := range slots[slotIdx:] {
+			if !sl.timestamp.IsZero() && sl.timestamp.After(bulkCutoff) {
+				bulkIDs = append(bulkIDs, sl.id)
+			} else {
+				singleIDs = append(singleIDs, sl.id)
+			}
+		}
+		removedOrphans := 0
+		if len(bulkIDs) >= 2 {
+			if err := b.BulkDelete(ctx, channelID, bulkIDs); err == nil {
+				removedOrphans += len(bulkIDs)
+			} else {
+				singleIDs = append(bulkIDs, singleIDs...)
+			}
+		} else {
+			singleIDs = append(bulkIDs, singleIDs...)
+		}
+		for _, id := range singleIDs {
+			if err := b.Delete(ctx, channelID, id); err == nil {
+				removedOrphans++
+			}
+		}
+		if removedOrphans > 0 {
+			res.Removed += removedOrphans
+			log.Printf("removed %d orphan/duplicate bot card(s) from Discord merge channel %s", removedOrphans, channelID)
 		}
 	}
 	return res

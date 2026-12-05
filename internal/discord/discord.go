@@ -626,6 +626,44 @@ func (b Bot) SendDM(ctx context.Context, userID string, m Message) (*Posted, err
 	return b.Send(ctx, dm.ID, m)
 }
 
+// BotMessage is a non-pinned message posted by this bot in a text channel.
+type BotMessage struct {
+	ID        string
+	Timestamp time.Time
+}
+
+// ListOwnBotMessages returns up to 100 non-pinned messages in channelID authored by botUserID
+// (or any bot when botUserID == ""), used to keep an action-only #text channel strictly 1:1
+// with desired cards (eliminating orphan/duplicate bot posts).
+func (b Bot) ListOwnBotMessages(ctx context.Context, channelID, botUserID string) ([]BotMessage, error) {
+	if channelID == "" {
+		return nil, nil
+	}
+	var msgs []struct {
+		ID        string    `json:"id"`
+		Timestamp time.Time `json:"timestamp"`
+		Pinned    bool      `json:"pinned"`
+		Author    struct {
+			ID  string `json:"id"`
+			Bot bool   `json:"bot"`
+		} `json:"author"`
+	}
+	if err := b.call(ctx, "GET", "/channels/"+channelID+"/messages?limit=100", nil, &msgs); err != nil {
+		return nil, err
+	}
+	var out []BotMessage
+	for _, m := range msgs {
+		if m.ID == "" || m.Pinned || !m.Author.Bot {
+			continue
+		}
+		if botUserID != "" && m.Author.ID != "" && m.Author.ID != botUserID {
+			continue
+		}
+		out = append(out, BotMessage{ID: m.ID, Timestamp: m.Timestamp})
+	}
+	return out, nil
+}
+
 // BulkDelete removes 2..100 recent (<14 day old) messages in a single Discord API call, avoiding
 // per-message DELETE rate limits.
 func (b Bot) BulkDelete(ctx context.Context, channelID string, ids []string) error {

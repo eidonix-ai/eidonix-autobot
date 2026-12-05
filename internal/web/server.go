@@ -72,6 +72,8 @@ type Server struct {
 	nowFn           func() time.Time     // optional clock override for unit tests
 	settingsCacheMu sync.Mutex           // guards settingsCache
 	settingsCache   map[int64]*wsSettingsProbe
+	botIDMu         sync.Mutex        // guards botIDByTok
+	botIDByTok      map[string]string // bot token -> Discord bot user ID (cached in RAM)
 }
 
 // GitHub is what the web interface asks of GitHub. *github.Client is the real one; tests use a fake.

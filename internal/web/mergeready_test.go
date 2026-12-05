@@ -1579,6 +1579,39 @@ func TestMergeReadyDiscordTextChannelFlow(t *testing.T) {
 		t.Fatalf("expected #50->%s, #51->%s, #52->%s; got #50=%s, #51=%s, #52=%s",
 			topSlot, midSlot, botSlot, v50After["merge_ready:forum_post"], v51After["merge_ready:forum_post"], v52After["merge_ready:forum_post"])
 	}
+
+	// Simulate 5 live bot messages in #t1 (3 real + 2 orphan duplicates out of order) plus 1 pinned bot note:
+	// reconcileMergeQueueDiscord must map slots 0..2 strictly Green -> Yellow -> Red and bulk-delete the 2 orphans!
+	recentTS := time.Now().Add(-10 * time.Minute).Format(time.RFC3339)
+	md.mu.Lock()
+	md.textMessages = []map[string]any{
+		{"id": "9005", "timestamp": recentTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
+		{"id": "9004", "timestamp": recentTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
+		{"id": "9003", "timestamp": recentTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
+		{"id": "9002", "timestamp": recentTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
+		{"id": "9001", "timestamp": recentTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
+		{"id": "9000", "timestamp": recentTS, "pinned": true, "author": map[string]any{"id": "1", "bot": true}}, // pinned: must NEVER be overwritten or deleted
+	}
+	md.mu.Unlock()
+	beforeOrphan := len(md.snapshot())
+	e.ui.reconcileMergeQueueDiscord(t.Context(), map[int64]*store.Workspace{ws.ID: ws}, rawAll, gatesFlipped)
+	v50Orph, _ := e.st.CaseValues(c50.UUID)
+	v51Orph, _ := e.st.CaseValues(c51.UUID)
+	v52Orph, _ := e.st.CaseValues(c52.UUID)
+	if v50Orph["merge_ready:forum_post"] != "t1:9001" || v51Orph["merge_ready:forum_post"] != "t1:9002" || v52Orph["merge_ready:forum_post"] != "t1:9003" {
+		t.Fatalf("expected live slots 9001 (Green #50), 9002 (Yellow #51), 9003 (Red #52); got #50=%s #51=%s #52=%s",
+			v50Orph["merge_ready:forum_post"], v51Orph["merge_ready:forum_post"], v52Orph["merge_ready:forum_post"])
+	}
+	deletedOrphans := false
+	for _, r := range md.snapshot()[beforeOrphan:] {
+		if r.Method == http.MethodPost && r.Path == "/channels/t1/messages/bulk-delete" &&
+			strings.Contains(r.Raw, `"9004"`) && strings.Contains(r.Raw, `"9005"`) && !strings.Contains(r.Raw, `"9000"`) {
+			deletedOrphans = true
+		}
+	}
+	if !deletedOrphans {
+		t.Fatalf("expected bulk-delete of orphan bot messages [9004,9005] (preserving pinned 9000); reqs=%+v", md.snapshot()[beforeOrphan:])
+	}
 }
 
 func TestConflictHerderNudgeAndAutoCloseAndChatPurge(t *testing.T) {
