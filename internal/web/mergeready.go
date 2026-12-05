@@ -2714,19 +2714,19 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 
 	// Deduplicate by (head_sha | final_model | mode) while an active post exists so state transitions
 	// (e.g. Needs Rebase -> Needs CI -> Ready to Merge) update the card & thread title cleanly in place.
-	modeTag := "ready_ok_v3"
+	modeTag := "ready_ok_v4"
 	titlePrefix := "🟢 [Merge] "
 	switch {
 	case hasConflict:
-		modeTag = "needs_rebase_v3"
+		modeTag = "needs_rebase_v4"
 		titlePrefix = "🔴 [Rebase] "
 	case awaitingCI:
-		modeTag = "needs_ci_v3"
+		modeTag = "needs_ci_v4"
 		titlePrefix = "🟡 [Approve CI] "
 	case ciFailed:
-		modeTag = "ready_ci_fail_v3"
+		modeTag = "ready_ci_fail_v4"
 	case gate == nil:
-		modeTag = "ready_unknown_v3"
+		modeTag = "ready_unknown_v4"
 	}
 	dedupeKey := card.HeadSHA + "|" + card.FinalModel + "|" + modeTag
 	if dedupeKey == "||"+modeTag {
@@ -3125,10 +3125,11 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 		accent = accentAmber
 	}
 
-	// Block 1: Full-width PR title + prominent single-line Author header (no right-side accessory
-	// squeezing the title into narrow lines).
+	// Block 1: Full-width clickable PR title linking straight to GitHub + prominent single-line Author.
+	// Escape square brackets in the PR title so Discord Markdown renders the link cleanly.
+	safeTitle := strings.NewReplacer("[", "(", "]", ")").Replace(strings.TrimSpace(card.Title))
 	headerLines := []string{
-		fmt.Sprintf("### [%s] #%d — %s", card.RepoShort, card.Number, card.Title),
+		fmt.Sprintf("### [%s #%d — %s](%s)", card.RepoShort, card.Number, safeTitle, card.PRURL),
 	}
 	if card.Author != "" {
 		var authorParts []string
