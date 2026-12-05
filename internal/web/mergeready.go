@@ -2703,7 +2703,11 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 	tags := matchingMergeForumTags(ctx, b, forumID, ws.Name, "ready", card)
 	msg := s.mergeReadyDiscordMessage(ws, card, "")
 	msg.Tags = tags
-	title := fmt.Sprintf("%s[%s] #%d: %s", titlePrefix, card.RepoShort, card.Number, strings.TrimSpace(card.Title))
+	authorPart := ""
+	if card.Author != "" {
+		authorPart = " by " + card.Author
+	}
+	title := fmt.Sprintf("%s[%s] #%d%s: %s", titlePrefix, card.RepoShort, card.Number, authorPart, strings.TrimSpace(card.Title))
 
 	if hasActivePost {
 		threadID, msgID, ok := strings.Cut(vals["merge_ready:forum_post"], ":")
@@ -3007,11 +3011,23 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 			}
 		}
 	}
+	// Prominent author callout right under the PR title inside the Header Section.
+	authorHeader := fmt.Sprintf("👤 **%s**", card.Author)
+	if card.AuthorStanding != "" {
+		authorHeader += " · `" + card.AuthorStanding + "`"
+	}
+	if card.AuthorHistory != "" {
+		authorHeader += "\n-# " + card.AuthorHistory
+	}
+	headerComponents := []map[string]any{
+		{"type": 10, "content": heading},
+	}
+	if card.Author != "" {
+		headerComponents = append(headerComponents, map[string]any{"type": 10, "content": authorHeader})
+	}
 	headerSection := map[string]any{
-		"type": 9, // Section
-		"components": []map[string]any{
-			{"type": 10, "content": heading},
-		},
+		"type":       9, // Section
+		"components": headerComponents,
 		"accessory": map[string]any{
 			"type":  2,
 			"style": 5,
@@ -3081,19 +3097,6 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 		}
 		metaLines = append(metaLines, diffLine)
 	}
-
-	authorLine := fmt.Sprintf("**Author:** `%s`", card.Author)
-	var authorMeta []string
-	if card.AuthorStanding != "" {
-		authorMeta = append(authorMeta, card.AuthorStanding)
-	}
-	if card.AuthorHistory != "" {
-		authorMeta = append(authorMeta, card.AuthorHistory)
-	}
-	if len(authorMeta) > 0 {
-		authorLine += " (" + strings.Join(authorMeta, " · ") + ")"
-	}
-	metaLines = append(metaLines, authorLine)
 
 	var reviewParts []string
 	if card.FinalModel != "" {
