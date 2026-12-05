@@ -58,49 +58,49 @@
 {{end}}
 
 {{if gt (len .Cards) 1}}
-<div class="mr-overview-wrap">
-  <table class="mr-overview" aria-label="Pull request queue overview">
-    <thead>
-      <tr>
-        {{if not .WS}}<th>Repo</th>{{end}}
-        <th>PR &amp; Touches</th>
-        <th>Priority</th>
-        <th>Risk</th>
-        <th>Reviewed by</th>
-        <th>Open</th>
-        <th>Diff</th>
-      </tr>
-    </thead>
-    <tbody>
-      {{range .Cards}}
-      <tr>
-        {{if not $.WS}}<td class="nowrap"><a class="sc-repo" href="{{.RepoFilterURL}}">{{.RepoShort}}</a></td>{{end}}
-        <td class="pr-cell">
-          <a class="jump" href="#pr-{{.Number}}">#{{.Number}} {{.Title}}</a>
-          {{if .Touches}}
-          <div style="margin-top:0.22rem;display:flex;flex-wrap:wrap;gap:0.25rem">
-            {{range .Touches}}<span class="sc-touch">{{.}}</span>{{end}}
-          </div>
-          {{end}}
-        </td>
-        <td class="nowrap">{{if .Priority}}<a class="gh-label {{.PriorityTone}}" href="{{.PriorityFilterURL}}">{{.Priority}}</a>{{else}}<span class="muted">—</span>{{end}}</td>
-        <td class="nowrap">
-          {{if .MergeRiskLabel}}
-          <span class="sc-pill {{.MergeRiskTone}}"><span class="sc-risk-dot {{.MergeRiskTone}}"></span>{{.MergeRiskLabel}}</span>
-          {{else}}<span class="muted">—</span>{{end}}
-        </td>
-        <td class="nowrap">{{if .FinalModel}}<code>{{.FinalModel}}</code>{{else}}<span class="muted">—</span>{{end}}</td>
-        <td class="nowrap">
-          {{if gt .BlockersCount 0}}<span class="sc-stat bad">{{.BlockersCount}}B</span>{{end}}
-          {{if gt .ShouldFixCount 0}}<span class="sc-stat warn">{{.ShouldFixCount}}SF</span>{{end}}
-          {{if and (eq .BlockersCount 0) (eq .ShouldFixCount 0)}}<span class="sc-stat ok">0B · 0SF</span>{{end}}
-        </td>
-        <td class="nowrap"><span class="sc-pill diff"><span class="add">+{{.Additions}}</span>/<span class="del">−{{.Deletions}}</span></span></td>
-      </tr>
-      {{end}}
-    </tbody>
-  </table>
-</div>
+<details class="mr-index">
+  <summary>Quick index ({{len .Cards}} PRs) — click to jump</summary>
+  <div class="mr-overview-wrap">
+    <table class="mr-overview" aria-label="Pull request queue overview">
+      <thead>
+        <tr>
+          <th>PR &amp; Touches</th>
+          <th>Prio</th>
+          <th>Risk</th>
+          <th>Open</th>
+          <th>Diff</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Cards}}
+        <tr>
+          <td class="pr-cell">
+            {{if not $.WS}}<a class="sc-repo" href="{{.RepoFilterURL}}">{{.RepoShort}}</a> {{end}}
+            <a class="jump" href="#pr-{{.Number}}">#{{.Number}} {{.Title}}</a>
+            {{if .Touches}}
+            <div style="margin-top:0.2rem;display:flex;flex-wrap:wrap;gap:0.25rem">
+              {{range .Touches}}<span class="sc-touch">{{.}}</span>{{end}}
+            </div>
+            {{end}}
+          </td>
+          <td class="nowrap">{{if .Priority}}<a class="gh-label {{.PriorityTone}}" href="{{.PriorityFilterURL}}">{{.Priority}}</a>{{else}}<span class="muted">—</span>{{end}}</td>
+          <td class="nowrap">
+            {{if .MergeRiskLabel}}
+            <span class="sc-pill {{.MergeRiskTone}}"><span class="sc-risk-dot {{.MergeRiskTone}}"></span>{{.MergeRiskLabel}}</span>
+            {{else}}<span class="muted">—</span>{{end}}
+          </td>
+          <td class="nowrap">
+            {{if gt .BlockersCount 0}}<span class="sc-stat bad">{{.BlockersCount}}B</span>{{end}}
+            {{if gt .ShouldFixCount 0}}<span class="sc-stat warn">{{.ShouldFixCount}}SF</span>{{end}}
+            {{if and (eq .BlockersCount 0) (eq .ShouldFixCount 0)}}<span class="sc-stat ok">0B · 0SF</span>{{end}}
+          </td>
+          <td class="nowrap"><span class="sc-pill diff"><span class="add">+{{.Additions}}</span>/<span class="del">−{{.Deletions}}</span></span></td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+</details>
 {{end}}
 
 {{range .Cards}}

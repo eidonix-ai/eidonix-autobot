@@ -481,16 +481,20 @@ button.close-danger:hover { background: #a40e26; }
   button.close-danger:hover { background: #f85149; }
 }
 
-/* Executive Quick-Scan Queue Table & Touches */
-.mr-overview-wrap { overflow-x: auto; margin-bottom: 1.15rem; }
-table.mr-overview { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; font-size: 0.86rem; }
-table.mr-overview th, table.mr-overview td { padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
-table.mr-overview th { font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); background: var(--bg); white-space: nowrap; }
+/* Executive Quick-Scan Queue Index (collapsed by default so Scorecards + actions start above the fold) */
+details.mr-index { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 1rem; overflow: hidden; }
+details.mr-index summary { padding: 0.5rem 0.9rem; font-size: 0.86rem; font-weight: 600; color: var(--muted); cursor: pointer; }
+details.mr-index[open] summary { border-bottom: 1px solid var(--line); color: var(--text); margin-bottom: 0; }
+.mr-overview-wrap { overflow-x: auto; }
+table.mr-overview { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+table.mr-overview th, table.mr-overview td { padding: 0.45rem 0.65rem; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
+table.mr-overview th { font-size: 0.72rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); background: var(--bg); white-space: nowrap; }
 table.mr-overview tr:last-child td { border-bottom: 0; }
 table.mr-overview tbody tr:hover { background: rgba(127, 127, 127, 0.06); }
-table.mr-overview td.pr-cell { min-width: 16rem; }
+table.mr-overview td.pr-cell { width: 100%; min-width: 14rem; }
 table.mr-overview a.jump { color: var(--text); font-weight: 600; text-decoration: none; }
 table.mr-overview a.jump:hover { color: var(--accent); text-decoration: underline; }
+table.sc-table td { overflow-wrap: anywhere; }
 .sc-touch { display: inline-flex; align-items: center; padding: 0.08rem 0.45rem; border-radius: 5px; font-size: 0.77rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 600;
   border: 1px solid var(--line); background: var(--code-bg); color: var(--text); }

@@ -1212,11 +1212,15 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		return b.UpdatedAt.Compare(a.UpdatedAt)
 	})
 
-	// Build clickable repo filter chips (cross-repo view only).
+	// Build clickable repo filter chips (cross-repo view only, omitting empty 0-count repos unless selected).
 	var repoChips []filterChip
 	if single == nil && len(allWSS) > 1 {
 		for _, ws := range allWSS {
 			active := strings.EqualFold(filterWS, ws.Name)
+			cnt := repoCounts[ws.Name]
+			if cnt == 0 && !active {
+				continue
+			}
 			nextWS := ws.Name
 			if active {
 				nextWS = ""
@@ -1224,7 +1228,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			repoChips = append(repoChips, filterChip{
 				Label:  discordRepoPrefix(ws.Name),
 				Value:  ws.Name,
-				Count:  repoCounts[ws.Name],
+				Count:  cnt,
 				Active: active,
 				URL:    mergeFilterURL(basePath, show, nextWS, filterLabel),
 			})
@@ -1266,6 +1270,10 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		}
 		if ga, gb := group(a.Tone), group(b.Tone); ga != gb {
 			return ga - gb
+		}
+		// Keep priorities strictly ordered P0 -> P1 -> P2 -> P3 regardless of count.
+		if group(a.Tone) == 0 {
+			return strings.Compare(strings.ToLower(a.Label), strings.ToLower(b.Label))
 		}
 		if a.Count != b.Count {
 			return b.Count - a.Count
