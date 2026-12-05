@@ -2886,19 +2886,19 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 }
 
 func discordMergeModeTag(hasConflict, awaitingCI, ciFailed bool, gate *github.PRGate) (modeTag, titlePrefix string) {
-	modeTag = "ready_ok_v15"
+	modeTag = "ready_ok_v16"
 	titlePrefix = "🟢 [Merge] "
 	switch {
 	case hasConflict:
-		modeTag = "needs_rebase_v15"
+		modeTag = "needs_rebase_v16"
 		titlePrefix = "🔴 [Rebase] "
 	case awaitingCI:
-		modeTag = "needs_ci_v15"
+		modeTag = "needs_ci_v16"
 		titlePrefix = "🟡 [Approve CI] "
 	case ciFailed:
-		modeTag = "ready_ci_fail_v15"
+		modeTag = "ready_ci_fail_v16"
 	case gate == nil:
-		modeTag = "ready_unknown_v15"
+		modeTag = "ready_unknown_v16"
 	}
 	return modeTag, titlePrefix
 }
@@ -3857,10 +3857,11 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 		)
 	}
 	if len(actionButtons) > 0 {
-		inner = append(inner,
-			map[string]any{"type": 14, "divider": true, "spacing": 1},
-			map[string]any{"type": 1, "components": actionButtons},
-		)
+		inner = append(inner, map[string]any{"type": 14, "divider": true, "spacing": 1})
+		if addressedNote == "" {
+			inner = append(inner, map[string]any{"type": 10, "content": "-# Maintainer actions"})
+		}
+		inner = append(inner, map[string]any{"type": 1, "components": actionButtons})
 	}
 
 	container := map[string]any{
