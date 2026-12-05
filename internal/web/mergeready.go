@@ -3,6 +3,8 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,6 +62,15 @@ type filterChip struct {
 type gatePill struct {
 	Label string
 	Tone  string // "ok", "warn", "bad", "muted"
+	URL   string // optional direct GitHub anchor (e.g. Actions run, /checks, or #partial-pull-merging)
+}
+
+// touchedFile pairs a changed file with its direct GitHub diff anchor (/files#diff-<sha256>).
+type touchedFile struct {
+	Path      string
+	Additions int
+	Deletions int
+	DiffURL   string
 }
 
 type prGateEntry struct {
@@ -96,20 +107,26 @@ func (c *prGateCache) set(key string, g *github.PRGate) {
 	c.entries[key] = prGateEntry{gate: g, at: time.Now()}
 }
 
-func evaluatePRGate(g *github.PRGate) (blocked, awaitingCI, ciFailed bool, pills []gatePill) {
+func evaluatePRGate(g *github.PRGate, prURL string) (blocked, awaitingCI, ciFailed bool, ciURL string, pills []gatePill) {
 	if g == nil {
-		return false, false, false, nil
+		return false, false, false, "", nil
+	}
+	mergeURL := prURL + "#partial-pull-merging"
+	checksURL := prURL + "/checks"
+	ciURL = g.CIURL
+	if ciURL == "" {
+		ciURL = checksURL
 	}
 	hasConflict := g.MergeableState == "dirty" || (g.Mergeable != nil && !*g.Mergeable && g.MergeableState != "blocked" && g.MergeableState != "unstable")
 	if hasConflict {
 		blocked = true
-		pills = append(pills, gatePill{Label: "✗ Merge conflicts", Tone: "bad"})
+		pills = append(pills, gatePill{Label: "✗ Merge conflicts", Tone: "bad", URL: mergeURL})
 	} else if g.MergeableState == "clean" || (g.Mergeable != nil && *g.Mergeable) {
-		pills = append(pills, gatePill{Label: "✓ Clean merge", Tone: "ok"})
+		pills = append(pills, gatePill{Label: "✓ Clean merge", Tone: "ok", URL: mergeURL})
 	}
 	switch g.CIState {
 	case "passed":
-		pills = append(pills, gatePill{Label: "✓ CI Done", Tone: "ok"})
+		pills = append(pills, gatePill{Label: "✓ CI Done", Tone: "ok", URL: ciURL})
 	case "failed":
 		// CI completed with failures: keep visible in Ready to Merge (unless conflicted) so broken/flaky
 		// CI is elevated clearly in the status row rather than silently buried.
@@ -117,35 +134,38 @@ func evaluatePRGate(g *github.PRGate) (blocked, awaitingCI, ciFailed bool, pills
 		lbl := "✗ CI Failed"
 		if g.FailedRuns > 1 {
 			lbl = fmt.Sprintf("✗ %d CI checks failed", g.FailedRuns)
+			ciURL = checksURL
 		}
-		pills = append(pills, gatePill{Label: lbl, Tone: "bad"})
+		pills = append(pills, gatePill{Label: lbl, Tone: "bad", URL: ciURL})
 	case "awaiting_approval":
 		blocked = true
 		awaitingCI = true
 		lbl := "✗ CI awaiting approval"
 		if g.AwaitingApproval > 1 {
 			lbl = fmt.Sprintf("✗ %d workflows awaiting approval", g.AwaitingApproval)
+			ciURL = checksURL
 		}
-		pills = append(pills, gatePill{Label: lbl, Tone: "warn"})
+		pills = append(pills, gatePill{Label: lbl, Tone: "warn", URL: ciURL})
 	case "pending":
 		blocked = true
 		lbl := "✗ CI Running"
 		if g.PendingRuns > 1 {
 			lbl = fmt.Sprintf("✗ %d CI workflows running", g.PendingRuns)
+			ciURL = checksURL
 		}
-		pills = append(pills, gatePill{Label: lbl, Tone: "warn"})
+		pills = append(pills, gatePill{Label: lbl, Tone: "warn", URL: ciURL})
 	case "none":
 		if g.MergeableState == "unstable" {
 			ciFailed = true
-			pills = append(pills, gatePill{Label: "✗ CI Failed", Tone: "bad"})
+			pills = append(pills, gatePill{Label: "✗ CI Failed", Tone: "bad", URL: checksURL})
 		} else if g.MergeableState == "blocked" {
 			blocked = true
-			pills = append(pills, gatePill{Label: "✗ Blocked by branch checks", Tone: "warn"})
+			pills = append(pills, gatePill{Label: "✗ Blocked by branch checks", Tone: "warn", URL: mergeURL})
 		} else {
 			pills = append(pills, gatePill{Label: "CI: none", Tone: "muted"})
 		}
 	}
-	return blocked, awaitingCI, ciFailed, pills
+	return blocked, awaitingCI, ciFailed, ciURL, pills
 }
 
 // fetchPRGates checks live GitHub CI & merge-conflict status concurrently for a small set of
@@ -235,7 +255,7 @@ type mergeCard struct {
 	Additions           int
 	Deletions           int
 	FileCount           int
-	Files               []store.ItemFile
+	Files               []touchedFile
 	Touches             []string // concise subsystems touched, e.g. ["helios", "selene", "tests"]
 	Labels              []string
 	LabelChips          []labelChip
@@ -262,6 +282,7 @@ type mergeCard struct {
 	GitHubBlocked       bool
 	CIAwaitingApproval  bool
 	CIFailed            bool
+	CIURL               string
 	GitHubGatePills     []gatePill
 	PurposePlain        string // 2-line plain-English purpose of the PR
 	AssessmentLine      string // e.g. "gemini-4-neon reviewed, ready to merge"
@@ -1178,7 +1199,18 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		valURL = fmt.Sprintf("%s/cases/%d/value-proposition", ws.Path(), it.Number)
 	}
 
+	prURL := fmt.Sprintf("https://github.com/%s/pull/%d", it.WorkspaceName, it.Number)
 	sortedFiles := sortFilesByRelevance(it.Files)
+	touchedFiles := make([]touchedFile, 0, len(sortedFiles))
+	for _, f := range sortedFiles {
+		sum := sha256.Sum256([]byte(f.Path))
+		touchedFiles = append(touchedFiles, touchedFile{
+			Path:      f.Path,
+			Additions: f.Additions,
+			Deletions: f.Deletions,
+			DiffURL:   prURL + "/files#diff-" + hex.EncodeToString(sum[:]),
+		})
+	}
 	card := mergeCard{
 		WorkspaceID:         it.WorkspaceID,
 		WorkspaceName:       it.WorkspaceName,
@@ -1189,7 +1221,7 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		Author:              it.Author,
 		AuthorStanding:      formatAuthorStanding(it.Association),
 		AuthorHistory:       authorHistory,
-		PRURL:               fmt.Sprintf("https://github.com/%s/pull/%d", it.WorkspaceName, it.Number),
+		PRURL:               prURL,
 		CaseURL:             fmt.Sprintf("%s/cases/%d", ws.Path(), it.Number),
 		ValuePropURL:        valURL,
 		LatestRunID:         it.LatestRunID,
@@ -1200,8 +1232,8 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		Stale:               stale,
 		Additions:           it.Additions,
 		Deletions:           it.Deletions,
-		FileCount:           len(sortedFiles),
-		Files:               sortedFiles,
+		FileCount:           len(touchedFiles),
+		Files:               touchedFiles,
 		Touches:             summarizeTouches(sortedFiles),
 		Labels:              it.Labels,
 		Priority:            prio,
@@ -1392,6 +1424,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		blocked    bool
 		awaitingCI bool
 		ciFailed   bool
+		ciURL      string
 		pills      []gatePill
 	}
 	var matched []matchedItem
@@ -1405,7 +1438,8 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
 		stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
 		gateKey := fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)
-		ghBlocked, awaitingCI, ciFailed, ghPills := evaluatePRGate(gatesByKey[gateKey])
+		prURL := fmt.Sprintf("https://github.com/%s/pull/%d", it.WorkspaceName, it.Number)
+		ghBlocked, awaitingCI, ciFailed, ciURL, ghPills := evaluatePRGate(gatesByKey[gateKey], prURL)
 
 		if matchesStatus(verdict, stale, ghBlocked, awaitingCI, show) && hasLabel(it.Labels, filterLabel) {
 			repoCounts[it.WorkspaceName]++
@@ -1436,7 +1470,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		if !hasLabel(it.Labels, filterLabel) {
 			continue
 		}
-		matched = append(matched, matchedItem{it: it, blocked: ghBlocked, awaitingCI: awaitingCI, ciFailed: ciFailed, pills: ghPills})
+		matched = append(matched, matchedItem{it: it, blocked: ghBlocked, awaitingCI: awaitingCI, ciFailed: ciFailed, ciURL: ciURL, pills: ghPills})
 	}
 
 	// Phase 2: enrich & render Markdown ONLY for the PRs actually displayed on this page.
@@ -1450,6 +1484,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		card.GitHubBlocked = m.blocked
 		card.CIAwaitingApproval = m.awaitingCI
 		card.CIFailed = m.ciFailed
+		card.CIURL = m.ciURL
 		card.GitHubGatePills = m.pills
 		if single == nil {
 			nextWS := card.WorkspaceName

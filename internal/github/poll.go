@@ -255,6 +255,7 @@ type PRGate struct {
 	Mergeable        *bool
 	MergeableState   string // "clean", "dirty", "blocked", "unstable", "behind", "unknown"
 	CIState          string // "passed", "failed", "pending", "awaiting_approval", "none"
+	CIURL            string // direct GitHub Actions run URL (for failed/awaiting/latest run), if available
 	AwaitingApproval int    // count of GitHub Actions workflow runs awaiting maintainer approval
 	PendingRuns      int    // count of queued / in_progress workflow runs
 	FailedRuns       int    // count of failed workflow runs
@@ -285,22 +286,39 @@ func (c *Client) PRMergeGate(ctx context.Context, token, name string, number int
 			WorkflowRuns []struct {
 				Status     string `json:"status"`
 				Conclusion string `json:"conclusion"`
+				HTMLURL    string `json:"html_url"`
 			} `json:"workflow_runs"`
 		}
 		if _, err := c.fetch(ctx, token, fmt.Sprintf("/repos/%s/actions/runs?head_sha=%s&per_page=30", name, sha), &ar, true); err == nil {
+			var failURL, awaitURL, pendURL, passURL string
 			for _, run := range ar.WorkflowRuns {
 				switch run.Status {
 				case "action_required":
 					g.AwaitingApproval++
+					if awaitURL == "" {
+						awaitURL = run.HTMLURL
+					}
 				case "queued", "in_progress", "waiting", "pending", "requested":
 					g.PendingRuns++
+					if pendURL == "" {
+						pendURL = run.HTMLURL
+					}
 				case "completed":
 					switch run.Conclusion {
 					case "action_required":
 						g.AwaitingApproval++
+						if awaitURL == "" {
+							awaitURL = run.HTMLURL
+						}
 					case "failure", "timed_out", "startup_failure":
 						g.FailedRuns++
+						if failURL == "" {
+							failURL = run.HTMLURL
+						}
 					case "success":
+						if passURL == "" {
+							passURL = run.HTMLURL
+						}
 						if g.CIState == "none" {
 							g.CIState = "passed"
 						}
@@ -310,10 +328,15 @@ func (c *Client) PRMergeGate(ctx context.Context, token, name string, number int
 			switch {
 			case g.FailedRuns > 0:
 				g.CIState = "failed"
+				g.CIURL = failURL
 			case g.AwaitingApproval > 0 && g.CIState != "failed":
 				g.CIState = "awaiting_approval"
+				g.CIURL = awaitURL
 			case g.PendingRuns > 0 && g.CIState != "failed":
 				g.CIState = "pending"
+				g.CIURL = pendURL
+			case passURL != "":
+				g.CIURL = passURL
 			}
 		}
 	}

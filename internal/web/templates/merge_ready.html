@@ -159,7 +159,7 @@
                 <div class="sc-drawer-body">
                   <ul class="sc-filelist">
                     {{range .Files}}
-                    <li><span>{{.Path}}</span><span class="nowrap"><span class="add">+{{.Additions}}</span> / <span class="del">−{{.Deletions}}</span></span></li>
+                    <li><a href="{{.DiffURL}}" target="_blank" rel="noopener noreferrer">{{.Path}}</a><span class="nowrap"><span class="add">+{{.Additions}}</span> / <span class="del">−{{.Deletions}}</span></span></li>
                     {{end}}
                   </ul>
                 </div>
@@ -204,7 +204,7 @@
             <span class="muted">Not assessed</span>
             {{end}}
             {{range .GitHubGatePills}}
-            <span class="sc-stat {{.Tone}}">{{.Label}}</span>
+            {{if .URL}}<a class="sc-stat {{.Tone}}" href="{{.URL}}" target="_blank" rel="noopener noreferrer" style="text-decoration:none">{{.Label}} ↗</a>{{else}}<span class="sc-stat {{.Tone}}">{{.Label}}</span>{{end}}
             {{end}}
           </div>
         </td>
@@ -238,7 +238,7 @@
               <span class="sc-pill">{{.VerdictLabel}}</span>
               {{end}}
               {{range .GitHubGatePills}}
-              <span class="sc-stat {{.Tone}}">{{.Label}}</span>
+              {{if .URL}}<a class="sc-stat {{.Tone}}" href="{{.URL}}" target="_blank" rel="noopener noreferrer" style="text-decoration:none">{{.Label}} ↗</a>{{else}}<span class="sc-stat {{.Tone}}">{{.Label}}</span>{{end}}
               {{end}}
               <strong>{{.AssessmentLine}}</strong>
             </div>
@@ -337,28 +337,28 @@
   <footer class="sc-actions">
     <div class="sc-actions-bar">
       <div class="sc-action-group">
-        <button type="button" class="secondary" data-rework-open data-action="{{.WorkspacePath}}/merge-ready/{{.Number}}/rework" data-heading="Request Re-Work — [{{.RepoShort}}] #{{.Number}}" data-pr-title="{{.Title}}">Request Re-Work</button>
+        <button type="button" class="btn-blue" data-rework-open data-action="{{.WorkspacePath}}/merge-ready/{{.Number}}/rework" data-heading="Request Re-Work — [{{.RepoShort}}] #{{.Number}}" data-pr-title="{{.Title}}">Request Re-Work</button>
 
         {{if .CanSuperReview}}
-        <button type="button" class="secondary" data-frontier-open data-action="{{.WorkspacePath}}/merge-ready/{{.Number}}/super-review" data-heading="Frontier Review{{if .SuperModelLabel}} ({{.SuperModelLabel}}){{end}} — [{{.RepoShort}}] #{{.Number}}" data-pr-title="{{.Title}}" title="Run Frontier Review using {{.SuperModelLabel}} with optional steering">Frontier Review{{if .SuperModelLabel}} ({{.SuperModelLabel}}){{end}}</button>
+        <button type="button" class="btn-purple" data-frontier-open data-action="{{.WorkspacePath}}/merge-ready/{{.Number}}/super-review" data-heading="Frontier Review{{if .SuperModelLabel}} ({{.SuperModelLabel}}){{end}} — [{{.RepoShort}}] #{{.Number}}" data-pr-title="{{.Title}}" title="Run Frontier Review using {{.SuperModelLabel}} with optional steering">Frontier Review{{if .SuperModelLabel}} ({{.SuperModelLabel}}){{end}}</button>
         {{end}}
 
         {{if .CanSendToTest}}
         <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/test" style="margin:0">
           <input type="hidden" name="csrf" value="{{$.CSRF}}">
           <input type="hidden" name="from" value="{{$.BasePath}}">
-          <button class="secondary" title="Dispatch to Test Engineer (online hardware: {{.TestHardwareHint}})">Send to Testing</button>
+          <button class="btn-teal" title="Dispatch to Test Engineer (online hardware: {{.TestHardwareHint}})">Send to Testing</button>
         </form>
         {{end}}
       </div>
 
       <div class="sc-action-group">
         {{if .CIAwaitingApproval}}
-        <a class="button merge-primary" href="{{.PRURL}}/checks" target="_blank" rel="noopener noreferrer" title="Approve waiting GitHub Actions workflows on this PR">Approve CI on GitHub ↗</a>
+        <a class="button merge-primary" href="{{if .CIURL}}{{.CIURL}}{{else}}{{.PRURL}}/checks{{end}}" target="_blank" rel="noopener noreferrer" title="Open CI run on GitHub to approve waiting workflows">Approve CI on GitHub ↗</a>
         {{else if and (eq .Verdict "ready") (not .GitHubBlocked)}}
-        <a class="button {{if .Stale}}secondary{{else}}merge-primary{{end}}" href="{{.PRURL}}#partial-pull-merging" target="_blank" rel="noopener noreferrer"{{if .Stale}} title="New commits pushed after last review — review on GitHub before merging"{{else}} title="Jump to PR #{{.Number}} merge box on GitHub under your GitHub identity"{{end}}>Merge on GitHub ↗</a>
+        <a class="button {{if .Stale}}btn-blue{{else}}merge-primary{{end}}" href="{{.PRURL}}#partial-pull-merging" target="_blank" rel="noopener noreferrer"{{if .Stale}} title="New commits pushed after last review — review on GitHub before merging"{{else}} title="Jump to PR #{{.Number}} merge box on GitHub under your GitHub identity"{{end}}>Merge on GitHub ↗</a>
         {{else}}
-        <a class="button secondary" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer" title="Open PR #{{.Number}} on GitHub">Open on GitHub ↗</a>
+        <a class="button btn-blue" href="{{.PRURL}}#partial-pull-merging" target="_blank" rel="noopener noreferrer" title="Open PR #{{.Number}} merge &amp; checks area on GitHub">Open on GitHub ↗</a>
         {{end}}
       </div>
     </div>
