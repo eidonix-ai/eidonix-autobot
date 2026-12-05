@@ -104,8 +104,10 @@ func (s *Server) renderItems(w http.ResponseWriter, r *http.Request, status int,
 		data["Error"] = problem
 	}
 
-	if st, err := index.StatusOf(s.st, ws.ID); err == nil && !st.Ready {
-		data["Copying"] = st.Progress
+	if s.st.IndexGet(ws.ID, "phase") != "done" {
+		if st, err := index.StatusOf(s.st, ws.ID); err == nil && !st.Ready {
+			data["Copying"] = st.Progress
+		}
 	}
 	// The event blocks on the canvas that the Run form offers.
 	_, g, err := s.loadWorkflow(ws, kind)

@@ -67,12 +67,14 @@ type Mirrors struct {
 type state struct {
 	write sync.Mutex // held by the one git writer of this repository
 
-	mu    sync.Mutex
-	last  time.Time // the last successful sync
-	err   string    // why the last sync failed, or ""
-	fails int       // failures in a row
-	next  time.Time // not before this time
-	busy  int       // syncs running or waiting
+	mu     sync.Mutex
+	last   time.Time // the last successful sync
+	err    string    // why the last sync failed, or ""
+	fails  int       // failures in a row
+	next   time.Time // not before this time
+	busy   int       // syncs running or waiting
+	size   int64     // cached on-disk bytes of the bare mirror
+	sizeAt time.Time // when size was last computed
 
 	fresh      sync.Mutex // held while a fresh clone is made
 	freshAfter time.Time  // no new attempt at a fresh clone before this time
@@ -110,18 +112,29 @@ type Status struct {
 	Size  int64     // bytes on disk
 }
 
-// Status reports on a workspace's mirror.
+// Status reports on a workspace's mirror, caching the directory size walk for 5 minutes so
+// opening Settings does not traverse the entire bare git mirror on disk every time.
 func (m *Mirrors) Status(id int64) Status {
 	s := m.state(id)
+	ready := m.Ready(id)
 	s.mu.Lock()
-	out := Status{Ready: m.Ready(id), Last: s.last, Err: s.err}
+	out := Status{Ready: ready, Last: s.last, Err: s.err, Size: s.size}
+	sizeFresh := !s.sizeAt.IsZero() && time.Since(s.sizeAt) < 5*time.Minute
 	s.mu.Unlock()
 	if out.Last.IsZero() { // after a restart: when git last wrote FETCH_HEAD
 		if fi, err := os.Stat(filepath.Join(m.path(id), "FETCH_HEAD")); err == nil {
 			out.Last = fi.ModTime()
 		}
 	}
-	out.Size = dirSize(m.path(id))
+	if ready && !sizeFresh {
+		sz := dirSize(m.path(id))
+		s.mu.Lock()
+		s.size, s.sizeAt = sz, time.Now()
+		s.mu.Unlock()
+		out.Size = sz
+	} else if !ready {
+		out.Size = 0
+	}
 	return out
 }
 
@@ -206,7 +219,7 @@ func (m *Mirrors) Sync(ctx context.Context, id int64, name, token string, pulls 
 	s.mu.Lock()
 	now := time.Now()
 	if err == nil {
-		s.last, s.err, s.fails, s.next = now, "", 0, now.Add(Every)
+		s.last, s.err, s.fails, s.next, s.sizeAt = now, "", 0, now.Add(Every), time.Time{}
 	} else {
 		s.err = err.Error()
 		s.fails++

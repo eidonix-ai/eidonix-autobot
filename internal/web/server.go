@@ -66,10 +66,12 @@ type Server struct {
 	pool         *providerPool // load-balancing & failover state across providers (see providerpool.go)
 	mergeGates     prGateCache          // 2-minute TTL cache of live GitHub CI & merge-conflict status per PR
 	mergeDiscordMu sync.Mutex           // serializes ordered Discord #text channel slot updates & removals
-	herdMu         sync.Mutex           // guards lastHerdAt and lastPurgeAt
-	lastHerdAt     map[int64]time.Time  // per-workspace throttle for 2d/7d conflict herding
-	lastPurgeAt    map[string]time.Time // per-channel throttle for 24h non-bot chat purge
-	nowFn          func() time.Time     // optional clock override for unit tests
+	herdMu          sync.Mutex           // guards lastHerdAt and lastPurgeAt
+	lastHerdAt      map[int64]time.Time  // per-workspace throttle for 2d/7d conflict herding
+	lastPurgeAt     map[string]time.Time // per-channel throttle for 24h non-bot chat purge
+	nowFn           func() time.Time     // optional clock override for unit tests
+	settingsCacheMu sync.Mutex           // guards settingsCache
+	settingsCache   map[int64]*wsSettingsProbe
 }
 
 // GitHub is what the web interface asks of GitHub. *github.Client is the real one; tests use a fake.
@@ -385,7 +387,13 @@ func (s *Server) auth(next http.HandlerFunc) http.Handler {
 		s.noteSiteAddress(r)
 		// A signed-in page is for this person only: no browser or proxy keeps a copy.
 		w.Header().Set("Cache-Control", "no-store")
+		started := time.Now()
 		next(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, &session{u, csrf, c.Value})))
+		if r.Method == http.MethodGet {
+			if d := time.Since(started); d >= 500*time.Millisecond {
+				log.Printf("slow GET %s: %s", r.URL.Path, d.Round(time.Millisecond))
+			}
+		}
 	})
 }
 

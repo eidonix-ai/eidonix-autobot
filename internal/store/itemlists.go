@@ -80,16 +80,31 @@ func (x *ItemIndex) List(q ItemList) ([]ItemBrief, error) {
 	return out, rows.Err()
 }
 
-// Briefs returns the short records of the numbers that are kept.
+// Briefs returns the short records of the numbers that are kept in a single batch query.
 func (x *ItemIndex) Briefs(numbers []int) (map[int]ItemBrief, error) {
 	out := map[int]ItemBrief{}
+	if len(numbers) == 0 {
+		return out, nil
+	}
+	placeholders := strings.Repeat("?,", len(numbers))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, 0, len(numbers)+1)
+	args = append(args, x.ws)
 	for _, n := range numbers {
-		b, err := scanBrief(x.s.db.QueryRow(`SELECT `+briefColumns+` FROM items i WHERE i.workspace_id = ? AND i.number = ?`, x.ws, n))
+		args = append(args, n)
+	}
+	rows, err := x.s.ro().Query(`SELECT `+briefColumns+` FROM items i WHERE i.workspace_id = ? AND i.number IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		b, err := scanBrief(rows)
 		if err == nil {
-			out[n] = b
+			out[b.Number] = b
 		}
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // MergedFiles are the files of the pull requests an author got merged, created since the time,

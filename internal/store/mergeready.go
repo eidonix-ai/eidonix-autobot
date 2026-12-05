@@ -142,7 +142,7 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 	}
 
 	// 2. Batch-load labels for open PRs across workspaceIDs.
-	lrows, err := s.db.Query(`SELECT l.workspace_id, l.number, l.label
+	lrows, err := s.ro().Query(`SELECT l.workspace_id, l.number, l.label
 		FROM item_labels l
 		JOIN items i ON i.workspace_id = l.workspace_id AND i.number = l.number
 		WHERE l.workspace_id IN (`+placeholders+`) AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0
@@ -406,7 +406,7 @@ func (s *Store) AuthorDiscordHandle(author string) string {
 	if author == "" {
 		return ""
 	}
-	brows, err := s.db.Query(`SELECT body FROM items
+	brows, err := s.ro().Query(`SELECT body FROM items
 		WHERE kind = 'pr' AND author = ? AND lower(body) LIKE '%discord%'
 		ORDER BY updated_at DESC LIMIT 5`, author)
 	if err != nil {

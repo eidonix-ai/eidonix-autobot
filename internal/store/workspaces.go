@@ -97,7 +97,7 @@ func (s *Store) CreateWorkspace(name string, actor *User, login, token string) (
 
 // Workspace looks a workspace up by owner/repo, ignoring case as GitHub does.
 func (s *Store) Workspace(name string) (*Workspace, error) {
-	return scanWorkspace(s.db.QueryRow(`SELECT id, name, created_at FROM workspaces WHERE name = ?`, name))
+	return scanWorkspace(s.ro().QueryRow(`SELECT id, name, created_at FROM workspaces WHERE name = ?`, name))
 }
 
 // Workspaces lists the workspaces a user can open: all of them for an admin, otherwise the ones
@@ -110,7 +110,7 @@ func (s *Store) Workspaces(u *User) ([]Workspace, error) {
 			JOIN workspace_members m ON m.workspace_id = w.id AND m.user_id = ? ORDER BY w.name`
 		args = append(args, u.ID)
 	}
-	rows, err := s.db.Query(q, args...)
+	rows, err := s.ro().Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -132,13 +132,13 @@ func (s *Store) CanOpen(u *User, workspaceID int64) (bool, error) {
 		return true, nil
 	}
 	var n int
-	err := s.db.QueryRow(`SELECT count(*) FROM workspace_members WHERE workspace_id = ? AND user_id = ?`, workspaceID, u.ID).Scan(&n)
+	err := s.ro().QueryRow(`SELECT count(*) FROM workspace_members WHERE workspace_id = ? AND user_id = ?`, workspaceID, u.ID).Scan(&n)
 	return n > 0, err
 }
 
 // Members lists the users assigned to a workspace.
 func (s *Store) Members(workspaceID int64) ([]User, error) {
-	rows, err := s.db.Query(`SELECT `+userCols+` FROM users u JOIN workspace_members m ON m.user_id = u.id
+	rows, err := s.ro().Query(`SELECT `+userCols+` FROM users u JOIN workspace_members m ON m.user_id = u.id
 		WHERE m.workspace_id = ? ORDER BY u.username`, workspaceID)
 	if err != nil {
 		return nil, err

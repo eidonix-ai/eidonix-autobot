@@ -9,7 +9,10 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/eidonix-ai/autobot/internal/discord"
 	"github.com/eidonix-ai/autobot/internal/github"
 	"github.com/eidonix-ai/autobot/internal/index"
 	"github.com/eidonix-ai/autobot/internal/store"
@@ -121,6 +124,122 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	s.settingsPage(w, r, http.StatusOK, ws, data)
 }
 
+// wsSettingsProbe caches the slow live external checks (GitHub CheckIdentity + Discord Me/Channels)
+// shown on the Settings page so opening Settings is instant (<50ms) instead of blocking on 7+ HTTP calls.
+type wsSettingsProbe struct {
+	at            time.Time
+	ghLogin       string
+	ghLive        *github.Identity
+	ghProblem     string
+	botKey        string
+	botName       string
+	forums        []discord.Channel
+	mergeChannels []discord.Channel
+	discordErr    string
+	refreshing    bool
+}
+
+const settingsProbeTTL = 5 * time.Minute
+
+func (s *Server) invalidateSettingsProbe(wsID int64) {
+	s.settingsCacheMu.Lock()
+	delete(s.settingsCache, wsID)
+	s.settingsCacheMu.Unlock()
+}
+
+// loadSettingsProbe returns cached GitHub + Discord probe results for ws, running both external
+// checks concurrently on a cold miss and refreshing stale entries asynchronously in the background.
+func (s *Server) loadSettingsProbe(ctx context.Context, ws *store.Workspace, gh *store.GitHubIdentity, bot *discord.Bot, botKey string) *wsSettingsProbe {
+	ghLogin := ""
+	if gh != nil {
+		ghLogin = gh.Login
+	}
+	s.settingsCacheMu.Lock()
+	cached := s.settingsCache[ws.ID]
+	if cached != nil && cached.ghLogin == ghLogin && cached.botKey == botKey {
+		age := time.Since(cached.at)
+		if age < settingsProbeTTL {
+			if age >= 2*time.Minute && !cached.refreshing {
+				cached.refreshing = true
+				wsCopy := *ws
+				go func() {
+					defer survive("settings probe refresh", nil)
+					rctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer cancel()
+					s.fetchSettingsProbe(rctx, &wsCopy, gh, bot, botKey)
+				}()
+			}
+			out := *cached
+			s.settingsCacheMu.Unlock()
+			return &out
+		}
+	}
+	s.settingsCacheMu.Unlock()
+	return s.fetchSettingsProbe(ctx, ws, gh, bot, botKey)
+}
+
+func (s *Server) fetchSettingsProbe(ctx context.Context, ws *store.Workspace, gh *store.GitHubIdentity, bot *discord.Bot, botKey string) *wsSettingsProbe {
+	p := &wsSettingsProbe{at: time.Now(), botKey: botKey}
+	if gh != nil {
+		p.ghLogin = gh.Login
+	}
+	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	if gh != nil {
+		if gh.Err != nil {
+			p.ghProblem = gh.Err.Error()
+		} else {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if live, err := s.gh.CheckIdentity(pctx, gh.Login, gh.Token, ws.Name); err != nil {
+					p.ghProblem = "GitHub no longer accepts this identity: " + err.Error() + "."
+				} else {
+					p.ghLive = live
+				}
+			}()
+		}
+	}
+	if bot != nil {
+		var meRes *discord.Me
+		var meErr error
+		var texts, forums []discord.Channel
+		var chErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			meRes, meErr = bot.Me(pctx)
+		}()
+		go func() {
+			defer wg.Done()
+			texts, forums, chErr = bot.Channels(pctx)
+		}()
+		wg.Wait()
+		if meErr != nil {
+			p.discordErr = meErr.Error() + "."
+		} else {
+			p.botName = meRes.Username
+			p.forums = forums
+			p.mergeChannels = append(append([]discord.Channel(nil), texts...), forums...)
+			if chErr != nil {
+				p.discordErr = "Could not ask Discord for its forums: " + chErr.Error() + "."
+			}
+		}
+	} else {
+		wg.Wait()
+	}
+
+	s.settingsCacheMu.Lock()
+	if s.settingsCache == nil {
+		s.settingsCache = map[int64]*wsSettingsProbe{}
+	}
+	s.settingsCache[ws.ID] = p
+	s.settingsCacheMu.Unlock()
+	return p
+}
+
 func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request, status int, ws *store.Workspace, data map[string]any) {
 	users, err := s.st.Users()
 	if err != nil {
@@ -145,17 +264,16 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request, status int
 	if f, ok := data["Form"].(url.Values); ok && f.Has("gh_login") {
 		login = f.Get("gh_login")
 	}
+	if gh != nil && login == "" {
+		login = gh.Login
+	}
+	bot, botKey := s.bot(ws)
+	probe := s.loadSettingsProbe(r.Context(), ws, gh, bot, botKey)
 	if gh != nil {
-		if login == "" {
-			login = gh.Login
-		}
-		// Ask GitHub every time, so a revoked or expired token shows here at once.
-		if gh.Err != nil {
-			data["GHProblem"] = gh.Err.Error()
-		} else if live, err := s.gh.CheckIdentity(r.Context(), gh.Login, gh.Token, ws.Name); err != nil {
-			data["GHProblem"] = "GitHub no longer accepts this identity: " + err.Error() + "."
-		} else {
-			data["Live"] = live
+		if probe.ghProblem != "" {
+			data["GHProblem"] = probe.ghProblem
+		} else if probe.ghLive != nil {
+			data["Live"] = probe.ghLive
 		}
 	}
 	data["Title"], data["WS"], data["Users"], data["Assigned"] = "Settings · "+ws.Name, ws, users, assigned
@@ -172,7 +290,7 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request, status int
 	}
 	data["MaxRunsMin"], data["MaxRunsMax"] = store.MinMaxRuns, store.MaxMaxRuns
 	data["SecretPath"], data["NewSecret"] = SecretPath, newSecret()
-	s.discordSettings(r, ws, data)
+	s.discordSettingsFromProbe(r, ws, bot != nil, botKey, probe, data)
 	if st, err := index.StatusOf(s.st, ws.ID); err == nil {
 		data["Index"] = st
 	}
@@ -207,6 +325,7 @@ func (s *Server) renameWorkspace(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	s.invalidateSettingsProbe(renamed.ID)
 	http.Redirect(w, r, renamed.Path()+"/settings?saved=1", http.StatusSeeOther)
 }
 
@@ -230,6 +349,7 @@ func (s *Server) setGitHub(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	s.invalidateSettingsProbe(ws.ID)
 	http.Redirect(w, r, ws.Path()+"/settings?saved=1", http.StatusSeeOther)
 }
 
@@ -251,6 +371,7 @@ func (s *Server) removeGitHub(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	s.invalidateSettingsProbe(ws.ID)
 	http.Redirect(w, r, ws.Path()+"/settings?saved=1", http.StatusSeeOther)
 }
 

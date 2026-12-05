@@ -1794,7 +1794,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			readyCandidates = append(readyCandidates, it)
 		}
 	}
-	gatesByKey := s.fetchPRGates(r.Context(), wsByID, readyCandidates, 3*time.Second)
+	gatesByKey := s.fetchPRGates(r.Context(), wsByID, readyCandidates, 400*time.Millisecond)
 
 	matchesStatus := func(verdict string, stale, ghBlocked, awaitingCI, hasConflict bool, mode string) bool {
 		switch mode {

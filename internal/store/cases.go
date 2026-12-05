@@ -551,19 +551,26 @@ func (s *Store) FindDryCases(workspaceID int64, q string, limit int) ([]CaseSumm
 
 func (s *Store) findCases(workspaceID int64, q string, limit int, dry bool) ([]CaseSummary, error) {
 	q = strings.TrimSpace(q)
-	query := `SELECT CASE WHEN dry_run_of != 0 THEN item ELSE number END, kind, title, length(contents) - length(replace(contents, char(10), '')), updated_at, dry_run_of
-		FROM cases WHERE workspace_id = ? AND (dry_run_of != 0) = ?`
-	args := []any{workspaceID, dry}
+	// Filter, order, and LIMIT inside the subquery first using cases_ws_dry_updated so we only read
+	// and count lines in `contents` for the <=limit rows actually returned (not every case blob).
+	dryCond := "dry_run_of = 0"
+	if dry {
+		dryCond = "dry_run_of != 0"
+	}
+	inner := `SELECT CASE WHEN dry_run_of != 0 THEN item ELSE number END AS num, kind, title, contents, updated_at, dry_run_of
+		FROM cases WHERE workspace_id = ? AND ` + dryCond
+	args := []any{workspaceID}
 	if n, err := strconv.Atoi(strings.TrimPrefix(q, "#")); err == nil {
-		query += ` AND CASE WHEN dry_run_of != 0 THEN item ELSE number END = ?`
+		inner += ` AND CASE WHEN dry_run_of != 0 THEN item ELSE number END = ?`
 		args = append(args, n)
 	} else if q != "" {
-		query += ` AND title LIKE ? ESCAPE '\'`
+		inner += ` AND title LIKE ? ESCAPE '\'`
 		args = append(args, "%"+strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(q)+"%")
 	}
-	query += ` ORDER BY updated_at DESC, number DESC LIMIT ?`
+	inner += ` ORDER BY updated_at DESC, number DESC LIMIT ?`
 	args = append(args, limit)
-	rows, err := s.db.Query(query, args...)
+	query := `SELECT num, kind, title, length(contents) - length(replace(contents, char(10), '')), updated_at, dry_run_of FROM (` + inner + `)`
+	rows, err := s.ro().Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -584,6 +591,6 @@ func (s *Store) findCases(workspaceID int64, q string, limit int, dry bool) ([]C
 // CaseCount is how many real cases a workspace has.
 func (s *Store) CaseCount(workspaceID int64) (int, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT count(*) FROM cases WHERE workspace_id = ? AND dry_run_of = 0`, workspaceID).Scan(&n)
+	err := s.ro().QueryRow(`SELECT count(*) FROM cases WHERE workspace_id = ? AND dry_run_of = 0`, workspaceID).Scan(&n)
 	return n, err
 }

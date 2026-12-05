@@ -40,7 +40,8 @@ type repoFacts struct {
 const repoFactsTTL = 5 * time.Minute
 
 // facts returns what is known about a workspace's repository. Anything uncertain counts as private
-// with no secret, so a case is never served by mistake.
+// with no secret, so a case is never served by mistake. Once cached, stale entries are served
+// immediately while refreshing in the background so GET /cases/{n} never stalls on GitHub.
 func (s *Server) facts(ctx context.Context, ws *store.Workspace) repoFacts {
 	s.access.mu.Lock()
 	f, ok := s.access.byWS[ws.ID]
@@ -48,7 +49,22 @@ func (s *Server) facts(ctx context.Context, ws *store.Workspace) repoFacts {
 	if ok && time.Since(f.at) < repoFactsTTL {
 		return f
 	}
-	f = repoFacts{private: true, at: time.Now()}
+	if ok {
+		// Stale-while-revalidate: serve the last verified answer immediately and refresh asynchronously.
+		wsCopy := *ws
+		go func() {
+			defer survive("repo facts refresh", nil)
+			rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			s.refreshRepoFacts(rctx, &wsCopy)
+		}()
+		return f
+	}
+	return s.refreshRepoFacts(ctx, ws)
+}
+
+func (s *Server) refreshRepoFacts(ctx context.Context, ws *store.Workspace) repoFacts {
+	f := repoFacts{private: true, at: time.Now()}
 	checked := false
 	token, err := s.token(ws)
 	switch {

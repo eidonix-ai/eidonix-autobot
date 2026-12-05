@@ -137,37 +137,43 @@ type Channel struct {
 	Forum                     bool
 }
 
-// Forums lists the forum channels of the servers the bot is in, by server then name.
-func (b Bot) Forums(ctx context.Context) ([]Channel, error) {
-	return b.channelsOfType(ctx, typeForum, true)
-}
-
-// TextChannels lists the standard text channels of the servers the bot is in, by server then name.
-func (b Bot) TextChannels(ctx context.Context) ([]Channel, error) {
-	return b.channelsOfType(ctx, typeText, false)
-}
-
-func (b Bot) channelsOfType(ctx context.Context, wantType int, forum bool) ([]Channel, error) {
+// Channels lists both text and forum channels the bot can see in a single guild/channel pass
+// (halving Discord API calls and avoiding 429 rate limits on Settings).
+func (b Bot) Channels(ctx context.Context) (texts, forums []Channel, err error) {
 	var guilds []struct{ ID, Name string }
 	if err := b.call(ctx, "GET", "/users/@me/guilds", nil, &guilds); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var out []Channel
 	for _, g := range guilds {
 		var chans []struct {
 			ID, Name string
 			Type     int
 		}
 		if err := b.call(ctx, "GET", "/guilds/"+g.ID+"/channels", nil, &chans); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, c := range chans {
-			if c.Type == wantType {
-				out = append(out, Channel{ID: c.ID, Name: c.Name, Server: g.Name, Forum: forum})
+			switch c.Type {
+			case typeText:
+				texts = append(texts, Channel{ID: c.ID, Name: c.Name, Server: g.Name, GuildID: g.ID, Forum: false})
+			case typeForum:
+				forums = append(forums, Channel{ID: c.ID, Name: c.Name, Server: g.Name, GuildID: g.ID, Forum: true})
 			}
 		}
 	}
-	return out, nil
+	return texts, forums, nil
+}
+
+// Forums lists the forum channels of the servers the bot is in, by server then name.
+func (b Bot) Forums(ctx context.Context) ([]Channel, error) {
+	_, forums, err := b.Channels(ctx)
+	return forums, err
+}
+
+// TextChannels lists the standard text channels of the servers the bot is in, by server then name.
+func (b Bot) TextChannels(ctx context.Context) ([]Channel, error) {
+	texts, _, err := b.Channels(ctx)
+	return texts, err
 }
 
 // Button is a button on a message; its ID comes back in the interaction when someone clicks it,

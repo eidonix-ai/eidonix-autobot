@@ -27,38 +27,28 @@ func (s *Server) bot(ws *store.Workspace) (*discord.Bot, string) {
 // click is checked with that workspace's public key and can answer only its own requests.
 func interactionsPath(ws *store.Workspace) string { return "/discord/interactions/" + ws.Name }
 
-// discordSettings adds a workspace's Discord state to its settings page: the bot Discord signs it
-// in as, and the forums it can see.
-func (s *Server) discordSettings(r *http.Request, ws *store.Workspace, data map[string]any) {
+// discordSettingsFromProbe populates the Settings page's Discord state from the cached parallel probe.
+func (s *Server) discordSettingsFromProbe(r *http.Request, ws *store.Workspace, hasBot bool, key string, probe *wsSettingsProbe, data map[string]any) {
 	data["ForumID"], data["ForumName"] = s.st.DiscordForum(ws.ID)
 	data["MergeChannelID"], data["MergeChannelName"], data["MergeRoleID"] = s.st.DiscordMergeChannel(ws.ID)
 	data["Interactions"] = publicURL(r) + interactionsPath(ws)
-	b, key := s.bot(ws)
-	if b == nil {
+	if !hasBot {
 		return
 	}
 	data["Bot"], data["PublicKey"] = true, key
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	me, err := b.Me(ctx)
-	if err != nil {
-		if _, ok := data["DiscordError"]; !ok {
-			data["DiscordError"] = err.Error() + "."
-		}
+	if probe == nil {
 		return
 	}
-	data["BotName"] = me.Username
-	var mergeChannels []discord.Channel
-	if texts, err := b.TextChannels(ctx); err == nil {
-		mergeChannels = append(mergeChannels, texts...)
+	if probe.discordErr != "" {
+		if _, ok := data["DiscordError"]; !ok {
+			data["DiscordError"] = probe.discordErr
+		}
 	}
-	if forums, err := b.Forums(ctx); err == nil {
-		data["Forums"] = forums
-		mergeChannels = append(mergeChannels, forums...)
-	} else if _, ok := data["DiscordError"]; !ok {
-		data["DiscordError"] = "Could not ask Discord for its forums: " + err.Error() + "."
+	if probe.botName != "" {
+		data["BotName"] = probe.botName
+		data["Forums"] = probe.forums
+		data["MergeChannels"] = probe.mergeChannels
 	}
-	data["MergeChannels"] = mergeChannels
 }
 
 // saveBot sets up a workspace's bot, once Discord accepts its token. Any member may.
@@ -76,6 +66,7 @@ func (s *Server) saveBot(w http.ResponseWriter, r *http.Request) {
 			s.fail(w, err)
 			return
 		}
+		s.invalidateSettingsProbe(ws.ID)
 		s.discordHub.Poke()
 		http.Redirect(w, r, ws.Path()+"/settings?saved=1#discord", http.StatusSeeOther)
 		return
@@ -104,6 +95,7 @@ func (s *Server) saveBot(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	s.invalidateSettingsProbe(ws.ID)
 	s.discordHub.Poke()
 	http.Redirect(w, r, ws.Path()+"/settings?saved=1#discord", http.StatusSeeOther)
 }
@@ -181,19 +173,12 @@ func (s *Server) setMergeChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	var channels []discord.Channel
-	texts, terr := b.TextChannels(ctx)
-	if terr == nil {
-		channels = append(channels, texts...)
-	}
-	forums, ferr := b.Forums(ctx)
-	if ferr == nil {
-		channels = append(channels, forums...)
-	}
-	if terr != nil && ferr != nil {
-		s.settingsPage(w, r, http.StatusBadGateway, ws, map[string]any{"DiscordError": "Could not ask Discord for its channels: " + ferr.Error() + "."})
+	texts, forums, cerr := b.Channels(ctx)
+	if cerr != nil {
+		s.settingsPage(w, r, http.StatusBadGateway, ws, map[string]any{"DiscordError": "Could not ask Discord for its channels: " + cerr.Error() + "."})
 		return
 	}
+	channels := append(texts, forums...)
 	for _, ch := range channels {
 		if ch.ID == id {
 			if err := s.st.SetDiscordMergeChannel(ws, ch.ID, ch.Name, roleID, me(r)); err != nil {

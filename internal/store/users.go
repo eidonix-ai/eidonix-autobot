@@ -367,7 +367,7 @@ func (s *Store) CreateSession(userID int64) (string, error) {
 // is unknown, expired, or belongs to a disabled user.
 func (s *Store) Session(token string) (*User, string, error) {
 	var csrf string
-	u, err := scanUser(s.db.QueryRow(`SELECT `+userCols+`, s.csrf FROM sessions s JOIN users u ON u.id = s.user_id
+	u, err := scanUser(s.ro().QueryRow(`SELECT `+userCols+`, s.csrf FROM sessions s JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0`, hashToken(token), now()), &csrf)
 	return u, csrf, err
 }

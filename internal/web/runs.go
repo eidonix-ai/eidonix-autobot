@@ -101,7 +101,7 @@ func (s *Server) runRows(ws *store.Workspace, runs []store.WorkflowRun) []runRow
 				titles[n] = c.Title
 			}
 		}
-		if authors[n] == "" || !closed[n] {
+		if authors[n] == "" || states[n] == "" {
 			if it, err := s.st.PollItem(ws.ID, n); err == nil {
 				if authors[n] == "" {
 					authors[n] = it.Author

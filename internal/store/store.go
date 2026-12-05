@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,10 +25,19 @@ func invalid(format string, a ...any) error { return &InputError{fmt.Sprintf(for
 
 // Store is the database. It is safe for concurrent use.
 type Store struct {
-	db    *sql.DB
+	db    *sql.DB     // single-connection writer pool (eliminates SQLITE_BUSY between writes)
+	rdb   *sql.DB     // concurrent WAL reader pool (HTTP page reads never stall behind background writers)
 	path  string      // the database file; the runs folder is beside it
 	files sync.Mutex  // one write to a run file at a time
 	aead  cipher.AEAD // seals GitHub tokens and provider API keys; set once at start by UseKey
+}
+
+// ro returns the concurrent read-only SQLite pool (falling back to db for in-memory test DBs).
+func (s *Store) ro() *sql.DB {
+	if s.rdb != nil {
+		return s.rdb
+	}
+	return s.db
 }
 
 // querier is satisfied by both *sql.DB and *sql.Tx, so helpers can run inside or outside a transaction.
@@ -39,24 +49,43 @@ type querier interface {
 
 // Open opens (creating if needed) the database at path and brings its schema up to date.
 func Open(path string) (*Store, error) {
-	dsn := "file:" + path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+	dsn := "file:" + path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-32000)&_pragma=temp_store(MEMORY)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	// One connection: SQLite has a single writer anyway, and this rules out SQLITE_BUSY between our
-	// own requests. Code holding a transaction must therefore use the tx, never s.db.
+	// One writer connection: SQLite has a single writer anyway, and this rules out SQLITE_BUSY between
+	// our own writes. Code holding a transaction must therefore use the tx, never s.db.
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, path: path}
+	s := &Store{db: db, rdb: db, path: path}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// Open a separate read-only WAL connection pool for file-backed databases so HTTP page loads
+	// and Discord interaction checks never queue behind background poller/agent/retention writes.
+	if path != "" && path != ":memory:" && !strings.HasPrefix(path, "file::memory:") {
+		rdsn := "file:" + path + "?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-32000)&_pragma=temp_store(MEMORY)"
+		if rdb, rerr := sql.Open("sqlite", rdsn); rerr == nil {
+			rdb.SetMaxOpenConns(8)
+			rdb.SetMaxIdleConns(4)
+			if rdb.Ping() == nil {
+				s.rdb = rdb
+			} else {
+				rdb.Close()
+			}
+		}
 	}
 	return s, nil
 }
 
 // Close closes the database.
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	if s.rdb != nil && s.rdb != s.db {
+		_ = s.rdb.Close()
+	}
+	return s.db.Close()
+}
 
 // schemaMachineNotes: what people write about a machine that its connector cannot report (its GPUs'
 // architecture, driver, what it pairs with), for the {machines} summary.
@@ -187,8 +216,21 @@ CREATE INDEX IF NOT EXISTS published_case_tag ON published (case_uuid, tag, crea
 CREATE INDEX IF NOT EXISTS test_runs_ws_sha ON test_runs (workspace_id, commit_sha, id DESC);
 `
 
+// schemaPerfIndexes adds composite indexes covering the hot Web UI listing & lookup paths so
+// items, cases, workflow runs, canvas tests, and test runs never scan full tables.
+const schemaPerfIndexes = `
+CREATE INDEX IF NOT EXISTS items_kind_author ON items (kind, author, updated_at DESC);
+CREATE INDEX IF NOT EXISTS items_ws_kind_state_num ON items (workspace_id, kind, state, number DESC);
+CREATE INDEX IF NOT EXISTS cases_ws_dry_updated ON cases (workspace_id, dry_run_of, updated_at DESC, number DESC);
+CREATE INDEX IF NOT EXISTS workflow_runs_ws_id ON workflow_runs (workspace_id, id DESC);
+CREATE INDEX IF NOT EXISTS workflow_runs_ws_status_id ON workflow_runs (workspace_id, status, id DESC);
+CREATE INDEX IF NOT EXISTS workflow_runs_ws_item_id ON workflow_runs (workspace_id, item, id DESC);
+CREATE INDEX IF NOT EXISTS agent_runs_ws_test_id ON agent_runs (workspace_id, test, id DESC);
+CREATE INDEX IF NOT EXISTS test_runs_ws_state ON test_runs (workspace_id, state);
+`
+
 // migrations[i] takes the schema from version i to i+1. Append only; never edit a released entry.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens, schemaMergeReadyIndexes}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens, schemaMergeReadyIndexes, schemaPerfIndexes}
 
 const schemaV1 = `
 CREATE TABLE users (
