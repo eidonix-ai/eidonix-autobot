@@ -1307,6 +1307,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 	// (zero scratchpad reads, zero Goldmark rendering on filtered-out PRs).
 	var freshReadyCount, awaitingCICount, blockedCount, staleReadyCount, changesCount, allCount int
 	repoCounts := map[string]int{}
+	repoTotals := map[string]int{}
 	labelCounts := map[string]int{}
 	type matchedItem struct {
 		it         store.MergeReadyItem
@@ -1322,6 +1323,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		if ws == nil {
 			continue
 		}
+		repoTotals[it.WorkspaceName]++
 		verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
 		stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
 		gateKey := fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)
@@ -1428,15 +1430,15 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		return b.UpdatedAt.Compare(a.UpdatedAt)
 	})
 
-	// Build clickable repo filter chips (cross-repo view only, omitting empty 0-count repos unless selected).
+	// Build clickable repo filter chips (cross-repo view only, omitting scratch repos with 0 open reviewed PRs overall).
 	var repoChips []filterChip
 	if single == nil && len(allWSS) > 1 {
 		for _, ws := range allWSS {
 			active := strings.EqualFold(filterWS, ws.Name)
-			cnt := repoCounts[ws.Name]
-			if cnt == 0 && !active {
+			if repoTotals[ws.Name] == 0 && !active {
 				continue
 			}
+			cnt := repoCounts[ws.Name]
 			nextWS := ws.Name
 			if active {
 				nextWS = ""
