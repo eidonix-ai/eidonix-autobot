@@ -2716,19 +2716,19 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 
 	// Deduplicate by (head_sha | final_model | mode) while an active post exists so state transitions
 	// (e.g. Needs Rebase -> Needs CI -> Ready to Merge) update the card & thread title cleanly in place.
-	modeTag := "ready_ok_v8"
+	modeTag := "ready_ok_v9"
 	titlePrefix := "🟢 [Merge] "
 	switch {
 	case hasConflict:
-		modeTag = "needs_rebase_v8"
+		modeTag = "needs_rebase_v9"
 		titlePrefix = "🔴 [Rebase] "
 	case awaitingCI:
-		modeTag = "needs_ci_v8"
+		modeTag = "needs_ci_v9"
 		titlePrefix = "🟡 [Approve CI] "
 	case ciFailed:
-		modeTag = "ready_ci_fail_v8"
+		modeTag = "ready_ci_fail_v9"
 	case gate == nil:
-		modeTag = "ready_unknown_v8"
+		modeTag = "ready_unknown_v9"
 	}
 	dedupeKey := card.HeadSHA + "|" + card.FinalModel + "|" + modeTag
 	if dedupeKey == "||"+modeTag {
@@ -3272,7 +3272,7 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 				})
 			}
 			actionButtons = append(actionButtons, map[string]any{
-				"type": 2, "style": 5, "label": "Open on GitHub", "url": card.PRURL + "#partial-pull-merging",
+				"type": 2, "style": 5, "label": "View on GitHub", "url": card.PRURL + "#partial-pull-merging",
 			})
 		case card.CIAwaitingApproval:
 			ciLink := card.CIURL

@@ -547,7 +547,7 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 		t.Errorf("conflicted PR #15 must not appear in show=awaiting_ci (CI should not run while unmergeable)")
 	}
 	_, blockedBody := c.get("/merge-ready?show=blocked")
-	for _, want := range []string{"Bound persisting L2 cache limit", "✗ Merge conflicts", "Open on GitHub", "Ask Author to Rebase", "Resolve Merge Conflict", "does not have write permissions on this repo"} {
+	for _, want := range []string{"Bound persisting L2 cache limit", "✗ Merge conflicts", "View on GitHub", "Ask Author to Rebase", "Resolve Merge Conflict", "does not have write permissions on this repo"} {
 		if !strings.Contains(blockedBody, want) {
 			t.Errorf("show=blocked missing %q", want)
 		}

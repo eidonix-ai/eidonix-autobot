@@ -379,7 +379,7 @@
         {{else if and (eq .Verdict "ready") (not .GitHubBlocked)}}
         <a class="button merge-primary" href="{{.PRURL}}#partial-pull-merging" target="_blank" rel="noopener noreferrer"{{if .Stale}} title="New commits pushed after last review — review on GitHub before merging"{{else}} title="Jump to PR #{{.Number}} merge box on GitHub under your GitHub identity"{{end}}>Merge on GitHub ↗</a>
         {{else}}
-        <a class="button merge-primary" href="{{.PRURL}}#partial-pull-merging" target="_blank" rel="noopener noreferrer" title="Open PR #{{.Number}} merge &amp; checks area on GitHub">Open on GitHub ↗</a>
+        <a class="button merge-primary" href="{{.PRURL}}#partial-pull-merging" target="_blank" rel="noopener noreferrer" title="View PR #{{.Number}} merge &amp; checks area on GitHub">View on GitHub ↗</a>
         {{end}}
       </div>
     </div>
