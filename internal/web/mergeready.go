@@ -311,8 +311,8 @@ func (s *Server) syncRecentPRStates(ctx context.Context, wss []store.Workspace) 
 
 // fetchPRGates returns live GitHub CI & merge-conflict status for candidate Ready-to-Merge PRs
 // using stale-while-revalidate caching: cached entries return in 0ms (refreshing asynchronously
-// in the background once past prGateFresh), while only cold misses fetch concurrently.
-func (s *Server) fetchPRGates(ctx context.Context, wsByID map[int64]*store.Workspace, items []store.MergeReadyItem) map[string]*github.PRGate {
+// in the background once past prGateFresh), while cold misses fetch concurrently up to coldWait.
+func (s *Server) fetchPRGates(ctx context.Context, wsByID map[int64]*store.Workspace, items []store.MergeReadyItem, coldWait time.Duration) map[string]*github.PRGate {
 	out := make(map[string]*github.PRGate, len(items))
 	type job struct {
 		key   string
@@ -381,7 +381,10 @@ func (s *Server) fetchPRGates(ctx context.Context, wsByID map[int64]*store.Works
 	if len(coldJobs) == 0 {
 		return out
 	}
-	gctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	if coldWait <= 0 {
+		coldWait = 3 * time.Second
+	}
+	gctx, cancel := context.WithTimeout(ctx, coldWait)
 	defer cancel()
 	var mu sync.Mutex
 	sem := make(chan struct{}, 8)
@@ -430,7 +433,7 @@ func (s *Server) WarmMergeGates(ctx context.Context) {
 			wsByID[wss[i].ID] = &wss[i]
 			ids = append(ids, wss[i].ID)
 		}
-		wctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		wctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
 		// Fast 1-call-per-repo scan catches externally merged/closed PRs before fetching per-PR gates.
 		s.syncRecentPRStates(wctx, wss)
@@ -448,7 +451,7 @@ func (s *Server) WarmMergeGates(ctx context.Context) {
 		if len(ready) == 0 {
 			return
 		}
-		gatesByKey := s.fetchPRGates(wctx, wsByID, ready)
+		gatesByKey := s.fetchPRGates(wctx, wsByID, ready, 35*time.Second)
 		dctx, dcancel := context.WithTimeout(ctx, 30*time.Second)
 		defer dcancel()
 		s.reconcileMergeQueueDiscord(dctx, wsByID, rawItems, gatesByKey)
@@ -1677,7 +1680,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			readyCandidates = append(readyCandidates, it)
 		}
 	}
-	gatesByKey := s.fetchPRGates(r.Context(), wsByID, readyCandidates)
+	gatesByKey := s.fetchPRGates(r.Context(), wsByID, readyCandidates, 3*time.Second)
 
 	matchesStatus := func(verdict string, stale, ghBlocked, awaitingCI bool, mode string) bool {
 		switch mode {
@@ -2618,6 +2621,10 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 	}
 	verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
 	stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
+	if verdict == "ready" && !stale && gate == nil {
+		// Never guess 🟢 Green when GitHub's live CI/conflict gate could not be fetched yet.
+		return "skipped", nil
+	}
 	prURL := fmt.Sprintf("https://github.com/%s/pull/%d", ws.Name, it.Number)
 	ghBlocked, awaitingCI, ciFailed, hasConflict, ciURL, ghPills := evaluatePRGate(gate, prURL)
 
@@ -2737,7 +2744,7 @@ func (s *Server) notifyMergeReady(ctx context.Context, rs *runState) {
 	verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
 	var gate *github.PRGate
 	if verdict == "ready" && !prIsStale(it.HeadSHA, it.ReviewedSHA) {
-		gates := s.fetchPRGates(ctx, map[int64]*store.Workspace{rs.ws.ID: rs.ws}, []store.MergeReadyItem{*it})
+		gates := s.fetchPRGates(ctx, map[int64]*store.Workspace{rs.ws.ID: rs.ws}, []store.MergeReadyItem{*it}, 15*time.Second)
 		gate = gates[fmt.Sprintf("%d:%d:%s", rs.ws.ID, it.Number, it.HeadSHA)]
 	}
 	if _, err := s.upsertMergeForumPost(ctx, rs.ws, *it, gate, true); err != nil {
@@ -2827,7 +2834,7 @@ func (s *Server) syncMergeQueueForWorkspace(ctx context.Context, ws *store.Works
 			readyCandidates = append(readyCandidates, it)
 		}
 	}
-	gatesByKey := s.fetchPRGates(ctx, map[int64]*store.Workspace{ws.ID: ws}, readyCandidates)
+	gatesByKey := s.fetchPRGates(ctx, map[int64]*store.Workspace{ws.ID: ws}, readyCandidates, 25*time.Second)
 	for _, it := range rawItems {
 		gate := gatesByKey[fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)]
 		status, uerr := s.upsertMergeForumPost(ctx, ws, it, gate, false)
