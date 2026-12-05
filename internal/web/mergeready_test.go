@@ -281,8 +281,15 @@ func startMockMergeDiscord(t *testing.T) *mockMergeDiscord {
 			io.WriteString(w, `{"id":"1","username":"flare-autobot"}`)
 		case r.URL.Path == "/users/@me/guilds":
 			io.WriteString(w, `[{"id":"g1","name":"Local Inference Lab"}]`)
-		case r.URL.Path == "/guilds/g1/channels":
+		case r.Method == http.MethodGet && r.URL.Path == "/guilds/g1/channels":
 			io.WriteString(w, `[{"id":"f-merge","name":"ready-to-merge","type":15},{"id":"t1","name":"general","type":0}]`)
+		case r.Method == http.MethodGet && r.URL.Path == "/guilds/g1/members/search":
+			q := strings.ToLower(r.URL.Query().Get("query"))
+			if q == "jcartu_dc" {
+				io.WriteString(w, `[{"nick":"","user":{"id":"u-jcartu-99","username":"jcartu_dc","global_name":"JCartu"}}]`)
+			} else {
+				io.WriteString(w, `[]`)
+			}
 		case r.Method == http.MethodGet && r.URL.Path == "/channels/f-merge":
 			io.WriteString(w, `{"id":"f-merge","guild_id":"g1","name":"ready-to-merge","type":15,"available_tags":[{"id":"tag-r","name":"r"},{"id":"tag-r2","name":"r2"},{"id":"tag-ready","name":"ready-to-merge"},{"id":"tag-merged","name":"merged"},{"id":"tag-low","name":"low-risk"},{"id":"tag-high","name":"medium-high"},{"id":"tag-p1","name":"P1"},{"id":"tag-bug","name":"bug"}]}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/channels/t1":
@@ -1416,5 +1423,20 @@ func TestMergeReadyDiscordTextChannelFlow(t *testing.T) {
 		if !strings.Contains(string(rawMsg41), want) {
 			t.Fatalf("Discord card missing %q: %s", want, rawMsg41)
 		}
+	}
+	// When guild member search resolves jcartu_dc -> u-jcartu-99, upsert renders clickable <@u-jcartu-99> pill!
+	beforeResolve := len(md.snapshot())
+	okBool := true
+	if status, uerr := e.ui.upsertMergeForumPost(t.Context(), ws, *it41, &github.PRGate{Mergeable: &okBool, MergeableState: "clean", CIState: "passed"}, false); uerr != nil || status != "created" {
+		t.Fatalf("upsertMergeForumPost with resolved member: status=%q err=%v", status, uerr)
+	}
+	foundClickableMention := false
+	for _, r := range md.snapshot()[beforeResolve:] {
+		if r.Method == http.MethodPost && r.Path == "/channels/t1/messages" && strings.Contains(r.Raw, `\u003c@u-jcartu-99\u003e`) {
+			foundClickableMention = true
+		}
+	}
+	if !foundClickableMention {
+		t.Fatalf("expected clickable <@u-jcartu-99> mention pill in Discord payload; reqs=%+v", md.snapshot()[beforeResolve:])
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -132,8 +133,8 @@ func (b Bot) Me(ctx context.Context) (*Me, error) {
 
 // Channel is a channel the bot can see.
 type Channel struct {
-	ID, Name, Server string
-	Forum            bool
+	ID, Name, Server, GuildID string
+	Forum                     bool
 }
 
 // Forums lists the forum channels of the servers the bot is in, by server then name.
@@ -553,17 +554,51 @@ type ChatMessage struct {
 	Content string
 }
 
-// ChannelInfo returns a channel's basic metadata (ID and Name).
+// ChannelInfo returns a channel's basic metadata (ID, Name, GuildID, and Forum flag).
 func (b Bot) ChannelInfo(ctx context.Context, channelID string) (*Channel, error) {
 	var c struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
-		Type int    `json:"type"`
+		ID      string `json:"id"`
+		GuildID string `json:"guild_id"`
+		Name    string `json:"name"`
+		Type    int    `json:"type"`
 	}
 	if err := b.call(ctx, "GET", "/channels/"+channelID, nil, &c); err != nil {
 		return nil, err
 	}
-	return &Channel{ID: c.ID, Name: c.Name, Forum: c.Type == typeForum}, nil
+	return &Channel{ID: c.ID, Name: c.Name, GuildID: c.GuildID, Forum: c.Type == typeForum}, nil
+}
+
+// LookupGuildMemberID searches guildID for an exact case-insensitive match against username,
+// global_name, or server nickname, returning the Discord user ID (or "" if no exact match).
+func (b Bot) LookupGuildMemberID(ctx context.Context, guildID, handle string) (string, error) {
+	handle = strings.TrimSpace(strings.TrimPrefix(handle, "@"))
+	if guildID == "" || handle == "" {
+		return "", nil
+	}
+	var members []struct {
+		Nick string `json:"nick"`
+		User struct {
+			ID         string `json:"id"`
+			Username   string `json:"username"`
+			GlobalName string `json:"global_name"`
+			Bot        bool   `json:"bot"`
+		} `json:"user"`
+	}
+	path := "/guilds/" + guildID + "/members/search?query=" + url.QueryEscape(handle) + "&limit=10"
+	if err := b.call(ctx, "GET", path, nil, &members); err != nil {
+		return "", err
+	}
+	for _, m := range members {
+		if m.User.ID == "" || m.User.Bot {
+			continue
+		}
+		if strings.EqualFold(m.User.Username, handle) ||
+			strings.EqualFold(m.User.GlobalName, handle) ||
+			strings.EqualFold(m.Nick, handle) {
+			return m.User.ID, nil
+		}
+	}
+	return "", nil
 }
 
 // RecentMessages reads up to limit messages in channelID before beforeID (oldest first).

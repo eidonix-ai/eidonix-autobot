@@ -78,11 +78,18 @@ type prGateEntry struct {
 	at   time.Time
 }
 
+type memberCacheEntry struct {
+	userID string
+	at     time.Time
+}
+
 type prGateCache struct {
-	mu       sync.Mutex
-	entries  map[string]prGateEntry
-	inFlight map[string]bool
-	isForum  map[string]bool // cached Discord channelID -> Forum(true) / Text(false)
+	mu           sync.Mutex
+	entries      map[string]prGateEntry
+	inFlight     map[string]bool
+	isForum      map[string]bool               // cached Discord channelID -> Forum(true) / Text(false)
+	channelGuild map[string]string             // cached Discord channelID -> guildID
+	memberIDs    map[string]memberCacheEntry   // cached "guildID:lower(handle)" -> userID
 }
 
 func (s *Server) rememberMergeChannelType(channelID string, forum bool) {
@@ -116,8 +123,70 @@ func (s *Server) isMergeChannelForum(ctx context.Context, b *discord.Bot, channe
 	if err != nil || info == nil {
 		return true // conservative fallback for legacy forum configs
 	}
-	s.rememberMergeChannelType(channelID, info.Forum)
+	s.mergeGates.mu.Lock()
+	if s.mergeGates.isForum == nil {
+		s.mergeGates.isForum = map[string]bool{}
+	}
+	s.mergeGates.isForum[channelID] = info.Forum
+	if info.GuildID != "" {
+		if s.mergeGates.channelGuild == nil {
+			s.mergeGates.channelGuild = map[string]string{}
+		}
+		s.mergeGates.channelGuild[channelID] = info.GuildID
+	}
+	s.mergeGates.mu.Unlock()
 	return info.Forum
+}
+
+// resolveDiscordMemberID resolves a contributor's Discord handle (from their PR description) to a
+// Discord user snowflake in channelID's guild so the card can render a clickable, non-pinging
+// <@userID> mention pill (click -> open profile & DM). Cached in RAM.
+func (s *Server) resolveDiscordMemberID(ctx context.Context, b *discord.Bot, channelID, handle string) string {
+	handle = strings.TrimSpace(strings.TrimPrefix(handle, "@"))
+	if b == nil || channelID == "" || handle == "" {
+		return ""
+	}
+	s.mergeGates.mu.Lock()
+	guildID := s.mergeGates.channelGuild[channelID]
+	s.mergeGates.mu.Unlock()
+	if guildID == "" {
+		info, err := b.ChannelInfo(ctx, channelID)
+		if err != nil || info == nil || info.GuildID == "" {
+			return ""
+		}
+		guildID = info.GuildID
+		s.mergeGates.mu.Lock()
+		if s.mergeGates.channelGuild == nil {
+			s.mergeGates.channelGuild = map[string]string{}
+		}
+		s.mergeGates.channelGuild[channelID] = guildID
+		s.mergeGates.mu.Unlock()
+	}
+	key := guildID + ":" + strings.ToLower(handle)
+	s.mergeGates.mu.Lock()
+	if ent, ok := s.mergeGates.memberIDs[key]; ok {
+		ttl := 10 * time.Minute
+		if ent.userID != "" {
+			ttl = 24 * time.Hour
+		}
+		if time.Since(ent.at) < ttl {
+			s.mergeGates.mu.Unlock()
+			return ent.userID
+		}
+	}
+	s.mergeGates.mu.Unlock()
+
+	uid, err := b.LookupGuildMemberID(ctx, guildID, handle)
+	if err != nil {
+		return ""
+	}
+	s.mergeGates.mu.Lock()
+	if s.mergeGates.memberIDs == nil {
+		s.mergeGates.memberIDs = map[string]memberCacheEntry{}
+	}
+	s.mergeGates.memberIDs[key] = memberCacheEntry{userID: uid, at: time.Now()}
+	s.mergeGates.mu.Unlock()
+	return uid
 }
 
 const (
@@ -518,6 +587,7 @@ type mergeCard struct {
 	Title               string
 	Author              string
 	AuthorDiscord       string // parsed from PR body ("Discord: ...") or recent PRs by same author
+	AuthorDiscordID     string // resolved Discord snowflake for clickable <@id> mention (non-pinging)
 	AuthorStanding      string // e.g. "First-time contributor", "Contributor", "Org member"
 	AuthorHistory       string // concise author context from explore.summary, if present
 	PRURL               string
@@ -2715,22 +2785,25 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 	card.RebaseRequested = rebaseAlreadyRequested
 	card.CIURL = ciURL
 	card.GitHubGatePills = ghPills
+	if card.AuthorDiscord != "" {
+		card.AuthorDiscordID = s.resolveDiscordMemberID(ctx, b, forumID, card.AuthorDiscord)
+	}
 
 	// Deduplicate by (head_sha | final_model | mode) while an active post exists so state transitions
 	// (e.g. Needs Rebase -> Needs CI -> Ready to Merge) update the card & thread title cleanly in place.
-	modeTag := "ready_ok_v10"
+	modeTag := "ready_ok_v11"
 	titlePrefix := "🟢 [Merge] "
 	switch {
 	case hasConflict:
-		modeTag = "needs_rebase_v10"
+		modeTag = "needs_rebase_v11"
 		titlePrefix = "🔴 [Rebase] "
 	case awaitingCI:
-		modeTag = "needs_ci_v10"
+		modeTag = "needs_ci_v11"
 		titlePrefix = "🟡 [Approve CI] "
 	case ciFailed:
-		modeTag = "ready_ci_fail_v10"
+		modeTag = "ready_ci_fail_v11"
 	case gate == nil:
-		modeTag = "ready_unknown_v10"
+		modeTag = "ready_unknown_v11"
 	}
 	dedupeKey := card.HeadSHA + "|" + card.FinalModel + "|" + modeTag
 	if dedupeKey == "||"+modeTag {
@@ -3182,7 +3255,11 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 			}
 			headerLines = append(headerLines, strings.Join(authorParts, " · "))
 		}
-		if card.AuthorDiscord != "" {
+		if card.AuthorDiscordID != "" {
+			// Native clickable Discord mention pill (opens profile + DM box on click, zero ping
+			// because allowed_mentions.parse is always empty).
+			headerLines = append(headerLines, fmt.Sprintf("**Discord:** <@%s>", card.AuthorDiscordID))
+		} else if card.AuthorDiscord != "" {
 			headerLines = append(headerLines, fmt.Sprintf("**Discord:** @%s", card.AuthorDiscord))
 		}
 		if len(card.Touches) > 0 {
