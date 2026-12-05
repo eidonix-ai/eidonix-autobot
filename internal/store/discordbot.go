@@ -58,10 +58,11 @@ func (s *Store) DiscordBot(workspaceID int64) (token, publicKey string, err erro
 	return token, publicKey, nil
 }
 
-// RemoveDiscordBot forgets a workspace's bot and its forum.
+// RemoveDiscordBot forgets a workspace's bot, its forum, and its ready-to-merge channels.
 func (s *Store) RemoveDiscordBot(ws *Workspace, actor *User) error {
-	_, err := s.db.Exec(`DELETE FROM settings WHERE key IN (?, ?, ?)`,
-		discordKey(ws.ID, "token"), discordKey(ws.ID, "public_key"), discordKey(ws.ID, "forum"))
+	_, err := s.db.Exec(`DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?, ?)`,
+		discordKey(ws.ID, "token"), discordKey(ws.ID, "public_key"), discordKey(ws.ID, "forum"),
+		discordKey(ws.ID, "merge_channel"), discordKey(ws.ID, "merge_archive"), discordKey(ws.ID, "merge_role"))
 	if err != nil {
 		return err
 	}
@@ -88,4 +89,30 @@ func (s *Store) DiscordForum(workspaceID int64) (channel, name string) {
 	}
 	channel, name, _ = strings.Cut(v, "\t")
 	return channel, name
+}
+
+// SetDiscordMergeChannel sets the action-only Forum channel where Ready-to-Merge PR posts are
+// opened (and auto-archived on merge), plus an optional Discord role ID allowed to click Merge /
+// Deep Review buttons ("" = Discord server admins only).
+func (s *Store) SetDiscordMergeChannel(ws *Workspace, channel, name, roleID string, actor *User) error {
+	if err := s.SetSetting(discordKey(ws.ID, "merge_channel"), strings.TrimSpace(channel)+"\t"+strings.TrimSpace(name)); err != nil {
+		return err
+	}
+	if err := s.SetSetting(discordKey(ws.ID, "merge_role"), strings.TrimSpace(roleID)); err != nil {
+		return err
+	}
+	what := "cleared the Discord action-only merge forum"
+	if strings.TrimSpace(channel) != "" {
+		what = "set the Discord action-only merge forum to #" + strings.TrimSpace(name)
+	}
+	return addEvent(s.db, ws.ID, actor, what)
+}
+
+// DiscordMergeChannel returns the workspace's action-only merge forum ID, name, and optional maintainer role ID.
+func (s *Store) DiscordMergeChannel(workspaceID int64) (channel, name, roleID string) {
+	if v, err := s.Setting(discordKey(workspaceID, "merge_channel")); err == nil {
+		channel, name, _ = strings.Cut(v, "\t")
+	}
+	roleID, _ = s.Setting(discordKey(workspaceID, "merge_role"))
+	return strings.TrimSpace(channel), strings.TrimSpace(name), strings.TrimSpace(roleID)
 }

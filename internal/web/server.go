@@ -77,6 +77,7 @@ type GitHub interface {
 	Item(ctx context.Context, token, name string, number int) (*github.Item, error)
 	Comment(ctx context.Context, token, name string, number int, body string) (int64, string, error)
 	CreatePullRequest(ctx context.Context, token, name, title, body, head, base string, draft bool) (int, string, error)
+	MergePullRequest(ctx context.Context, token, name string, number int, sha, method string) (string, error)
 	RepoLabels(ctx context.Context, token, name string) ([]github.RepoLabel, error)
 	AddLabels(ctx context.Context, token, name string, number int, labels []string) error
 	RemoveLabel(ctx context.Context, token, name string, number int, label string) error
@@ -174,8 +175,12 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /account/tokens/{id}/revoke", s.auth(s.revokeAPIToken))
 
 	s.mux.Handle("GET /{$}", s.auth(s.home))
+	s.mux.Handle("GET /merge-ready", s.auth(s.mergeReadyAll))
 	s.mux.Handle("POST /workspaces", s.admin(s.createWorkspace))
 	s.mux.Handle("GET /w/{owner}/{repo}", s.auth(s.workspace))
+	s.mux.Handle("GET /w/{owner}/{repo}/merge-ready", s.auth(s.mergeReadyWorkspace))
+	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/merge", s.auth(s.mergePR))
+	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/super-review", s.auth(s.triggerMergeReadySuperReview))
 	s.mux.Handle("GET /w/{owner}/{repo}/charter", s.auth(s.charter))
 	s.mux.Handle("GET /w/{owner}/{repo}/charter/edit", s.auth(s.charterEdit))
 	s.mux.Handle("POST /w/{owner}/{repo}/charter", s.auth(s.charterSave))
@@ -258,6 +263,7 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /admin/users", s.admin(s.users))
 	s.mux.Handle("POST /discord/interactions/{owner}/{repo}", http.HandlerFunc(s.interaction))
 	s.mux.Handle("POST /w/{owner}/{repo}/settings/discord", s.auth(s.setForum))
+	s.mux.Handle("POST /w/{owner}/{repo}/settings/discord/merge-channel", s.auth(s.setMergeChannel))
 	s.mux.Handle("POST /w/{owner}/{repo}/settings/discord/bot", s.auth(s.saveBot))
 	s.mux.Handle("POST /admin/users", s.admin(s.createUser))
 	s.mux.Handle("POST /admin/site-address", s.admin(s.saveSiteAddress))

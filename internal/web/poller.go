@@ -522,6 +522,13 @@ func (pw *pollWS) stopClosedItem(kind string, number int, merged bool) {
 		pw.s.stopWorkflow(r.ID, reason)
 		pw.log(kind, number, r.EventNode, "Stopped: "+reason, r.ID)
 	}
+	if kind == workflow.PR {
+		note := "Closed on GitHub"
+		if merged {
+			note = "Merged on GitHub"
+		}
+		go pw.s.archiveMergeForumPostWithNote(context.Background(), pw.ws, number, note)
+	}
 }
 
 // newReview names the author of a review submitted after a time, other than Autobot's own, or "".

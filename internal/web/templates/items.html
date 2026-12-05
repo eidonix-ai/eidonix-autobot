@@ -3,6 +3,7 @@
 <div class="wf-top">
   <p class="crumbs"><a href="/">Workspaces</a> / <a href="{{.WS.Path}}">{{.WS.Name}}</a> /</p>
   <nav class="tabs">{{range .Tabs}}<a href="{{$.WS.Path}}/items/{{.Kind}}"{{if eq .Kind $.Kind}} class="on" aria-current="page"{{end}}>{{.Label}}</a>{{end}}</nav>
+  <a href="{{.WS.Path}}/merge-ready">Merge ready</a>
   <a href="{{.WS.Path}}/workflow-runs">Runs</a>
 </div>
 {{with .Copying}}<p class="notice">The copy of this repository’s pull requests and issues is still being made ({{.}}). This is what it has so far.</p>{{end}}

@@ -30,6 +30,7 @@ func interactionsPath(ws *store.Workspace) string { return "/discord/interaction
 // in as, and the forums it can see.
 func (s *Server) discordSettings(r *http.Request, ws *store.Workspace, data map[string]any) {
 	data["ForumID"], data["ForumName"] = s.st.DiscordForum(ws.ID)
+	data["MergeChannelID"], data["MergeChannelName"], data["MergeRoleID"] = s.st.DiscordMergeChannel(ws.ID)
 	data["Interactions"] = publicURL(r) + interactionsPath(ws)
 	b, key := s.bot(ws)
 	if b == nil {
@@ -140,6 +141,58 @@ func (s *Server) setForum(w http.ResponseWriter, r *http.Request) {
 	s.settingsPage(w, r, http.StatusBadRequest, ws, map[string]any{"DiscordError": "Choose a forum the bot can see."})
 }
 
+// setMergeChannel sets the low-noise text channel where Ready-to-Merge alerts (with Merge and
+// Deep Super Review action buttons) are posted, plus an optional Discord maintainer role ID.
+// setMergeChannel sets the action-only Forum channel where Ready-to-Merge PR posts (Components V2
+// cards with Squash & Merge and Deep Super Review buttons) are opened and auto-archived on merge.
+func (s *Server) setMergeChannel(w http.ResponseWriter, r *http.Request) {
+	ws, ok := s.openWorkspace(w, r)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PostForm.Get("merge_channel"))
+	roleID := strings.TrimSpace(r.PostForm.Get("merge_role"))
+	if roleID != "" {
+		for _, ch := range roleID {
+			if ch < '0' || ch > '9' {
+				s.settingsPage(w, r, http.StatusBadRequest, ws, map[string]any{"DiscordError": "Maintainer role ID must be a numeric Discord snowflake (or left blank)."})
+				return
+			}
+		}
+	}
+	if id == "" {
+		if err := s.st.SetDiscordMergeChannel(ws, "", "", roleID, me(r)); err != nil {
+			s.fail(w, err)
+			return
+		}
+		http.Redirect(w, r, ws.Path()+"/settings?saved=1#discord", http.StatusSeeOther)
+		return
+	}
+	b, _ := s.bot(ws)
+	if b == nil {
+		http.Error(w, "This workspace has no Discord bot.", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	forums, err := b.Forums(ctx)
+	if err != nil {
+		s.settingsPage(w, r, http.StatusBadGateway, ws, map[string]any{"DiscordError": "Could not ask Discord for its forums: " + err.Error() + "."})
+		return
+	}
+	for _, f := range forums {
+		if f.ID == id {
+			if err := s.st.SetDiscordMergeChannel(ws, f.ID, f.Name, roleID, me(r)); err != nil {
+				s.fail(w, err)
+				return
+			}
+			http.Redirect(w, r, ws.Path()+"/settings?saved=1#discord", http.StatusSeeOther)
+			return
+		}
+	}
+	s.settingsPage(w, r, http.StatusBadRequest, ws, map[string]any{"DiscordError": "Choose a forum channel the bot can see."})
+}
+
 // interaction is what a workspace's bot sends when someone clicks one of its buttons. Each one is
 // checked to be signed by Discord with that workspace's application's public key; anything else
 // is refused.
@@ -161,11 +214,18 @@ func (s *Server) interaction(w http.ResponseWriter, r *http.Request) {
 	}
 	var in struct {
 		Type int `json:"type"`
+		Data struct {
+			CustomID string `json:"custom_id"`
+		} `json:"data"`
 	}
 	json.Unmarshal(body, &in)
 	w.Header().Set("Content-Type", "application/json")
 	if in.Type == 1 { // Discord checking the endpoint
 		io.WriteString(w, `{"type":1}`)
+		return
+	}
+	if strings.HasPrefix(in.Data.CustomID, "mr:") || strings.HasPrefix(in.Data.CustomID, "sr:") {
+		s.mergeReadyClick(w, ws, body)
 		return
 	}
 	s.approvalClick(w, ws, body)

@@ -113,6 +113,13 @@ func (fakeGitHub) CreatePullRequest(_ context.Context, _, name, _, _, _, _ strin
 	return 777, fmt.Sprintf("https://github.com/%s/pull/777", name), nil
 }
 
+func (fakeGitHub) MergePullRequest(_ context.Context, _, _ string, _ int, sha, _ string) (string, error) {
+	if sha != "" {
+		return sha, nil
+	}
+	return "mergedsha1234", nil
+}
+
 func (fakeGitHub) RepoLabels(context.Context, string, string) ([]github.RepoLabel, error) {
 	return []github.RepoLabel{
 		{Name: "bug", Description: "Something is broken"},

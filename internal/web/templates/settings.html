@@ -109,6 +109,17 @@
   </select>
   <button>Save the forum</button>
 </form>
+<form method="post" action="{{.WS.Path}}/settings/discord/merge-channel" class="stack spaced">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label><span class="lbl">Action-only Merge Queue forum <span class="info" tabindex="0" data-tip="Creates a forum post (Components V2 card with author standing, models reviewed, merge risk, Squash &amp; Merge, and Deep Super Review buttons) ONLY when a PR is Ready To Merge. Updates in place on Deep Review and auto-archives + locks the thread on merge.">ⓘ</span></span>
+    <select name="merge_channel" aria-label="Action-only Merge Queue forum">
+      <option value="">Disabled (no merge-ready forum posts)</option>
+      {{range .Forums}}<option value="{{.ID}}"{{if eq .ID $.MergeChannelID}} selected{{end}}>#{{.Name}} · {{.Server}}</option>{{end}}
+    </select></label>
+  <label><span class="lbl">Maintainer Discord role ID (optional) <span class="info" tabindex="0" data-tip="Discord role ID permitted to click Squash &amp; Merge or Deep Super Review on Discord (Discord server admins always have permission).">ⓘ</span></span>
+    <input name="merge_role" value="{{.MergeRoleID}}" placeholder="Optional numeric role ID" autocomplete="off" spellcheck="false" class="code"></label>
+  <div><button class="secondary">Save merge-ready forum</button></div>
+</form>
 {{end}}
 {{if .Bot}}
 <form method="post" action="{{.WS.Path}}/settings/discord/bot" class="row spaced">

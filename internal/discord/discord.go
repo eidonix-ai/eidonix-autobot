@@ -29,6 +29,7 @@ const (
 	maxContent     = 2000 // Discord's limit for a message
 	preview        = 1500 // what a long message shows before its attachment
 	suppressEmbeds = 1 << 2
+	isComponentsV2 = 1 << 15 // Discord Components V2 layout flag (Container, Section, TextDisplay, Separator)
 	typeForum      = 15
 	typeText       = 0
 )
@@ -137,6 +138,15 @@ type Channel struct {
 
 // Forums lists the forum channels of the servers the bot is in, by server then name.
 func (b Bot) Forums(ctx context.Context) ([]Channel, error) {
+	return b.channelsOfType(ctx, typeForum, true)
+}
+
+// TextChannels lists the standard text channels of the servers the bot is in, by server then name.
+func (b Bot) TextChannels(ctx context.Context) ([]Channel, error) {
+	return b.channelsOfType(ctx, typeText, false)
+}
+
+func (b Bot) channelsOfType(ctx context.Context, wantType int, forum bool) ([]Channel, error) {
 	var guilds []struct{ ID, Name string }
 	if err := b.call(ctx, "GET", "/users/@me/guilds", nil, &guilds); err != nil {
 		return nil, err
@@ -151,26 +161,32 @@ func (b Bot) Forums(ctx context.Context) ([]Channel, error) {
 			return nil, err
 		}
 		for _, c := range chans {
-			if c.Type == typeForum {
-				out = append(out, Channel{ID: c.ID, Name: c.Name, Server: g.Name, Forum: true})
+			if c.Type == wantType {
+				out = append(out, Channel{ID: c.ID, Name: c.Name, Server: g.Name, Forum: forum})
 			}
 		}
 	}
 	return out, nil
 }
 
-// Button is a button on a message; its ID comes back in the interaction when someone clicks it.
+// Button is a button on a message; its ID comes back in the interaction when someone clicks it,
+// or, when URL is set, it opens that address directly (Discord Link button, style 5).
 type Button struct {
 	ID, Label string
-	Style     int // 1 blue, 2 grey, 3 green, 4 red
+	URL       string // when set, renders as a Link button (style 5)
+	Style     int    // 1 blue, 2 grey, 3 green, 4 red, 5 link
 	Disabled  bool
 }
 
-// Message is what the bot sends: text, perhaps buttons, perhaps a role to ping.
+// Message is what the bot sends: text, perhaps buttons, perhaps a role to ping, or a structured
+// Components V2 layout tree (Container, Section, TextDisplay, Separator, ActionRow).
 type Message struct {
 	Text    string
 	Buttons []Button
-	Role    string // a role id this message may ping; "" pings no one
+	// Components, when non-empty, sends a Discord Components V2 payload (flags = IS_COMPONENTS_V2)
+	// and omits legacy content/embeds/Buttons.
+	Components []any
+	Role       string // a role id this message may ping; "" pings no one
 	// ReplyTo, when set, sends the message as a reply to that message id in the same channel,
 	// pinging only the replied-to message's author (never @everyone, roles, or text mentions).
 	ReplyTo string
@@ -210,6 +226,22 @@ func (m Message) body(extra map[string]any) any {
 	if m.ReplyTo != "" {
 		allowed["replied_user"] = true
 	}
+	if len(m.Components) > 0 {
+		p := map[string]any{"allowed_mentions": allowed, "flags": isComponentsV2, "components": m.Components}
+		if m.ReplyTo != "" {
+			p["message_reference"] = map[string]any{"message_id": m.ReplyTo, "fail_if_not_exists": false}
+		}
+		for k, v := range extra {
+			p[k] = v
+		}
+		if msg, ok := p["message"].(map[string]any); ok {
+			for _, k := range []string{"allowed_mentions", "flags", "components"} {
+				msg[k] = p[k]
+				delete(p, k)
+			}
+		}
+		return p
+	}
 	p := map[string]any{"allowed_mentions": allowed, "flags": suppressEmbeds}
 	if m.ReplyTo != "" {
 		p["message_reference"] = map[string]any{"message_id": m.ReplyTo, "fail_if_not_exists": false}
@@ -220,7 +252,11 @@ func (m Message) body(extra map[string]any) any {
 	if len(m.Buttons) > 0 {
 		var comps []map[string]any
 		for _, b := range m.Buttons {
-			comps = append(comps, map[string]any{"type": 2, "style": b.Style, "label": b.Label, "custom_id": b.ID, "disabled": b.Disabled})
+			if b.URL != "" {
+				comps = append(comps, map[string]any{"type": 2, "style": 5, "label": b.Label, "url": b.URL, "disabled": b.Disabled})
+			} else {
+				comps = append(comps, map[string]any{"type": 2, "style": b.Style, "label": b.Label, "custom_id": b.ID, "disabled": b.Disabled})
+			}
 		}
 		p["components"] = []map[string]any{{"type": 1, "components": comps}}
 	} else {
@@ -296,6 +332,21 @@ func (b Bot) Send(ctx context.Context, channel string, m Message) (*Posted, erro
 func (b Bot) Reply(ctx context.Context, channel, messageID string, m Message) (*Posted, error) {
 	m.ReplyTo = messageID
 	return b.Send(ctx, channel, m)
+}
+
+// Delete removes messageID from channel.
+func (b Bot) Delete(ctx context.Context, channel, messageID string) error {
+	return b.call(ctx, "DELETE", "/channels/"+channel+"/messages/"+messageID, nil, nil)
+}
+
+// ArchiveThread updates a forum thread's tags (when non-empty), optionally locks it, and archives it
+// so it leaves the active forum post list cleanly.
+func (b Bot) ArchiveThread(ctx context.Context, threadID string, tags []string, locked bool) error {
+	payload := map[string]any{"archived": true, "locked": locked}
+	if len(tags) > 0 {
+		payload["applied_tags"] = tags
+	}
+	return b.call(ctx, "PATCH", "/channels/"+threadID, payload, nil)
 }
 
 // ChatMessage is a message read from a Discord channel, for context around a mention.

@@ -707,3 +707,30 @@ func (c *Client) CreatePullRequest(ctx context.Context, token, name, title, body
 	err := c.send(ctx, http.MethodPost, token, "/repos/"+name+"/pulls", payload, &out)
 	return out.Number, out.HTMLURL, err
 }
+
+// MergePullRequest merges pull request number on owner/repo using method ("squash", "merge", or
+// "rebase"). When sha is non-empty, GitHub atomically refuses with 409 Conflict if the PR head moved.
+func (c *Client) MergePullRequest(ctx context.Context, token, name string, number int, sha, method string) (string, error) {
+	switch method {
+	case "merge", "rebase", "squash":
+	default:
+		method = "squash"
+	}
+	payload := map[string]any{"merge_method": method}
+	if strings.TrimSpace(sha) != "" {
+		payload["sha"] = strings.TrimSpace(sha)
+	}
+	var out struct {
+		SHA     string `json:"sha"`
+		Merged  bool   `json:"merged"`
+		Message string `json:"message"`
+	}
+	err := c.send(ctx, http.MethodPut, token, fmt.Sprintf("/repos/%s/pulls/%d/merge", name, number), payload, &out)
+	if err != nil {
+		return "", err
+	}
+	if !out.Merged && out.Message != "" {
+		return "", fmt.Errorf("GitHub did not merge: %s", out.Message)
+	}
+	return out.SHA, nil
+}

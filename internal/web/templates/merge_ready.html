@@ -1,0 +1,103 @@
+{{define "content"}}
+<div class="wf-top">
+  {{if .WS}}
+  <p class="crumbs"><a href="/">Workspaces</a> / <a href="{{.WS.Path}}">{{.WS.Name}}</a> /</p>
+  <a href="{{.WS.Path}}/items/pr">Pull requests</a>
+  <a href="{{.WS.Path}}/workflow-runs">Runs</a>
+  {{else}}
+  <p class="crumbs"><a href="/">Workspaces</a> /</p>
+  {{end}}
+</div>
+
+<h1>Merge ready{{if .WS}} · {{.WS.Name}}{{end}}</h1>
+<p class="status">
+  <span class="dot {{if gt .FreshReadyCount 0}}on{{else}}off{{end}}"></span>
+  <strong>{{.FreshReadyCount}}</strong> fresh ready to merge
+  {{if gt .ReadyCount .FreshReadyCount}} · <span class="muted">{{sub .ReadyCount .FreshReadyCount}} with newer commits</span>{{end}}
+  {{if gt .ChangesCount 0}} · <span class="muted">{{.ChangesCount}} changes requested</span>{{end}}
+</p>
+
+<form method="get" action="{{.BasePath}}" class="row search items-filter">
+  {{if not .WS}}
+  <select name="ws" aria-label="Workspace">
+    <option value="">All workspaces</option>
+    {{range .Workspaces}}<option value="{{.Name}}"{{if eq .Name $.FilterWS}} selected{{end}}>{{.Name}}</option>{{end}}
+  </select>
+  {{end}}
+  <select name="show" aria-label="Verdict filter">
+    <option value="ready"{{if eq .Show "ready"}} selected{{end}}>Ready to merge ({{.ReadyCount}})</option>
+    <option value="changes"{{if eq .Show "changes"}} selected{{end}}>Changes requested ({{.ChangesCount}})</option>
+    <option value="all"{{if eq .Show "all"}} selected{{end}}>All reviewed open PRs</option>
+  </select>
+  <label class="check"><input type="checkbox" name="fresh" value="1"{{if .FreshOnly}} checked{{end}}> Fresh reviews only</label>
+  <button class="secondary">Filter</button>
+</form>
+
+{{range .Cards}}
+<section class="panel" id="pr-{{.Number}}">
+  <div class="titlebar">
+    <h2>
+      <span class="dot {{if and (eq .Verdict "ready") (not .Stale)}}on{{else if .Stale}}busy{{else}}off{{end}}"></span>
+      {{if not $.WS}}<span class="muted">[{{.RepoShort}}]</span> {{end}}
+      <a href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">#{{.Number}} {{.Title}}</a>
+    </h2>
+    <div class="row">
+      {{if .CanSuperReview}}
+      <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/super-review">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="from" value="{{$.BasePath}}{{if $.FilterWS}}?ws={{$.FilterWS}}{{end}}">
+        <button class="secondary" title="Re-adjudicate existing findings with {{.SuperModelLabel}}">{{if .AlreadySuper}}Re-run {{.SuperModelLabel}}{{else}}Deep {{.SuperModelLabel}} Review{{end}}</button>
+      </form>
+      {{end}}
+      {{if eq .Verdict "ready"}}
+      <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/merge" class="row" data-confirm="Merge {{.WorkspaceName}} #{{.Number}} ({{.Title}}) at commit {{.ShortSHA}}?">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="sha" value="{{.HeadSHA}}">
+        <input type="hidden" name="from" value="{{$.BasePath}}{{if $.FilterWS}}?ws={{$.FilterWS}}{{end}}">
+        <select name="method" aria-label="Merge method">
+          <option value="squash" selected>Squash</option>
+          <option value="merge">Merge</option>
+          <option value="rebase">Rebase</option>
+        </select>
+        <button{{if .Stale}} class="secondary" title="New commits pushed after last review — GitHub will still verify head SHA"{{end}}>Merge PR</button>
+      </form>
+      {{end}}
+    </div>
+  </div>
+
+  <p class="status">
+    <strong>{{.VerdictLabel}}</strong>
+    {{if .Stale}} · <span class="error">New commits since last review</span>{{else if .ShortSHA}} · <span class="muted">reviewed at <code>{{.ShortSHA}}</code></span>{{end}}
+    {{if .MergeRisk}} · Merge risk: <strong>{{.MergeRisk}}</strong>{{if .MergeRiskConfidence}} ({{.MergeRiskConfidence}}){{end}}{{end}}
+    · <code>+{{.Additions}} / -{{.Deletions}}</code>
+    · by <strong>{{.Author}}</strong>{{with .AuthorStanding}} <span class="muted">({{.}})</span>{{end}}
+    {{if not .UpdatedAt.IsZero}} · updated {{tsShort .UpdatedAt}}{{end}}
+  </p>
+
+  <p class="muted">
+    <strong>Reviewed by:</strong> {{if .ModelsSummary}}{{.ModelsSummary}}{{else}}unknown{{end}}
+    {{if .Labels}} · <strong>Labels:</strong> {{join .Labels ", "}}{{end}}
+  </p>
+
+  {{if .Bullets}}
+  <ul>
+    {{range .Bullets}}<li>{{.}}</li>{{end}}
+  </ul>
+  {{end}}
+
+  <p class="row">
+    <a href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">GitHub PR</a>
+    · <a href="{{.CaseURL}}">Case file</a>
+    {{if .RunURL}}· <a href="{{.RunURL}}">Latest run #{{.LatestRunID}}</a>{{end}}
+  </p>
+
+  {{if .FullSummary}}
+  <details><summary>Full review summary</summary><pre>{{.FullSummary}}</pre></details>
+  {{end}}
+</section>
+{{else}}
+<section class="panel">
+  <p class="muted">No open pull requests match this filter.</p>
+</section>
+{{end}}
+{{end}}

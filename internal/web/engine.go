@@ -796,6 +796,9 @@ func (s *Server) drive(rs *runState) {
 	if err := s.st.FinishWorkflowRun(rs.run.ID, status); err != nil {
 		log.Printf("workflow run %d: %v", rs.run.ID, err)
 	}
+	if status == "done" {
+		s.notifyMergeReady(rs.ctx, rs)
+	}
 }
 
 // source is a finished step linked into another, as the step after it sees it: one whose link fired,
