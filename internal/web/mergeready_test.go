@@ -1417,7 +1417,7 @@ func TestMergeReadyDiscordTextChannelFlow(t *testing.T) {
 	for _, want := range []string{
 		"### [r #41: Fix rename fallback on mergerfs](https://github.com/o/r/pull/41)",
 		"👤 **jcartu** · Contributor",
-		"**Discord:** @jcartu_dc",
+		"· @jcartu_dc",
 	} {
 		if !strings.Contains(string(rawMsg41), want) {
 			t.Fatalf("Discord card missing %q: %s", want, rawMsg41)

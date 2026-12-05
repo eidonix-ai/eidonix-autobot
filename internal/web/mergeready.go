@@ -2791,19 +2791,19 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 
 	// Deduplicate by (head_sha | final_model | mode) while an active post exists so state transitions
 	// (e.g. Needs Rebase -> Needs CI -> Ready to Merge) update the card & thread title cleanly in place.
-	modeTag := "ready_ok_v13"
+	modeTag := "ready_ok_v14"
 	titlePrefix := "🟢 [Merge] "
 	switch {
 	case hasConflict:
-		modeTag = "needs_rebase_v13"
+		modeTag = "needs_rebase_v14"
 		titlePrefix = "🔴 [Rebase] "
 	case awaitingCI:
-		modeTag = "needs_ci_v13"
+		modeTag = "needs_ci_v14"
 		titlePrefix = "🟡 [Approve CI] "
 	case ciFailed:
-		modeTag = "ready_ci_fail_v13"
+		modeTag = "ready_ci_fail_v14"
 	case gate == nil:
-		modeTag = "ready_unknown_v13"
+		modeTag = "ready_unknown_v14"
 	}
 	dedupeKey := card.HeadSHA + "|" + card.FinalModel + "|" + modeTag
 	if dedupeKey == "||"+modeTag {
@@ -3250,14 +3250,14 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 			if hist := conciseAuthorHistory(card.AuthorHistory, card.AuthorStanding); hist != "" {
 				authorParts = append(authorParts, hist)
 			}
+			if card.AuthorDiscordID != "" {
+				// Native clickable Discord mention pill (opens profile + DM box on click, zero ping
+				// because allowed_mentions.parse is always empty).
+				authorParts = append(authorParts, fmt.Sprintf("<@%s>", card.AuthorDiscordID))
+			} else if card.AuthorDiscord != "" {
+				authorParts = append(authorParts, "@"+card.AuthorDiscord)
+			}
 			headerLines = append(headerLines, strings.Join(authorParts, " · "))
-		}
-		if card.AuthorDiscordID != "" {
-			// Native clickable Discord mention pill (opens profile + DM box on click, zero ping
-			// because allowed_mentions.parse is always empty).
-			headerLines = append(headerLines, fmt.Sprintf("**Discord:** <@%s>", card.AuthorDiscordID))
-		} else if card.AuthorDiscord != "" {
-			headerLines = append(headerLines, fmt.Sprintf("**Discord:** @%s", card.AuthorDiscord))
 		}
 		if card.MergeRiskLabel != "" {
 			riskDot := "🟢"
