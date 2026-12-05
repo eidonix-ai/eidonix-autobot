@@ -1191,6 +1191,81 @@ func TestModelOverrideCanvasFormSave(t *testing.T) {
 	}
 }
 
+func TestReviewCreditBadgeAndFootnote(t *testing.T) {
+	if got := shieldsEscape("gemini-4-neon"); got != "gemini--4--neon" {
+		t.Fatalf("shieldsEscape(gemini-4-neon) = %q", got)
+	}
+	if got := shieldsEscape("org/my_model v2"); got != "org%2Fmy__model_v2" {
+		t.Fatalf("shieldsEscape(org/my_model v2) = %q", got)
+	}
+
+	e := newEnv(t)
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	g := workflow.Graph{
+		Defaults: workflow.ModelDefaults{
+			Agent: workflow.ModelRef{Provider: 1, Model: "deepseek-4.1-flash-1017"},
+			Super: workflow.ModelRef{Provider: 1, Model: "gemini-4-neon"},
+		},
+		Nodes: []workflow.Node{
+			{ID: "ov", Type: workflow.ModelOverride, Name: "Use Super", Settings: mustJSON(workflow.ModelOverrideSettings{ModelTier: "super"})},
+			{ID: "fin", Type: workflow.Agent, Name: "Final review", Settings: mustJSON(workflow.AgentSettings{
+				Persona: "custom", Instruction: "Review", Goal: "Done", OutputTo: "final_review", MaxTurns: 2, MaxMinutes: 2, Closing: workflow.ClosingNone, Rerun: "fresh",
+			})},
+			{ID: "fmt", Type: workflow.Agent, Name: "Post summary", Settings: mustJSON(workflow.AgentSettings{
+				Persona: "custom", Instruction: "Format", Goal: "Done", OutputTo: "post_summary", NoTools: true, MaxTurns: 1, MaxMinutes: 1, Closing: workflow.ClosingNone, Rerun: "fresh",
+			})},
+			{ID: "post", Type: workflow.Post, Name: "Post Review", Settings: mustJSON(workflow.PostSettings{
+				GitHub: true, Message: "## Autobot Review\n{post_summary}\n\n{run:review_credit}",
+			})},
+		},
+		Links: []workflow.Link{
+			{From: "ov", Out: "out", To: "fin", In: "in"},
+			{From: "fin", Out: "out", To: "fmt", In: "in"},
+			{From: "fmt", Out: "out", To: "post", In: "in"},
+		},
+	}
+	rawGraph, _ := json.Marshal(g)
+
+	// Case 1: Standard model review (override skipped) -> muted <sub>Reviewed by `deepseek-4.1-flash-1017`</sub>.
+	runStd, err := e.st.StartWorkflowRun(store.WorkflowRun{
+		WorkspaceID: ws.ID, Kind: workflow.PR, EventNode: "ev", Item: 70, Graph: string(rawGraph),
+	}, []string{"ov", "fin", "fmt", "post"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = e.st.SetWorkflowStep(runStd, store.WorkflowStep{NodeID: "ov", Status: "skipped"})
+	_ = e.st.SetWorkflowStep(runStd, store.WorkflowStep{NodeID: "fin", Status: "done"})
+	_ = e.st.SetWorkflowStep(runStd, store.WorkflowStep{NodeID: "fmt", Status: "done"})
+	valsStd := map[string]string{"final_review.model": "deepseek-4.1-flash-1017", "post_summary.model": "deepseek-4.1-flash-1017"}
+	e.ui.fillReviewCreditTag(&runState{ws: ws, run: &store.WorkflowRun{ID: runStd, Kind: workflow.PR}, g: g}, g.Nodes[3], "{run:review_credit}", valsStd)
+	wantStd := "<sub>Reviewed by `deepseek-4.1-flash-1017`</sub>"
+	if valsStd["run:review_credit"] != wantStd {
+		t.Fatalf("standard review_credit = %q, want %q", valsStd["run:review_credit"], wantStd)
+	}
+
+	// Case 2: Frontier review (routed via ModelOverride: super -> gemini-4-neon, even though Post summary formatter ran on deepseek!)
+	runFront, err := e.st.StartWorkflowRun(store.WorkflowRun{
+		WorkspaceID: ws.ID, Kind: workflow.PR, EventNode: "ev", Item: 71, Graph: string(rawGraph),
+	}, []string{"ov", "fin", "fmt", "post"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = e.st.SetWorkflowStep(runFront, store.WorkflowStep{NodeID: "ov", Status: "done"})
+	_ = e.st.SetWorkflowStep(runFront, store.WorkflowStep{NodeID: "fin", Status: "done"})
+	_ = e.st.SetWorkflowStep(runFront, store.WorkflowStep{NodeID: "fmt", Status: "done"})
+	valsFront := map[string]string{"final_review.model": "gemini-4-neon", "post_summary.model": "deepseek-4.1-flash-1017"}
+	e.ui.fillReviewCreditTag(&runState{ws: ws, run: &store.WorkflowRun{ID: runFront, Kind: workflow.PR}, g: g}, g.Nodes[3], "{run:review_credit}", valsFront)
+	wantFront := "![Frontier Review: gemini-4-neon](https://img.shields.io/badge/Frontier_Review-gemini--4--neon-16a34a?style=flat-square)"
+	if valsFront["run:review_credit"] != wantFront {
+		t.Fatalf("frontier review_credit = %q, want %q", valsFront["run:review_credit"], wantFront)
+	}
+}
+
 func waitRunDone(t *testing.T, st *store.Store, id int64) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)

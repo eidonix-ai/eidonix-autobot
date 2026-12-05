@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -283,6 +284,113 @@ func (s *Server) fillSuperReviewTags(rs *runState, n workflow.Node, msg string, 
 		"> **Want a frontier second opinion?** %s can comment `%s super` (or `%s:super`) to run a one-time SuperAgent Review%s (~3–4 min; re-adjudicates existing findings without re-running discovery).",
 		whoCap, handle, handle, onCommit,
 	)
+}
+
+// shieldsEscape escapes a label/message segment for shields.io static badge URLs:
+// '-' -> '--', '_' -> '__', ' ' -> '_', followed by URL path escaping.
+func shieldsEscape(s string) string {
+	s = strings.ReplaceAll(s, "-", "--")
+	s = strings.ReplaceAll(s, "_", "__")
+	s = strings.ReplaceAll(s, " ", "_")
+	return url.PathEscape(s)
+}
+
+// fillReviewCreditTag populates {run:review_credit} for a Post block by tracing upstream to the
+// adjudicating review Agent that actually ran on this branch:
+//   - Frontier / Super Agent review -> green flat-square shields.io badge naming the model
+//   - Standard review               -> muted <sub>Reviewed by `model`</sub> footnote
+func (s *Server) fillReviewCreditTag(rs *runState, n workflow.Node, msg string, values map[string]string) {
+	if !strings.Contains(msg, "{run:review_credit}") {
+		return
+	}
+	values["run:review_credit"] = ""
+	if rs == nil || rs.run == nil {
+		return
+	}
+	steps, err := s.st.WorkflowSteps(rs.run.ID)
+	if err != nil {
+		return
+	}
+	byID := map[string]workflow.Node{}
+	superModel := rs.g.Defaults.Super.Model
+	for _, node := range rs.g.Nodes {
+		byID[node.ID] = node
+		if superModel == "" && node.Type == workflow.PRSuperReview {
+			if ev, eerr := workflow.EventSettingsOf(node); eerr == nil {
+				if ref := ev.EffectiveSuperModel(rs.g.Defaults); ref.Set() {
+					superModel = ref.Model
+				}
+			}
+		}
+	}
+	incoming := map[string][]string{}
+	for _, lk := range rs.g.Links {
+		incoming[lk.To] = append(incoming[lk.To], lk.From)
+	}
+	visited := map[string]bool{n.ID: true}
+	queue := append([]string(nil), incoming[n.ID]...)
+	for len(queue) > 0 {
+		curID := queue[0]
+		queue = queue[1:]
+		if visited[curID] {
+			continue
+		}
+		visited[curID] = true
+		st, ok := steps[curID]
+		if !ok || st.Status != "done" {
+			continue
+		}
+		cur, ok := byID[curID]
+		if !ok {
+			continue
+		}
+		if cur.Type == workflow.Agent {
+			a, aerr := s.agentSettings(cur, rs.run.Kind)
+			if aerr != nil {
+				continue
+			}
+			// Walk past no-tool formatters (e.g. Post summary / Re-review summary) to the actual reviewer.
+			if a.EffectiveNoTools() {
+				queue = append(queue, incoming[curID]...)
+				continue
+			}
+			model := ""
+			if a.OutputTo != "" {
+				model = strings.TrimSpace(values[a.OutputTo+".model"])
+			}
+			if model == "" && st.AgentRun > 0 {
+				if ar, rerr := s.st.AgentRun(st.AgentRun); rerr == nil && ar != nil {
+					model = strings.TrimSpace(ar.Model)
+				}
+			}
+			if model == "" {
+				return
+			}
+			isFrontier := isSuperReviewRun(rs.run.TriggerData) || a.ModelTier == "super"
+			if !isFrontier {
+				if overRef, overTier, overridden := s.effectiveModelOverride(rs, steps, cur.ID); overridden {
+					if overTier == "super" || (superModel != "" && strings.EqualFold(overRef.Model, superModel)) {
+						isFrontier = true
+					}
+				}
+			}
+			if !isFrontier && superModel != "" && strings.EqualFold(model, superModel) {
+				isFrontier = true
+			}
+			if isFrontier {
+				values["run:review_credit"] = fmt.Sprintf(
+					"![Frontier Review: %s](https://img.shields.io/badge/Frontier_Review-%s-16a34a?style=flat-square)",
+					model, shieldsEscape(model),
+				)
+			} else {
+				values["run:review_credit"] = fmt.Sprintf("<sub>Reviewed by `%s`</sub>", model)
+			}
+			return
+		}
+		if cur.Type == workflow.Junction || cur.Type == workflow.ModelOverride {
+			queue = append(queue, incoming[curID]...)
+		}
+	}
 }
 
 var (

@@ -1203,6 +1203,7 @@ func (s *Server) runStep(rs *runState, n workflow.Node, sources []source, tags, 
 			return stepOutcome{err: err}
 		}
 		s.fillSuperReviewTags(rs, n, p.Message, values)
+		s.fillReviewCreditTag(rs, n, p.Message, values)
 		return s.postStep(ctx, rs, n, p, strings.TrimSpace(workflow.Render(p.Message, values)))
 	case workflow.Condition:
 		c, err := workflow.SettingsOf(n, workflow.DefaultCondition())
