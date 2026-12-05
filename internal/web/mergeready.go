@@ -101,6 +101,7 @@ type mergeCard struct {
 	CanSuperReview      bool
 	AlreadySuper        bool
 	CanSendToTest       bool
+	TestHardwareHint    string
 	PurposePlain        string // 2-line plain-English purpose of the PR
 	AssessmentLine      string // e.g. "gemini-4-neon reviewed, ready to merge"
 	HasTests            bool
@@ -514,24 +515,59 @@ func summarizeTouches(files []store.ItemFile) []string {
 	return out
 }
 
-// workspaceTestNode returns the workflow's Test Engineer (or test) node ID if configured on ws.
-func (s *Server) workspaceTestNode(ws *store.Workspace) (string, workflow.Graph) {
+// workspaceTestNode returns the workflow's Test Engineer (or TestRun) node and its online
+// suitable hardware names if configured on ws. Returns "" for nodeID if no test step exists, or
+// empty machines slice if no suitable hardware is currently online & healthy.
+func (s *Server) workspaceTestNode(ws *store.Workspace) (nodeID string, g workflow.Graph, onlineMachines []string) {
 	_, g, err := s.loadWorkflow(ws, workflow.PR)
 	if err != nil {
-		return "", workflow.Graph{}
+		return "", workflow.Graph{}, nil
 	}
-	for _, n := range g.Nodes {
-		low := strings.ToLower(workflow.DisplayName(n))
+	var target *workflow.Node
+	for i := range g.Nodes {
+		n := &g.Nodes[i]
+		low := strings.ToLower(workflow.DisplayName(*n))
 		if n.Type == workflow.Agent && strings.Contains(low, "test engineer") {
-			return n.ID, g
+			target = n
+			break
 		}
 	}
-	for _, n := range g.Nodes {
-		if n.Type == workflow.TestRun {
-			return n.ID, g
+	if target == nil {
+		for i := range g.Nodes {
+			if g.Nodes[i].Type == workflow.TestRun {
+				target = &g.Nodes[i]
+				break
+			}
 		}
 	}
-	return "", g
+	if target == nil {
+		return "", g, nil
+	}
+	views, err := s.machineViews(ws)
+	if err != nil || len(views) == 0 {
+		return target.ID, g, nil
+	}
+	var allowed []int64
+	switch target.Type {
+	case workflow.Agent:
+		if a, err := s.agentSettings(*target, workflow.PR); err == nil {
+			allowed = a.Machines
+		}
+	case workflow.TestRun:
+		if ts, err := workflow.SettingsOf(*target, workflow.DefaultTestRun()); err == nil && ts.Machine > 0 {
+			allowed = []int64{ts.Machine}
+		}
+	}
+	for _, mv := range views {
+		if !mv.Enabled || !mv.Online || mv.Live.Problem != "" {
+			continue
+		}
+		if len(allowed) > 0 && !slices.Contains(allowed, mv.ID) {
+			continue
+		}
+		onlineMachines = append(onlineMachines, mv.Name)
+	}
+	return target.ID, g, onlineMachines
 }
 
 // renderMarkdownSafe converts Markdown (including GitHub-style <details><summary> blocks used in
@@ -895,7 +931,7 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		valURL = fmt.Sprintf("%s/cases/%d/value-proposition", ws.Path(), it.Number)
 	}
 
-	testNodeID, _ := s.workspaceTestNode(ws)
+	testNodeID, _, onlineMachines := s.workspaceTestNode(ws)
 
 	card := mergeCard{
 		WorkspaceID:         it.WorkspaceID,
@@ -936,7 +972,8 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		FinalModel:          it.FinalModel,
 		ModelsSummary:       modelsSummary,
 		ModelChips:          modelChips,
-		CanSendToTest:       testNodeID != "" && it.LatestRunID > 0,
+		CanSendToTest:       testNodeID != "" && len(onlineMachines) > 0 && it.LatestRunID > 0,
+		TestHardwareHint:    strings.Join(onlineMachines, ", "),
 		PurposePlain:        plainPurpose(motivationMD, recMD),
 		AssessmentLine:      assessment,
 		HasTests:            hasTests,
@@ -1448,9 +1485,13 @@ func (s *Server) sendPRToTesting(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Redirect(w, r, back+sep+"error="+url.QueryEscape(msg), http.StatusSeeOther)
 	}
-	testNodeID, curG := s.workspaceTestNode(ws)
+	testNodeID, curG, onlineMachines := s.workspaceTestNode(ws)
 	if testNodeID == "" {
 		redirectErr("No Test Engineer step is configured on this workspace's PR workflow.")
+		return
+	}
+	if len(onlineMachines) == 0 {
+		redirectErr("No suitable testing hardware is currently online for this workspace.")
 		return
 	}
 	it, err := s.st.MergeReadyPR(ws.ID, num)

@@ -394,7 +394,6 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 		"All 14 FP8 unit tests passed on B200.",
 		"Frontier Review (gemini-4-neon)",
 		"Request Re-Work",
-		"Send to Testing",
 		"/w/o/r/cases/11/value-proposition",
 		"Walkthrough",
 		"<code>kv.cu:42</code>",
@@ -402,6 +401,10 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("GET /merge-ready missing %q", want)
 		}
+	}
+	// No test hardware is online in this workspace, so "Send to Testing" MUST NOT appear!
+	if strings.Contains(body, "Send to Testing") {
+		t.Errorf("GET /merge-ready should hide Send to Testing when no suitable online hardware is present")
 	}
 	// Raw HTML <details> or raw markdown headings must NOT leak into rendered scorecard!
 	if strings.Contains(body, "&lt;details&gt;") || strings.Contains(body, "### Recommendation:") {

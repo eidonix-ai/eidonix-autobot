@@ -325,11 +325,13 @@
       </form>
       {{end}}
 
+      {{if .CanSendToTest}}
       <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/test" style="margin:0">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="from" value="{{$.BasePath}}">
-        <button class="secondary"{{if not .CanSendToTest}} disabled title="No Test Engineer step configured on this workspace's PR workflow"{{else}} title="Dispatch this PR to the Test Engineer workflow step"{{end}}>Send to Testing</button>
+        <button class="secondary" title="Dispatch to Test Engineer (online hardware: {{.TestHardwareHint}})">Send to Testing</button>
       </form>
+      {{end}}
     </div>
 
     <div class="sc-action-group">
