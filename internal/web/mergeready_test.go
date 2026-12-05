@@ -325,6 +325,13 @@ func startMockMergeDiscord(t *testing.T) *mockMergeDiscord {
 			n := m.nextThreadNum
 			m.mu.Unlock()
 			fmt.Fprintf(w, `{"id":"th-mr-%d","message":{"id":"msg-mr-%d"}}`, n, n)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages/bulk-delete"):
+			if forbidDel {
+				w.WriteHeader(http.StatusForbidden)
+				io.WriteString(w, `{"message":"Missing Permissions"}`)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages"):
 			m.mu.Lock()
 			m.nextMsgNum++
@@ -1717,14 +1724,16 @@ func TestConflictHerderNudgeAndAutoCloseAndChatPurge(t *testing.T) {
 	if code != http.StatusSeeOther || !strings.Contains(loc, "Purged+2+non-bot+message") {
 		t.Fatalf("expected 303 purging 2 human messages, got %d %q", code, loc)
 	}
-	var purgedNow []string
+	bulkPurged := false
 	for _, r := range md.snapshot()[beforeNowPurge:] {
-		if r.Method == http.MethodDelete && strings.HasPrefix(r.Path, "/channels/t1/messages/") {
-			purgedNow = append(purgedNow, strings.TrimPrefix(r.Path, "/channels/t1/messages/"))
+		if r.Method == http.MethodPost && r.Path == "/channels/t1/messages/bulk-delete" &&
+			strings.Contains(r.Raw, `"h-old"`) && strings.Contains(r.Raw, `"h-new"`) &&
+			!strings.Contains(r.Raw, `"h-pin"`) && !strings.Contains(r.Raw, `"b-old"`) {
+			bulkPurged = true
 		}
 	}
-	if strings.Join(purgedNow, ",") != "h-old,h-new" {
-		t.Fatalf("expected immediate purge to delete h-old,h-new only (preserving h-pin and b-old), got %v", purgedNow)
+	if !bulkPurged {
+		t.Fatalf("expected immediate purge to use single bulk-delete for [h-old,h-new] (preserving h-pin and b-old); reqs=%+v", md.snapshot()[beforeNowPurge:])
 	}
 
 	// Verify startSuperReviewForPR locates older "code review summary" runs that predated PRSuperReview (e.g. PR #461 run #26).

@@ -3384,7 +3384,7 @@ func (s *Server) syncMergeChannelDiscord(w http.ResponseWriter, r *http.Request)
 			http.Redirect(w, r, ws.Path()+"/settings?discord_error="+url.QueryEscape("No Discord bot or merge channel is configured.")+"#discord", http.StatusSeeOther)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 24*time.Second)
 		defer cancel()
 		deleted, err := b.PurgeHumanMessagesOlderThan(ctx, forumID, 0, s.clockNow())
 		if err != nil {
@@ -3397,7 +3397,7 @@ func (s *Server) syncMergeChannelDiscord(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	emptyFirst := r.PostForm.Get("empty") == "1"
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(r.Context(), 24*time.Second)
 	defer cancel()
 	res, err := s.syncMergeQueueForWorkspace(ctx, ws, emptyFirst)
 	if err != nil {

@@ -620,9 +620,20 @@ func (b Bot) SendDM(ctx context.Context, userID string, m Message) (*Posted, err
 	return b.Send(ctx, dm.ID, m)
 }
 
+// BulkDelete removes 2..100 recent (<14 day old) messages in a single Discord API call, avoiding
+// per-message DELETE rate limits.
+func (b Bot) BulkDelete(ctx context.Context, channelID string, ids []string) error {
+	if len(ids) < 2 {
+		return errors.New("bulk delete requires at least 2 message IDs")
+	}
+	return b.call(ctx, "POST", "/channels/"+channelID+"/messages/bulk-delete", map[string]any{"messages": ids}, nil)
+}
+
 // PurgeHumanMessagesOlderThan deletes non-bot, non-pinned messages in channelID whose timestamp is
 // older than maxAge relative to now (defaulting to time.Now()). Passing maxAge <= 0 deletes all
 // non-bot, non-pinned messages immediately. Bot cards and pinned notes are never touched.
+// Uses Discord's single-call bulk-delete endpoint for recent (<13 day) messages so purging 20-100
+// chat messages completes in ~100ms instead of hitting per-message DELETE rate limits.
 func (b Bot) PurgeHumanMessagesOlderThan(ctx context.Context, channelID string, maxAge time.Duration, now time.Time) (int, error) {
 	if channelID == "" {
 		return 0, nil
@@ -642,18 +653,41 @@ func (b Bot) PurgeHumanMessagesOlderThan(ctx context.Context, channelID string, 
 		return 0, err
 	}
 	cutoff := now.Add(-maxAge)
-	deleted := 0
+	bulkCutoff := now.Add(-13 * 24 * time.Hour) // Discord bulk-delete rejects messages >= 14 days old
+	var bulkIDs, singleIDs []string
 	for _, m := range msgs {
-		if ctx.Err() != nil {
-			return deleted, ctx.Err()
-		}
 		if m.ID == "" || m.Author.Bot || m.Pinned {
 			continue
 		}
 		if maxAge > 0 && (m.Timestamp.IsZero() || m.Timestamp.After(cutoff)) {
 			continue
 		}
-		if derr := b.Delete(ctx, channelID, m.ID); derr != nil {
+		if !m.Timestamp.IsZero() && m.Timestamp.After(bulkCutoff) {
+			bulkIDs = append(bulkIDs, m.ID)
+		} else {
+			singleIDs = append(singleIDs, m.ID)
+		}
+	}
+	deleted := 0
+	if len(bulkIDs) >= 2 {
+		if berr := b.BulkDelete(ctx, channelID, bulkIDs); berr == nil {
+			deleted += len(bulkIDs)
+		} else {
+			var de *Error
+			if errors.As(berr, &de) && de.Status == http.StatusForbidden {
+				return deleted, berr
+			}
+			// Fallback to individual deletes if bulk-delete isn't supported or rejects an edge case.
+			singleIDs = append(bulkIDs, singleIDs...)
+		}
+	} else if len(bulkIDs) == 1 {
+		singleIDs = append(bulkIDs, singleIDs...)
+	}
+	for _, id := range singleIDs {
+		if ctx.Err() != nil {
+			return deleted, ctx.Err()
+		}
+		if derr := b.Delete(ctx, channelID, id); derr != nil {
 			var de *Error
 			if errors.As(derr, &de) && de.Status == http.StatusForbidden {
 				return deleted, derr
