@@ -378,6 +378,8 @@ type PullRequest struct {
 	Additions, Deletions int    // changed lines
 	Mergeable            *bool  // nil while GitHub is still computing mergeability
 	MergeableState       string // "clean", "dirty" (conflicts), "blocked", "unstable", "behind", "unknown"
+	MaintainerCanModify  bool   // true when author allows edits by maintainers (or same-repo branch)
+	CanPush              bool   // true when the authenticated token has push permission on base.repo
 }
 
 // PullRequest reads pull request number of owner/repo.
@@ -402,12 +404,18 @@ func (c *Client) PullRequest(ctx context.Context, token, name string, number int
 			SHA string `json:"sha"`
 		} `json:"head"`
 		Base struct {
-			Ref string `json:"ref"`
+			Ref  string `json:"ref"`
+			Repo struct {
+				Permissions struct {
+					Push bool `json:"push"`
+				} `json:"permissions"`
+			} `json:"repo"`
 		} `json:"base"`
-		Additions      int    `json:"additions"`
-		Deletions      int    `json:"deletions"`
-		Mergeable      *bool  `json:"mergeable"`
-		MergeableState string `json:"mergeable_state"`
+		Additions           int    `json:"additions"`
+		Deletions           int    `json:"deletions"`
+		Mergeable           *bool  `json:"mergeable"`
+		MergeableState      string `json:"mergeable_state"`
+		MaintainerCanModify bool   `json:"maintainer_can_modify"`
 	}
 	if _, err := c.get(ctx, token, fmt.Sprintf("/repos/%s/pulls/%d", name, number), &pr); err != nil {
 		if errors.Is(err, ErrNoRepo) {
@@ -417,7 +425,8 @@ func (c *Client) PullRequest(ctx context.Context, token, name string, number int
 	}
 	return &PullRequest{Number: pr.Number, URL: pr.HTMLURL, Title: pr.Title, Body: pr.Body, Author: pr.User.Login,
 		Draft: pr.Draft, State: pr.State, Merged: pr.Merged || pr.MergedAt != nil, Association: pr.Association, Labels: names(pr.Labels), HeadSHA: pr.Head.SHA, Base: pr.Base.Ref,
-		Additions: pr.Additions, Deletions: pr.Deletions, Mergeable: pr.Mergeable, MergeableState: pr.MergeableState}, nil
+		Additions: pr.Additions, Deletions: pr.Deletions, Mergeable: pr.Mergeable, MergeableState: pr.MergeableState,
+		MaintainerCanModify: pr.MaintainerCanModify, CanPush: pr.Base.Repo.Permissions.Push}, nil
 }
 
 func names(labels []struct {

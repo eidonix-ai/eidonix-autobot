@@ -134,9 +134,9 @@ func (c *prGateCache) finishRefresh(key string, g *github.PRGate) {
 	}
 }
 
-func evaluatePRGate(g *github.PRGate, prURL string) (blocked, awaitingCI, ciFailed bool, ciURL string, pills []gatePill) {
+func evaluatePRGate(g *github.PRGate, prURL string) (blocked, awaitingCI, ciFailed, hasConflict bool, ciURL string, pills []gatePill) {
 	if g == nil {
-		return false, false, false, "", nil
+		return false, false, false, false, "", nil
 	}
 	mergeURL := prURL + "#partial-pull-merging"
 	checksURL := prURL + "/checks"
@@ -144,7 +144,7 @@ func evaluatePRGate(g *github.PRGate, prURL string) (blocked, awaitingCI, ciFail
 	if ciURL == "" {
 		ciURL = checksURL
 	}
-	hasConflict := g.MergeableState == "dirty" || (g.Mergeable != nil && !*g.Mergeable && g.MergeableState != "blocked" && g.MergeableState != "unstable")
+	hasConflict = g.MergeableState == "dirty" || (g.Mergeable != nil && !*g.Mergeable && g.MergeableState != "blocked" && g.MergeableState != "unstable")
 	if hasConflict {
 		blocked = true
 		pills = append(pills, gatePill{Label: "✗ Merge conflicts", Tone: "bad", URL: mergeURL})
@@ -192,7 +192,7 @@ func evaluatePRGate(g *github.PRGate, prURL string) (blocked, awaitingCI, ciFail
 			pills = append(pills, gatePill{Label: "CI: none", Tone: "muted"})
 		}
 	}
-	return blocked, awaitingCI, ciFailed, ciURL, pills
+	return blocked, awaitingCI, ciFailed, hasConflict, ciURL, pills
 }
 
 // fetchPRGates returns live GitHub CI & merge-conflict status for candidate Ready-to-Merge PRs
@@ -397,6 +397,10 @@ type mergeCard struct {
 	GitHubBlocked       bool
 	CIAwaitingApproval  bool
 	CIFailed            bool
+	HasConflicts        bool
+	MaintainerCanModify bool
+	CanPush             bool
+	RebaseRequested     bool
 	CIURL               string
 	GitHubGatePills     []gatePill
 	PurposePlain        string // 2-line plain-English purpose of the PR
@@ -1535,12 +1539,15 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 	repoTotals := map[string]int{}
 	labelCounts := map[string]int{}
 	type matchedItem struct {
-		it         store.MergeReadyItem
-		blocked    bool
-		awaitingCI bool
-		ciFailed   bool
-		ciURL      string
-		pills      []gatePill
+		it          store.MergeReadyItem
+		blocked     bool
+		awaitingCI  bool
+		ciFailed    bool
+		hasConflict bool
+		maintModify bool
+		canPush     bool
+		ciURL       string
+		pills       []gatePill
 	}
 	var matched []matchedItem
 
@@ -1554,7 +1561,12 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
 		gateKey := fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)
 		prURL := fmt.Sprintf("https://github.com/%s/pull/%d", it.WorkspaceName, it.Number)
-		ghBlocked, awaitingCI, ciFailed, ciURL, ghPills := evaluatePRGate(gatesByKey[gateKey], prURL)
+		gate := gatesByKey[gateKey]
+		ghBlocked, awaitingCI, ciFailed, hasConflict, ciURL, ghPills := evaluatePRGate(gate, prURL)
+		maintModify, canPush := false, false
+		if gate != nil {
+			maintModify, canPush = gate.MaintainerCanModify, gate.CanPush
+		}
 
 		if matchesStatus(verdict, stale, ghBlocked, awaitingCI, show) && hasLabel(it.Labels, filterLabel) {
 			repoCounts[it.WorkspaceName]++
@@ -1585,7 +1597,11 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		if !hasLabel(it.Labels, filterLabel) {
 			continue
 		}
-		matched = append(matched, matchedItem{it: it, blocked: ghBlocked, awaitingCI: awaitingCI, ciFailed: ciFailed, ciURL: ciURL, pills: ghPills})
+		matched = append(matched, matchedItem{
+			it: it, blocked: ghBlocked, awaitingCI: awaitingCI, ciFailed: ciFailed,
+			hasConflict: hasConflict, maintModify: maintModify, canPush: canPush,
+			ciURL: ciURL, pills: ghPills,
+		})
 	}
 
 	// Phase 2: enrich & render Markdown ONLY for the PRs actually displayed on this page.
@@ -1599,8 +1615,15 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		card.GitHubBlocked = m.blocked
 		card.CIAwaitingApproval = m.awaitingCI
 		card.CIFailed = m.ciFailed
+		card.HasConflicts = m.hasConflict
+		card.MaintainerCanModify = m.maintModify
+		card.CanPush = m.canPush
+		card.RebaseRequested = it.RebaseRequestedSHA != "" && (it.HeadSHA == "" || strings.EqualFold(it.RebaseRequestedSHA, it.HeadSHA))
 		card.CIURL = m.ciURL
 		card.GitHubGatePills = m.pills
+		if card.HasConflicts && card.RebaseRequested {
+			card.GitHubGatePills = append(card.GitHubGatePills, gatePill{Label: "Rebase requested", Tone: "warn"})
+		}
 		if single == nil {
 			nextWS := card.WorkspaceName
 			if strings.EqualFold(filterWS, card.WorkspaceName) {
@@ -2049,6 +2072,64 @@ func (s *Server) requestReworkPR(w http.ResponseWriter, r *http.Request) {
 	_ = s.st.SetCaseValue(it.CaseUUID, "rework_request", body, "rework")
 	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("requested re-work on pull request #%d (Autobot drafted via %s)", num, modelUsed))
 	redirectWith("notice", fmt.Sprintf("Autobot drafted and posted the re-work request on %s #%d.", ws.Name, num))
+}
+
+// askAuthorToRebase posts a crisp, 1-click Autobot comment asking the PR author to rebase onto the
+// base branch to resolve merge conflicts, and records the head_sha so the dashboard reflects the
+// "Rebase requested" status badge without duplicate pings.
+func (s *Server) askAuthorToRebase(w http.ResponseWriter, r *http.Request) {
+	ws, ok := s.openWorkspace(w, r)
+	if !ok {
+		return
+	}
+	num, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil || num <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	back := strings.TrimSpace(r.PostForm.Get("from"))
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = ws.Path() + "/merge-ready"
+	}
+	redirectWith := func(key, msg string) {
+		sep := "?"
+		if strings.Contains(back, "?") {
+			sep = "&"
+		}
+		http.Redirect(w, r, back+sep+key+"="+url.QueryEscape(msg), http.StatusSeeOther)
+	}
+	token, err := s.token(ws)
+	if err != nil || token == "" {
+		redirectWith("error", "This workspace has no GitHub token configured in Settings.")
+		return
+	}
+	it, err := s.st.MergeReadyPR(ws.ID, num)
+	if err != nil {
+		redirectWith("error", fmt.Sprintf("Could not load PR #%d: %v", num, err))
+		return
+	}
+	baseRef := strings.TrimSpace(it.BaseRef)
+	if baseRef == "" {
+		baseRef = "main"
+	}
+	mention := ""
+	if it.Author != "" {
+		mention = "@" + it.Author + " "
+	}
+	body := fmt.Sprintf("Hi %s— this PR currently has merge conflicts with `%s`.\n\nCould you please rebase onto `%s` (or merge `%s` into your branch) and push an update so CI and final merge can proceed? Thanks!", mention, baseRef, baseRef, baseRef)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	if _, _, err := s.gh.Comment(ctx, token, ws.Name, num, body); err != nil {
+		redirectWith("error", fmt.Sprintf("Could not post rebase request on #%d: %v", num, err))
+		return
+	}
+	shaMark := it.HeadSHA
+	if shaMark == "" {
+		shaMark = "requested"
+	}
+	_ = s.st.SetCaseValue(it.CaseUUID, "rebase_requested_sha", shaMark, "rebase")
+	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("asked @%s to rebase pull request #%d onto %s", it.Author, num, baseRef))
+	redirectWith("notice", fmt.Sprintf("Asked @%s to rebase %s #%d onto %s.", it.Author, ws.Name, num, baseRef))
 }
 
 // sendPRToTesting kicks off the workspace's Test Engineer (or test) workflow step on a PR,

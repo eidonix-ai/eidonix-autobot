@@ -581,6 +581,9 @@ button.btn-purple, a.button.btn-purple { background: #7c3aed; color: #ffffff; bo
 button.btn-purple:hover, a.button.btn-purple:hover { background: #8b5cf6; color: #ffffff; }
 button.btn-teal, a.button.btn-teal { background: #0d9488; color: #ffffff; border: 0; }
 button.btn-teal:hover, a.button.btn-teal:hover { background: #14b8a6; color: #ffffff; }
+button.btn-amber, a.button.btn-amber { background: #b45309; color: #ffffff; border: 0; }
+button.btn-amber:hover, a.button.btn-amber:hover { background: #d97706; color: #ffffff; }
+button.btn-disabled { background: var(--code-bg); color: var(--muted); border: 1px solid var(--line); opacity: 0.65; cursor: not-allowed; }
 ul.sc-filelist a { color: var(--text); text-decoration: none; }
 ul.sc-filelist a:hover { color: var(--accent); text-decoration: underline; }
 button.sc-rework-btn[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }

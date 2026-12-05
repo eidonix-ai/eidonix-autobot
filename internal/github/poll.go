@@ -252,13 +252,15 @@ func (c *Client) CIState(ctx context.Context, token, name, sha string) (string, 
 
 // PRGate holds live GitHub mergeability & CI status for a pull request's head commit.
 type PRGate struct {
-	Mergeable        *bool
-	MergeableState   string // "clean", "dirty", "blocked", "unstable", "behind", "unknown"
-	CIState          string // "passed", "failed", "pending", "awaiting_approval", "none"
-	CIURL            string // direct GitHub Actions run URL (for failed/awaiting/latest run), if available
-	AwaitingApproval int    // count of GitHub Actions workflow runs awaiting maintainer approval
-	PendingRuns      int    // count of queued / in_progress workflow runs
-	FailedRuns       int    // count of failed workflow runs
+	Mergeable           *bool
+	MergeableState      string // "clean", "dirty", "blocked", "unstable", "behind", "unknown"
+	MaintainerCanModify bool   // true when fork author allows maintainer edits (or same-repo branch)
+	CanPush             bool   // true when the bot's GitHub token has write/push permission on the repo
+	CIState             string // "passed", "failed", "pending", "awaiting_approval", "none"
+	CIURL               string // direct GitHub Actions run URL (for failed/awaiting/latest run), if available
+	AwaitingApproval    int    // count of GitHub Actions workflow runs awaiting maintainer approval
+	PendingRuns         int    // count of queued / in_progress workflow runs
+	FailedRuns          int    // count of failed workflow runs
 }
 
 // PRMergeGate checks GitHub for merge conflicts, check-runs, and Actions workflow runs (including
@@ -273,9 +275,11 @@ func (c *Client) PRMergeGate(ctx context.Context, token, name string, number int
 		sha = pr.HeadSHA
 	}
 	g := &PRGate{
-		Mergeable:      pr.Mergeable,
-		MergeableState: strings.ToLower(strings.TrimSpace(pr.MergeableState)),
-		CIState:        "none",
+		Mergeable:           pr.Mergeable,
+		MergeableState:      strings.ToLower(strings.TrimSpace(pr.MergeableState)),
+		MaintainerCanModify: pr.MaintainerCanModify,
+		CanPush:             pr.CanPush,
+		CIState:             "none",
 	}
 	if sha != "" && refRE.MatchString(sha) {
 		if ci, err := c.CIState(ctx, token, name, sha); err == nil && ci != "" {

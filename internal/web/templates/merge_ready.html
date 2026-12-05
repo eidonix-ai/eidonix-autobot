@@ -343,6 +343,21 @@
         <button type="button" class="btn-purple" data-frontier-open data-action="{{.WorkspacePath}}/merge-ready/{{.Number}}/super-review" data-heading="Frontier Review{{if .SuperModelLabel}} ({{.SuperModelLabel}}){{end}} — [{{.RepoShort}}] #{{.Number}}" data-pr-title="{{.Title}}" title="Run Frontier Review using {{.SuperModelLabel}} with optional steering">Frontier Review{{if .SuperModelLabel}} ({{.SuperModelLabel}}){{end}}</button>
         {{end}}
 
+        {{if .HasConflicts}}
+        {{if .RebaseRequested}}
+        <button type="button" class="btn-disabled" disabled title="Autobot already asked @{{.Author}} to rebase on this commit ({{.ShortSHA}})">Rebase Requested</button>
+        {{else}}
+        <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/rebase" style="margin:0">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="from" value="{{$.BasePath}}{{if ne $.Show "ready"}}?show={{$.Show}}{{end}}">
+          <button class="btn-amber" title="Post a comment as Autobot asking @{{.Author}} to rebase onto main">Ask Author to Rebase</button>
+        </form>
+        {{end}}
+        {{if .MaintainerCanModify}}
+        <button type="button" class="{{if .CanPush}}btn-teal{{else}}btn-disabled{{end}}" disabled title="{{if .CanPush}}Author allows maintainer edits and bot has write access — automated conflict-resolution agent not enabled yet{{else}}Author allows maintainer edits, but Autobot does not have write permissions on this repo{{end}}">Resolve Merge Conflict</button>
+        {{end}}
+        {{end}}
+
         {{if .CanSendToTest}}
         <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/test" style="margin:0">
           <input type="hidden" name="csrf" value="{{$.CSRF}}">
@@ -356,9 +371,9 @@
         {{if .CIAwaitingApproval}}
         <a class="button merge-primary" href="{{if .CIURL}}{{.CIURL}}{{else}}{{.PRURL}}/checks{{end}}" target="_blank" rel="noopener noreferrer" title="Open CI run on GitHub to approve waiting workflows">Approve CI on GitHub ↗</a>
         {{else if and (eq .Verdict "ready") (not .GitHubBlocked)}}
-        <a class="button {{if .Stale}}btn-blue{{else}}merge-primary{{end}}" href="{{.PRURL}}#partial-pull-merging" target="_blank" rel="noopener noreferrer"{{if .Stale}} title="New commits pushed after last review — review on GitHub before merging"{{else}} title="Jump to PR #{{.Number}} merge box on GitHub under your GitHub identity"{{end}}>Merge on GitHub ↗</a>
+        <a class="button merge-primary" href="{{.PRURL}}#partial-pull-merging" target="_blank" rel="noopener noreferrer"{{if .Stale}} title="New commits pushed after last review — review on GitHub before merging"{{else}} title="Jump to PR #{{.Number}} merge box on GitHub under your GitHub identity"{{end}}>Merge on GitHub ↗</a>
         {{else}}
-        <a class="button btn-blue" href="{{.PRURL}}#partial-pull-merging" target="_blank" rel="noopener noreferrer" title="Open PR #{{.Number}} merge &amp; checks area on GitHub">Open on GitHub ↗</a>
+        <a class="button merge-primary" href="{{.PRURL}}#partial-pull-merging" target="_blank" rel="noopener noreferrer" title="Open PR #{{.Number}} merge &amp; checks area on GitHub">Open on GitHub ↗</a>
         {{end}}
       </div>
     </div>
