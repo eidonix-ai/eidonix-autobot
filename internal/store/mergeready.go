@@ -67,6 +67,19 @@ func (s *Store) MarkItemClosed(workspaceID int64, number int) error {
 	return err
 }
 
+// UpdateItemHeadSHA refreshes an open PR's local head_sha immediately when the poller or GitHub
+// check sees new commits, so /merge-ready marks it stale without waiting for the full index sync.
+func (s *Store) UpdateItemHeadSHA(workspaceID int64, number int, headSHA string) error {
+	if headSHA == "" {
+		return nil
+	}
+	ts := now()
+	_, err := s.db.Exec(`UPDATE items SET head_sha = ?, updated_at = ?
+		WHERE workspace_id = ? AND number = ? AND kind = 'pr' AND state = 'open' AND head_sha != ?`,
+		headSHA, ts, workspaceID, number, headSHA)
+	return err
+}
+
 // MergeReadyPRs loads a fast lightweight summary of all open, non-draft pull requests with a real
 // case file across workspaceIDs using 4 batch queries (no N+1, no large scratchpad reads):
 // base PR fields, labels, opening 300-char verdict header, and latest reviewed head_sha.

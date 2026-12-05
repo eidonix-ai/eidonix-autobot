@@ -252,6 +252,10 @@ func (c *Client) CIState(ctx context.Context, token, name, sha string) (string, 
 
 // PRGate holds live GitHub mergeability & CI status for a pull request's head commit.
 type PRGate struct {
+	State               string // "open" or "closed"
+	Merged              bool   // true when the PR has already been merged on GitHub
+	Draft               bool   // true when the PR was converted back to draft
+	HeadSHA             string // live head commit SHA from GitHub
 	Mergeable           *bool
 	MergeableState      string // "clean", "dirty", "blocked", "unstable", "behind", "unknown"
 	MaintainerCanModify bool   // true when fork author allows maintainer edits (or same-repo branch)
@@ -271,15 +275,22 @@ func (c *Client) PRMergeGate(ctx context.Context, token, name string, number int
 		return nil, err
 	}
 	sha := headSHA
-	if sha == "" {
+	if pr.HeadSHA != "" {
 		sha = pr.HeadSHA
 	}
 	g := &PRGate{
+		State:               strings.ToLower(strings.TrimSpace(pr.State)),
+		Merged:              pr.Merged,
+		Draft:               pr.Draft,
+		HeadSHA:             pr.HeadSHA,
 		Mergeable:           pr.Mergeable,
 		MergeableState:      strings.ToLower(strings.TrimSpace(pr.MergeableState)),
 		MaintainerCanModify: pr.MaintainerCanModify,
 		CanPush:             pr.CanPush,
 		CIState:             "none",
+	}
+	if g.State == "closed" || g.Merged {
+		return g, nil
 	}
 	if sha != "" && refRE.MatchString(sha) {
 		if ci, err := c.CIState(ctx, token, name, sha); err == nil && ci != "" {

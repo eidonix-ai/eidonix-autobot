@@ -35,6 +35,15 @@ type recordingMergeGH struct {
 	calls  []mergeCall
 	closed []int
 	gates  map[int]*github.PRGate
+	listed []github.Listed
+}
+
+func (g *recordingMergeGH) ListPulls(_ context.Context, _, _ string, _ string, _ int) ([]github.Listed, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]github.Listed, len(g.listed))
+	copy(out, g.listed)
+	return out, nil
 }
 
 func (g *recordingMergeGH) MergePullRequest(_ context.Context, _, name string, number int, sha, method string) (string, error) {
@@ -1110,5 +1119,39 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 	}
 	if !deletedOldActive || !deletedOldArch || touchedOther {
 		t.Fatalf("EmptyForum mismatch: oldActive=%v oldArch=%v touchedOther=%v", deletedOldActive, deletedOldArch, touchedOther)
+	}
+
+	// 10. EmptyForum fails fast with a clear Manage Threads error when Discord returns 403!
+	md.mu.Lock()
+	md.forbidDelete = true
+	md.mu.Unlock()
+	errCode, errLoc, _ := c.post("/w/o/r2/settings/discord/merge-sync", url.Values{
+		"csrf":  {c.csrf()},
+		"empty": {"1"},
+	})
+	if errCode != http.StatusSeeOther || !strings.Contains(errLoc, "discord_error=") || !strings.Contains(errLoc, "Manage+Threads") {
+		t.Fatalf("expected 403 EmptyForum fail-fast error redirect, got status=%d loc=%q", errCode, errLoc)
+	}
+
+	// 11. POST /merge-ready/refresh detects externally merged PR #30 in ~1 ListPulls call,
+	// marks it closed in SQLite, removes its Discord post, and hides it from /merge-ready immediately!
+	md.mu.Lock()
+	md.forbidDelete = false
+	md.mu.Unlock()
+	gh.mu.Lock()
+	gh.listed = []github.Listed{
+		{Number: 30, Kind: workflow.PR, Open: false, Merged: true, HeadSHA: "3030303030303030303030303030303030303030"},
+	}
+	gh.mu.Unlock()
+	refCode, refLoc, _ := c.post("/merge-ready/refresh", url.Values{
+		"csrf": {c.csrf()},
+		"from": {"/merge-ready"},
+	})
+	if refCode != http.StatusSeeOther || !strings.Contains(refLoc, "1+merged") {
+		t.Fatalf("POST /merge-ready/refresh: status=%d loc=%q", refCode, refLoc)
+	}
+	_, afterRefresh := c.get("/merge-ready")
+	if strings.Contains(afterRefresh, "Cross-repo fallback archive PR") {
+		t.Fatalf("merged PR #30 still appeared on /merge-ready after Sync from GitHub")
 	}
 }

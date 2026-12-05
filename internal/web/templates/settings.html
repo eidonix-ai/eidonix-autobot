@@ -89,6 +89,7 @@
 <section class="panel" id="discord">
 <h2>Discord</h2>
 {{with .DiscordError}}<p class="error">{{.}}</p>{{end}}
+{{with .DiscordNotice}}<p class="notice">{{.}}</p>{{end}}
 {{if .Bot}}{{with .BotName}}<p class="status"><span class="dot on"></span> The bot is signed in as <strong>{{.}}</strong></p>{{end}}{{end}}
 <form method="post" action="{{.WS.Path}}/settings/discord/bot" class="stack">
   <input type="hidden" name="csrf" value="{{.CSRF}}">

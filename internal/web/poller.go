@@ -466,7 +466,17 @@ func (pw *pollWS) see(ctx context.Context, l github.Listed) error {
 		pw.stopClosedItem(l.Kind, l.Number, l.Merged)
 		return nil
 	}
-	if !l.Open || !prev.Open {
+	if !l.Open {
+		if l.Kind == workflow.PR {
+			if l.Merged {
+				_ = st.MarkItemMerged(pw.ws.ID, l.Number)
+			} else {
+				_ = st.MarkItemClosed(pw.ws.ID, l.Number)
+			}
+		}
+		return nil
+	}
+	if !prev.Open {
 		return nil
 	}
 	if l.Kind != workflow.PR {
@@ -484,6 +494,7 @@ func (pw *pollWS) see(ctx context.Context, l github.Listed) error {
 	}
 	if it.HeadSHA != prev.HeadSHA {
 		news = append(news, "pushes")
+		_ = st.UpdateItemHeadSHA(pw.ws.ID, l.Number, it.HeadSHA)
 		// New commits invalidate the previous Ready-to-Merge decision; remove any active Discord
 		// card immediately so the channel only shows PRs ready for a decision right now.
 		go pw.s.removeMergeForumPost(context.Background(), pw.ws, l.Number, "", "New commits pushed — waiting for re-review")
@@ -528,9 +539,12 @@ func (pw *pollWS) stopClosedItem(kind string, number int, merged bool) {
 	if kind == workflow.PR {
 		note := "Closed on GitHub"
 		if merged {
+			_ = pw.s.st.MarkItemMerged(pw.ws.ID, number)
 			note = "Merged on GitHub"
+		} else {
+			_ = pw.s.st.MarkItemClosed(pw.ws.ID, number)
 		}
-		go pw.s.archiveMergeForumPostWithNote(context.Background(), pw.ws, number, note)
+		go pw.s.removeMergeForumPost(context.Background(), pw.ws, number, "", note)
 	}
 }
 

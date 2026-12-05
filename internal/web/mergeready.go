@@ -85,9 +85,19 @@ type prGateCache struct {
 }
 
 const (
-	prGateFresh    = 3 * time.Minute  // serve immediately with no refresh
+	prGateFresh    = 90 * time.Second // serve immediately with no refresh; guarantees 2m warmer refreshes every tick
 	prGateMaxStale = 30 * time.Minute // serve stale immediately and refresh in background
 )
+
+func (c *prGateCache) clearPrefix(prefix string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range c.entries {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.entries, k)
+		}
+	}
+}
 
 func (c *prGateCache) lookup(key string) (gate *github.PRGate, found, needsRefresh bool) {
 	c.mu.Lock()
@@ -195,6 +205,110 @@ func evaluatePRGate(g *github.PRGate, prURL string) (blocked, awaitingCI, ciFail
 	return blocked, awaitingCI, ciFailed, hasConflict, ciURL, pills
 }
 
+// applyPRGateLifecycle mirrors closed/merged or newly-pushed state discovered by PRMergeGate back
+// into local SQLite and Discord immediately so merged PRs vanish without waiting for index sync.
+func (s *Server) applyPRGateLifecycle(ws *store.Workspace, num int, prevSHA string, g *github.PRGate) {
+	if g == nil || ws == nil {
+		return
+	}
+	if g.State == "closed" || g.Merged {
+		note := "Closed on GitHub"
+		if g.Merged {
+			_ = s.st.MarkItemMerged(ws.ID, num)
+			note = "Merged on GitHub"
+		} else {
+			_ = s.st.MarkItemClosed(ws.ID, num)
+		}
+		go s.removeMergeForumPost(context.Background(), ws, num, "", note)
+		return
+	}
+	if g.HeadSHA != "" && prevSHA != "" && g.HeadSHA != prevSHA {
+		_ = s.st.UpdateItemHeadSHA(ws.ID, num, g.HeadSHA)
+		go s.removeMergeForumPost(context.Background(), ws, num, "", "New commits pushed — waiting for re-review")
+	}
+}
+
+// syncRecentPRStates performs a fast 1-request-per-workspace check of the most recently updated
+// PRs on GitHub and immediately updates local SQLite + Discord for any PRs that were merged,
+// closed, or received new commits.
+func (s *Server) syncRecentPRStates(ctx context.Context, wss []store.Workspace) (closedCount, updatedCount int) {
+	if len(wss) == 0 {
+		return 0, 0
+	}
+	ids := make([]int64, 0, len(wss))
+	wsByID := make(map[int64]*store.Workspace, len(wss))
+	for i := range wss {
+		ids = append(ids, wss[i].ID)
+		wsByID[wss[i].ID] = &wss[i]
+	}
+	openItems, err := s.st.MergeReadyPRs(ids)
+	if err != nil || len(openItems) == 0 {
+		return 0, 0
+	}
+	type prKey struct {
+		ws  int64
+		num int
+	}
+	openByPR := make(map[prKey]store.MergeReadyItem, len(openItems))
+	activeWS := map[int64]bool{}
+	for _, it := range openItems {
+		openByPR[prKey{it.WorkspaceID, it.Number}] = it
+		activeWS[it.WorkspaceID] = true
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for wsID := range activeWS {
+		ws := wsByID[wsID]
+		if ws == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(ws *store.Workspace) {
+			defer wg.Done()
+			tok, _ := s.token(ws)
+			pulls, perr := s.gh.ListPulls(ctx, tok, ws.Name, "all", 1)
+			if perr != nil {
+				return
+			}
+			for _, l := range pulls {
+				if l.Kind != workflow.PR {
+					continue
+				}
+				it, ok := openByPR[prKey{ws.ID, l.Number}]
+				if !ok {
+					continue
+				}
+				if !l.Open {
+					note := "Closed on GitHub"
+					if l.Merged {
+						_ = s.st.MarkItemMerged(ws.ID, l.Number)
+						note = "Merged on GitHub"
+					} else {
+						_ = s.st.MarkItemClosed(ws.ID, l.Number)
+					}
+					s.mergeGates.clearPrefix(fmt.Sprintf("%d:%d:", ws.ID, l.Number))
+					go s.removeMergeForumPost(context.Background(), ws, l.Number, "", note)
+					mu.Lock()
+					closedCount++
+					mu.Unlock()
+					continue
+				}
+				if l.HeadSHA != "" && it.HeadSHA != "" && l.HeadSHA != it.HeadSHA {
+					_ = s.st.UpdateItemHeadSHA(ws.ID, l.Number, l.HeadSHA)
+					s.mergeGates.clearPrefix(fmt.Sprintf("%d:%d:", ws.ID, l.Number))
+					go s.removeMergeForumPost(context.Background(), ws, l.Number, "", "New commits pushed — waiting for re-review")
+					mu.Lock()
+					updatedCount++
+					mu.Unlock()
+				}
+			}
+		}(ws)
+	}
+	wg.Wait()
+	return closedCount, updatedCount
+}
+
 // fetchPRGates returns live GitHub CI & merge-conflict status for candidate Ready-to-Merge PRs
 // using stale-while-revalidate caching: cached entries return in 0ms (refreshing asynchronously
 // in the background once past prGateFresh), while only cold misses fetch concurrently.
@@ -258,6 +372,7 @@ func (s *Server) fetchPRGates(ctx context.Context, wsByID map[int64]*store.Works
 						g = nil
 					}
 					s.mergeGates.finishRefresh(j.key, g)
+					s.applyPRGateLifecycle(j.ws, j.num, j.sha, g)
 				}(j)
 			}
 			wg.Wait()
@@ -288,6 +403,7 @@ func (s *Server) fetchPRGates(ctx context.Context, wsByID map[int64]*store.Works
 				return
 			}
 			s.mergeGates.finishRefresh(j.key, g)
+			s.applyPRGateLifecycle(j.ws, j.num, j.sha, g)
 			if g != nil {
 				mu.Lock()
 				out[j.key] = g
@@ -314,6 +430,10 @@ func (s *Server) WarmMergeGates(ctx context.Context) {
 			wsByID[wss[i].ID] = &wss[i]
 			ids = append(ids, wss[i].ID)
 		}
+		wctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+		// Fast 1-call-per-repo scan catches externally merged/closed PRs before fetching per-PR gates.
+		s.syncRecentPRStates(wctx, wss)
 		rawItems, err := s.st.MergeReadyPRs(ids)
 		if err != nil || len(rawItems) == 0 {
 			return
@@ -328,8 +448,6 @@ func (s *Server) WarmMergeGates(ctx context.Context) {
 		if len(ready) == 0 {
 			return
 		}
-		wctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-		defer cancel()
 		gatesByKey := s.fetchPRGates(wctx, wsByID, ready)
 		s.reconcileMergeQueueDiscord(wctx, wsByID, rawItems, gatesByKey)
 	}
@@ -1451,6 +1569,60 @@ func (s *Server) mergeReadyWorkspace(w http.ResponseWriter, r *http.Request) {
 	s.renderMergeReady(w, r, ws, []store.Workspace{*ws})
 }
 
+// refreshMergeReadyAll handles POST /merge-ready/refresh to immediately sync merged/closed/updated
+// PR states from GitHub across all accessible workspaces (~200ms parallel 1-page scan).
+func (s *Server) refreshMergeReadyAll(w http.ResponseWriter, r *http.Request) {
+	wss, err := s.st.Workspaces(me(r))
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	s.runMergeReadyRefresh(w, r, "/merge-ready", wss)
+}
+
+// refreshMergeReadyWorkspace handles POST /w/{owner}/{repo}/merge-ready/refresh for one workspace.
+func (s *Server) refreshMergeReadyWorkspace(w http.ResponseWriter, r *http.Request) {
+	ws, ok := s.openWorkspace(w, r)
+	if !ok {
+		return
+	}
+	s.runMergeReadyRefresh(w, r, ws.Path()+"/merge-ready", []store.Workspace{*ws})
+}
+
+func (s *Server) runMergeReadyRefresh(w http.ResponseWriter, r *http.Request, defaultBack string, wss []store.Workspace) {
+	back := strings.TrimSpace(r.PostForm.Get("from"))
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = defaultBack
+	}
+	// Strip any stale notice/error query params before appending the fresh sync status.
+	if u, err := url.Parse(back); err == nil {
+		q := u.Query()
+		q.Del("notice")
+		q.Del("error")
+		u.RawQuery = q.Encode()
+		back = u.String()
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	closedCnt, updatedCnt := s.syncRecentPRStates(ctx, wss)
+	msg := "Up to date with GitHub."
+	if closedCnt > 0 || updatedCnt > 0 {
+		var parts []string
+		if closedCnt > 0 {
+			parts = append(parts, fmt.Sprintf("%d merged/closed", closedCnt))
+		}
+		if updatedCnt > 0 {
+			parts = append(parts, fmt.Sprintf("%d updated", updatedCnt))
+		}
+		msg = "Synced with GitHub: " + strings.Join(parts, ", ") + "."
+	}
+	sep := "?"
+	if strings.Contains(back, "?") {
+		sep = "&"
+	}
+	http.Redirect(w, r, back+sep+"notice="+url.QueryEscape(msg), http.StatusSeeOther)
+}
+
 func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single *store.Workspace, allWSS []store.Workspace) {
 	q := r.URL.Query()
 	filterWS := strings.TrimSpace(q.Get("ws"))
@@ -1563,6 +1735,9 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		gateKey := fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)
 		prURL := fmt.Sprintf("https://github.com/%s/pull/%d", it.WorkspaceName, it.Number)
 		gate := gatesByKey[gateKey]
+		if gate != nil && (gate.State == "closed" || gate.Merged || gate.Draft) {
+			continue
+		}
 		ghBlocked, awaitingCI, ciFailed, hasConflict, ciURL, ghPills := evaluatePRGate(gate, prURL)
 		maintModify, canPush := false, false
 		if gate != nil {
@@ -1780,6 +1955,8 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		"FilterWS":        filterWS,
 		"FilterLabel":     filterLabel,
 		"BasePath":        basePath,
+		"RefreshURL":      basePath + "/refresh",
+		"CurrentURL":      r.URL.RequestURI(),
 		"Show":            show,
 		"Cards":           cards,
 		"FreshReadyCount": freshReadyCount,
@@ -2669,7 +2846,7 @@ func (s *Server) syncMergeChannelDiscord(w http.ResponseWriter, r *http.Request)
 	}
 	msg := "Synced Discord merge queue: " + strings.Join(parts, ", ") + "."
 	_ = s.st.AddEvent(ws.ID, me(r), strings.ToLower(msg))
-	http.Redirect(w, r, ws.Path()+"/settings?notice="+url.QueryEscape(msg)+"#discord", http.StatusSeeOther)
+	http.Redirect(w, r, ws.Path()+"/settings?discord_notice="+url.QueryEscape(msg)+"#discord", http.StatusSeeOther)
 }
 
 // archiveMergeForumPost removes a PR's Action-Only Merge Queue forum post after merge so the

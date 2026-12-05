@@ -424,20 +424,33 @@ func (b Bot) ListForumThreads(ctx context.Context, forumID string) ([]string, er
 }
 
 // EmptyForum deletes every thread (active and archived) in forumID so the channel starts clean.
+// Fails fast on 403 Missing Permissions so the caller gets an immediate actionable error instead of
+// retrying hundreds of threads.
 func (b Bot) EmptyForum(ctx context.Context, forumID string) (deleted, failed int, err error) {
 	ids, err := b.ListForumThreads(ctx, forumID)
 	if err != nil {
 		return 0, 0, err
 	}
+	var firstErr error
 	for _, id := range ids {
 		if ctx.Err() != nil {
 			return deleted, failed, ctx.Err()
 		}
 		if derr := b.DeleteThread(ctx, id); derr != nil {
+			var de *Error
+			if errors.As(derr, &de) && de.Status == http.StatusForbidden {
+				return deleted, len(ids) - deleted, fmt.Errorf("Discord refused to delete threads (%s) — grant the bot \"Manage Threads\" permission in this forum channel and try again", de.Message)
+			}
+			if firstErr == nil {
+				firstErr = derr
+			}
 			failed++
 		} else {
 			deleted++
 		}
+	}
+	if deleted == 0 && failed > 0 && firstErr != nil {
+		return 0, failed, firstErr
 	}
 	return deleted, failed, nil
 }

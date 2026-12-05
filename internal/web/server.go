@@ -180,9 +180,11 @@ func (s *Server) routes() {
 
 	s.mux.Handle("GET /{$}", s.auth(s.home))
 	s.mux.Handle("GET /merge-ready", s.auth(s.mergeReadyAll))
+	s.mux.Handle("POST /merge-ready/refresh", s.auth(s.refreshMergeReadyAll))
 	s.mux.Handle("POST /workspaces", s.admin(s.createWorkspace))
 	s.mux.Handle("GET /w/{owner}/{repo}", s.auth(s.workspace))
 	s.mux.Handle("GET /w/{owner}/{repo}/merge-ready", s.auth(s.mergeReadyWorkspace))
+	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/refresh", s.auth(s.refreshMergeReadyWorkspace))
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/merge", s.auth(s.mergePR))
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/close", s.auth(s.closePR))
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/rework", s.auth(s.requestReworkPR))

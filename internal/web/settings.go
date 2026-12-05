@@ -115,6 +115,9 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	if derr := strings.TrimSpace(r.URL.Query().Get("discord_error")); derr != "" {
 		data["DiscordError"] = derr
 	}
+	if dnotice := strings.TrimSpace(r.URL.Query().Get("discord_notice")); dnotice != "" {
+		data["DiscordNotice"] = dnotice
+	}
 	s.settingsPage(w, r, http.StatusOK, ws, data)
 }
 

@@ -9,6 +9,11 @@
   {{if or .FilterWS .FilterLabel}}
   <a class="mr-chip" href="{{.ClearFiltersURL}}">× Clear filters</a>
   {{end}}
+  <form method="post" action="{{.RefreshURL}}" class="mr-inline-form">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="from" value="{{.CurrentURL}}">
+    <button type="submit" class="mr-btn secondary" title="Check GitHub right now for merged, closed, or newly updated PRs">↻ Sync from GitHub</button>
+  </form>
 </div>
 
 <nav class="mr-tabs" aria-label="Review queue filter">
