@@ -1408,7 +1408,13 @@ func TestMergeReadyDiscordTextChannelFlow(t *testing.T) {
 	}
 	msg41 := e.ui.mergeReadyDiscordMessage(ws, e.ui.buildMergeCard(ws, *it41, workflow.ModelRef{}, wsTestInfo{}), "")
 	rawMsg41, _ := json.Marshal(msg41)
-	if !strings.Contains(string(rawMsg41), "👤 **jcartu** (Discord: `jcartu_dc`)") {
-		t.Fatalf("Discord card missing author Discord handle: %s", rawMsg41)
+	for _, want := range []string{
+		"### [r #41: Fix rename fallback on mergerfs](https://github.com/o/r/pull/41)",
+		"👤 **jcartu** · Contributor",
+		"**Discord:** @jcartu_dc",
+	} {
+		if !strings.Contains(string(rawMsg41), want) {
+			t.Fatalf("Discord card missing %q: %s", want, rawMsg41)
+		}
 	}
 }

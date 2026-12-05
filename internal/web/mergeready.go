@@ -2716,19 +2716,19 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 
 	// Deduplicate by (head_sha | final_model | mode) while an active post exists so state transitions
 	// (e.g. Needs Rebase -> Needs CI -> Ready to Merge) update the card & thread title cleanly in place.
-	modeTag := "ready_ok_v7"
+	modeTag := "ready_ok_v8"
 	titlePrefix := "🟢 [Merge] "
 	switch {
 	case hasConflict:
-		modeTag = "needs_rebase_v7"
+		modeTag = "needs_rebase_v8"
 		titlePrefix = "🔴 [Rebase] "
 	case awaitingCI:
-		modeTag = "needs_ci_v7"
+		modeTag = "needs_ci_v8"
 		titlePrefix = "🟡 [Approve CI] "
 	case ciFailed:
-		modeTag = "ready_ci_fail_v7"
+		modeTag = "ready_ci_fail_v8"
 	case gate == nil:
-		modeTag = "ready_unknown_v7"
+		modeTag = "ready_unknown_v8"
 	}
 	dedupeKey := card.HeadSHA + "|" + card.FinalModel + "|" + modeTag
 	if dedupeKey == "||"+modeTag {
@@ -3127,40 +3127,21 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 		accent = accentAmber
 	}
 
-	// Block 1: Full-width clickable PR title linking straight to GitHub + prominent single-line Author.
-	// Escape square brackets in the PR title so Discord Markdown renders the link cleanly.
+	// Block 1:
+	//   1) Full-width clickable PR title (with ":" instead of em-dash)
+	//   2) Action needed (Red Needs Rebase / Yellow Needs CI approval / Green Ready to Merge) + Risk + Diff
+	//   3) Author on its own line (👤 **gh_name** · standing · history)
+	//   4) Discord: @username on its own line (when known)
+	//   5) Touches: `area` ... on its own line
+	//   6) Tags: `label` ... on its own line
 	safeTitle := strings.NewReplacer("[", "(", "]", ")").Replace(strings.TrimSpace(card.Title))
 	headerLines := []string{
-		fmt.Sprintf("### [%s #%d — %s](%s)", card.RepoShort, card.Number, safeTitle, card.PRURL),
-	}
-	if card.Author != "" {
-		var authorParts []string
-		who := fmt.Sprintf("👤 **%s**", card.Author)
-		if card.AuthorDiscord != "" {
-			who += fmt.Sprintf(" (Discord: `%s`)", card.AuthorDiscord)
-		}
-		authorParts = append(authorParts, who)
-		if card.AuthorStanding != "" {
-			authorParts = append(authorParts, card.AuthorStanding)
-		}
-		if hist := conciseAuthorHistory(card.AuthorHistory, card.AuthorStanding); hist != "" {
-			authorParts = append(authorParts, hist)
-		}
-		headerLines = append(headerLines, strings.Join(authorParts, " · "))
+		fmt.Sprintf("### [%s #%d: %s](%s)", card.RepoShort, card.Number, safeTitle, card.PRURL),
 	}
 
-	// Block 2: Plain-English Purpose (or concise fallback bullet) + compact 2-line signals footer.
-	var bodyLines []string
 	if addressedNote != "" {
-		bodyLines = append(bodyLines, "✅ "+addressedNote)
+		headerLines = append(headerLines, "✅ "+addressedNote)
 	} else {
-		if card.PurposePlain != "" {
-			bodyLines = append(bodyLines, card.PurposePlain)
-		} else if len(card.Bullets) > 0 {
-			bodyLines = append(bodyLines, card.Bullets[0])
-		}
-
-		// Line 1 of signals: Action badge · Risk · CI · Diff
 		var sigParts []string
 		switch {
 		case card.HasConflicts:
@@ -3186,13 +3167,22 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 			}
 		}
 		sigParts = append(sigParts, fmt.Sprintf("`+%d / -%d`", card.Additions, card.Deletions))
-		if len(bodyLines) > 0 {
-			bodyLines = append(bodyLines, "")
-		}
-		bodyLines = append(bodyLines, strings.Join(sigParts, " · "))
+		headerLines = append(headerLines, strings.Join(sigParts, " · "))
 
-		// Line 2 of signals: Areas touched (danger-first) + GitHub tags (excluding internal triage:* labels).
-		var scopeParts []string
+		if card.Author != "" {
+			var authorParts []string
+			authorParts = append(authorParts, fmt.Sprintf("👤 **%s**", card.Author))
+			if card.AuthorStanding != "" {
+				authorParts = append(authorParts, card.AuthorStanding)
+			}
+			if hist := conciseAuthorHistory(card.AuthorHistory, card.AuthorStanding); hist != "" {
+				authorParts = append(authorParts, hist)
+			}
+			headerLines = append(headerLines, strings.Join(authorParts, " · "))
+		}
+		if card.AuthorDiscord != "" {
+			headerLines = append(headerLines, fmt.Sprintf("**Discord:** @%s", card.AuthorDiscord))
+		}
 		if len(card.Touches) > 0 {
 			top := card.Touches
 			if len(top) > 5 {
@@ -3202,7 +3192,7 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 			for _, t := range top {
 				quoted = append(quoted, "`"+t+"`")
 			}
-			scopeParts = append(scopeParts, "**Touches:** "+strings.Join(quoted, " "))
+			headerLines = append(headerLines, "**Touches:** "+strings.Join(quoted, " "))
 		}
 		var visibleTags []string
 		for _, l := range card.Labels {
@@ -3216,13 +3206,19 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 			}
 		}
 		if len(visibleTags) > 0 {
-			scopeParts = append(scopeParts, "**Tags:** "+strings.Join(visibleTags, " "))
+			headerLines = append(headerLines, "**Tags:** "+strings.Join(visibleTags, " "))
 		}
-		if len(scopeParts) > 0 {
-			bodyLines = append(bodyLines, strings.Join(scopeParts, " · "))
+	}
+
+	// Block 2: Description (plain-English Purpose), followed by reviewer model and open findings.
+	var bodyLines []string
+	if addressedNote == "" {
+		if card.PurposePlain != "" {
+			bodyLines = append(bodyLines, card.PurposePlain)
+		} else if len(card.Bullets) > 0 {
+			bodyLines = append(bodyLines, card.Bullets[0])
 		}
 
-		// Line 2 of signals (muted Discord subtext): Reviewer + non-zero open items (or "clean").
 		var subParts []string
 		if card.FinalModel != "" {
 			subParts = append(subParts, "Reviewed by "+card.FinalModel)
@@ -3250,6 +3246,9 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 			subParts = append(subParts, card.ShortSHA)
 		}
 		if len(subParts) > 0 {
+			if len(bodyLines) > 0 {
+				bodyLines = append(bodyLines, "")
+			}
 			bodyLines = append(bodyLines, "-# "+strings.Join(subParts, " · "))
 		}
 	}
