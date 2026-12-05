@@ -466,14 +466,6 @@ details.sc-inline-drawer .sc-drawer-body h2:first-child,
 details.sc-inline-drawer .sc-drawer-body h3:first-child,
 details.sc-inline-drawer .sc-drawer-body h4:first-child { margin-top: 0; }
 
-details.sc-rework { position: relative; }
-details.sc-rework summary { display: inline-flex; align-items: center; padding: 0.44rem 0.85rem; border-radius: 6px;
-  border: 1px solid var(--line); background: none; color: var(--text); font-size: 0.88rem; font-weight: 600; cursor: pointer; list-style: none; }
-details.sc-rework summary:hover { border-color: var(--accent); color: var(--accent); }
-details.sc-rework[open] summary { border-color: var(--accent); color: var(--accent); }
-.sc-rework-pop { margin-top: 0.45rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }
-.sc-rework-pop input { width: 20rem; max-width: 100%; padding: 0.38rem 0.55rem; font-size: 0.85rem; }
-
 button.close-danger { background: #cf222e; color: #ffffff; }
 button.close-danger:hover { background: #a40e26; }
 @media (prefers-color-scheme: dark) {
@@ -564,11 +556,15 @@ details.sc-drawer .sc-drawer-body h2:first-child,
 details.sc-drawer .sc-drawer-body h3:first-child,
 details.sc-drawer .sc-drawer-body h4:first-child { margin-top: 0; }
 
-footer.sc-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem 1rem;
-  padding: 0.7rem 1.05rem; background: var(--bg); border-top: 1px solid var(--line); }
+footer.sc-actions { background: var(--bg); border-top: 1px solid var(--line); }
+.sc-actions-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem 1rem; padding: 0.7rem 1.05rem; }
 .sc-action-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 .sc-merge-form { display: inline-flex; align-items: center; gap: 0.45rem; margin: 0; }
 .sc-merge-form select { width: auto; flex: none; padding: 0.42rem 0.6rem; font-size: 0.88rem; }
 .sc-merge-form button, footer.sc-actions button { padding: 0.44rem 0.9rem; font-size: 0.88rem; font-weight: 600; white-space: nowrap; }
 button.merge-primary { background: #238636; color: #ffffff; }
 button.merge-primary:hover { background: #2ea043; }
+button.sc-rework-btn[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
+.sc-rework-tray { padding: 0.65rem 1.05rem; border-top: 1px solid var(--line); background: var(--panel); }
+.sc-rework-tray form { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin: 0; }
+.sc-rework-tray input[type="text"] { flex: 1 1 18rem; padding: 0.42rem 0.65rem; font-size: 0.88rem; }

@@ -306,53 +306,57 @@
   </table>
 
   <footer class="sc-actions">
-    <div class="sc-action-group">
-      <details class="sc-rework">
-        <summary>Request Re-Work</summary>
-        <form class="sc-rework-pop" method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/rework">
+    <div class="sc-actions-bar">
+      <div class="sc-action-group">
+        <button type="button" class="secondary sc-rework-btn" aria-expanded="false" aria-controls="rework-{{.WorkspaceID}}-{{.Number}}" onclick="var t=document.getElementById('rework-{{.WorkspaceID}}-{{.Number}}');var open=t.hasAttribute('hidden');t.toggleAttribute('hidden',!open);this.setAttribute('aria-expanded',open?'true':'false');if(open){var i=t.querySelector('input[name=note]');if(i)i.focus();}">Request Re-Work</button>
+
+        {{if .CanSuperReview}}
+        <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/super-review" style="margin:0">
           <input type="hidden" name="csrf" value="{{$.CSRF}}">
           <input type="hidden" name="from" value="{{$.BasePath}}">
-          <input type="text" name="note" placeholder="Optional note for the author…">
-          <button class="secondary">Post to PR</button>
+          <button class="secondary" title="Run Frontier Review using {{.SuperModelLabel}}">Frontier Review{{if .SuperModelLabel}} ({{.SuperModelLabel}}){{end}}</button>
         </form>
-      </details>
+        {{end}}
 
-      {{if .CanSuperReview}}
-      <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/super-review" style="margin:0">
-        <input type="hidden" name="csrf" value="{{$.CSRF}}">
-        <input type="hidden" name="from" value="{{$.BasePath}}">
-        <button class="secondary" title="Run Frontier Review using {{.SuperModelLabel}}">Frontier Review{{if .SuperModelLabel}} ({{.SuperModelLabel}}){{end}}</button>
-      </form>
-      {{end}}
+        {{if .CanSendToTest}}
+        <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/test" style="margin:0">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="from" value="{{$.BasePath}}">
+          <button class="secondary" title="Dispatch to Test Engineer (online hardware: {{.TestHardwareHint}})">Send to Testing</button>
+        </form>
+        {{end}}
+      </div>
 
-      {{if .CanSendToTest}}
-      <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/test" style="margin:0">
-        <input type="hidden" name="csrf" value="{{$.CSRF}}">
-        <input type="hidden" name="from" value="{{$.BasePath}}">
-        <button class="secondary" title="Dispatch to Test Engineer (online hardware: {{.TestHardwareHint}})">Send to Testing</button>
-      </form>
-      {{end}}
+      <div class="sc-action-group">
+        {{if eq .Verdict "ready"}}
+        <form class="sc-merge-form" method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/merge" onsubmit="return confirm('Merge {{.WorkspaceName}} #{{.Number}} ({{.ShortSHA}})?');">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="sha" value="{{.HeadSHA}}">
+          <input type="hidden" name="from" value="{{$.BasePath}}">
+          <select name="method" aria-label="Merge method">
+            <option value="squash">Squash</option>
+            <option value="merge">Merge</option>
+            <option value="rebase">Rebase</option>
+          </select>
+          <button class="{{if .Stale}}secondary{{else}}merge-primary{{end}}"{{if .Stale}} title="New commits pushed after last review — GitHub will still verify head SHA"{{end}}>Merge</button>
+        </form>
+        {{end}}
+
+        <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/close" style="margin:0" onsubmit="return confirm('Close {{.WorkspaceName}} #{{.Number}} without merging?');">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="from" value="{{$.BasePath}}">
+          <button class="close-danger">Close</button>
+        </form>
+      </div>
     </div>
 
-    <div class="sc-action-group">
-      {{if eq .Verdict "ready"}}
-      <form class="sc-merge-form" method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/merge" onsubmit="return confirm('Merge {{.WorkspaceName}} #{{.Number}} ({{.ShortSHA}})?');">
-        <input type="hidden" name="csrf" value="{{$.CSRF}}">
-        <input type="hidden" name="sha" value="{{.HeadSHA}}">
-        <input type="hidden" name="from" value="{{$.BasePath}}">
-        <select name="method" aria-label="Merge method">
-          <option value="squash">Squash</option>
-          <option value="merge">Merge</option>
-          <option value="rebase">Rebase</option>
-        </select>
-        <button class="{{if .Stale}}secondary{{else}}merge-primary{{end}}"{{if .Stale}} title="New commits pushed after last review — GitHub will still verify head SHA"{{end}}>Merge</button>
-      </form>
-      {{end}}
-
-      <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/close" style="margin:0" onsubmit="return confirm('Close {{.WorkspaceName}} #{{.Number}} without merging?');">
+    <div class="sc-rework-tray" id="rework-{{.WorkspaceID}}-{{.Number}}" hidden>
+      <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/rework">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="from" value="{{$.BasePath}}">
-        <button class="close-danger">Close</button>
+        <input type="text" name="note" placeholder="Optional note for the author…">
+        <button>Post to PR</button>
+        <button type="button" class="secondary" onclick="var t=document.getElementById('rework-{{.WorkspaceID}}-{{.Number}}');t.setAttribute('hidden','');var b=document.querySelector('[aria-controls=rework-{{.WorkspaceID}}-{{.Number}}]');if(b)b.setAttribute('aria-expanded','false');">Cancel</button>
       </form>
     </div>
   </footer>
