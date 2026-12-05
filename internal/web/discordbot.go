@@ -47,11 +47,17 @@ func (s *Server) discordSettings(r *http.Request, ws *store.Workspace, data map[
 		return
 	}
 	data["BotName"] = me.Username
+	var mergeChannels []discord.Channel
+	if texts, err := b.TextChannels(ctx); err == nil {
+		mergeChannels = append(mergeChannels, texts...)
+	}
 	if forums, err := b.Forums(ctx); err == nil {
 		data["Forums"] = forums
+		mergeChannels = append(mergeChannels, forums...)
 	} else if _, ok := data["DiscordError"]; !ok {
 		data["DiscordError"] = "Could not ask Discord for its forums: " + err.Error() + "."
 	}
+	data["MergeChannels"] = mergeChannels
 }
 
 // saveBot sets up a workspace's bot, once Discord accepts its token. Any member may.
@@ -141,10 +147,9 @@ func (s *Server) setForum(w http.ResponseWriter, r *http.Request) {
 	s.settingsPage(w, r, http.StatusBadRequest, ws, map[string]any{"DiscordError": "Choose a forum the bot can see."})
 }
 
-// setMergeChannel sets the low-noise text channel where Ready-to-Merge alerts (with Merge and
-// Deep Super Review action buttons) are posted, plus an optional Discord maintainer role ID.
-// setMergeChannel sets the action-only Forum channel where Ready-to-Merge PR posts (Components V2
-// cards with Squash & Merge and Deep Super Review buttons) are opened and auto-archived on merge.
+// setMergeChannel sets the action-only channel (regular #text channel or Forum channel) where
+// actionable PR cards (Ready to Merge, Pending CI Approval, Needs Rebase) are posted and removed
+// automatically as soon as they are addressed.
 func (s *Server) setMergeChannel(w http.ResponseWriter, r *http.Request) {
 	ws, ok := s.openWorkspace(w, r)
 	if !ok {
@@ -175,22 +180,31 @@ func (s *Server) setMergeChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	forums, err := b.Forums(ctx)
-	if err != nil {
-		s.settingsPage(w, r, http.StatusBadGateway, ws, map[string]any{"DiscordError": "Could not ask Discord for its forums: " + err.Error() + "."})
+	var channels []discord.Channel
+	texts, terr := b.TextChannels(ctx)
+	if terr == nil {
+		channels = append(channels, texts...)
+	}
+	forums, ferr := b.Forums(ctx)
+	if ferr == nil {
+		channels = append(channels, forums...)
+	}
+	if terr != nil && ferr != nil {
+		s.settingsPage(w, r, http.StatusBadGateway, ws, map[string]any{"DiscordError": "Could not ask Discord for its channels: " + ferr.Error() + "."})
 		return
 	}
-	for _, f := range forums {
-		if f.ID == id {
-			if err := s.st.SetDiscordMergeChannel(ws, f.ID, f.Name, roleID, me(r)); err != nil {
+	for _, ch := range channels {
+		if ch.ID == id {
+			if err := s.st.SetDiscordMergeChannel(ws, ch.ID, ch.Name, roleID, me(r)); err != nil {
 				s.fail(w, err)
 				return
 			}
+			s.rememberMergeChannelType(ch.ID, ch.Forum)
 			http.Redirect(w, r, ws.Path()+"/settings?saved=1#discord", http.StatusSeeOther)
 			return
 		}
 	}
-	s.settingsPage(w, r, http.StatusBadRequest, ws, map[string]any{"DiscordError": "Choose a forum channel the bot can see."})
+	s.settingsPage(w, r, http.StatusBadRequest, ws, map[string]any{"DiscordError": "Choose a text or forum channel the bot can see."})
 }
 
 // interaction is what a workspace's bot sends when someone clicks one of its buttons. Each one is

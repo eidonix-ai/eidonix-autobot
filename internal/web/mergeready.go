@@ -82,6 +82,42 @@ type prGateCache struct {
 	mu       sync.Mutex
 	entries  map[string]prGateEntry
 	inFlight map[string]bool
+	isForum  map[string]bool // cached Discord channelID -> Forum(true) / Text(false)
+}
+
+func (s *Server) rememberMergeChannelType(channelID string, forum bool) {
+	if channelID == "" {
+		return
+	}
+	s.mergeGates.mu.Lock()
+	if s.mergeGates.isForum == nil {
+		s.mergeGates.isForum = map[string]bool{}
+	}
+	s.mergeGates.isForum[channelID] = forum
+	s.mergeGates.mu.Unlock()
+}
+
+// isMergeChannelForum reports whether channelID is a Discord Forum channel (true) or a regular
+// #text channel (false), caching the lookup in RAM so repeated syncs make zero extra API calls.
+func (s *Server) isMergeChannelForum(ctx context.Context, b *discord.Bot, channelID string) bool {
+	if channelID == "" {
+		return false
+	}
+	s.mergeGates.mu.Lock()
+	if v, ok := s.mergeGates.isForum[channelID]; ok {
+		s.mergeGates.mu.Unlock()
+		return v
+	}
+	s.mergeGates.mu.Unlock()
+	if b == nil {
+		return true
+	}
+	info, err := b.ChannelInfo(ctx, channelID)
+	if err != nil || info == nil {
+		return true // conservative fallback for legacy forum configs
+	}
+	s.rememberMergeChannelType(channelID, info.Forum)
+	return info.Forum
 }
 
 const (
@@ -2678,30 +2714,57 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 
 	// Deduplicate by (head_sha | final_model | mode) while an active post exists so state transitions
 	// (e.g. Needs Rebase -> Needs CI -> Ready to Merge) update the card & thread title cleanly in place.
-	modeTag := "ready_ok_v2"
+	modeTag := "ready_ok_v3"
 	titlePrefix := "🟢 [Merge] "
 	switch {
 	case hasConflict:
-		modeTag = "needs_rebase_v2"
+		modeTag = "needs_rebase_v3"
 		titlePrefix = "🔴 [Rebase] "
 	case awaitingCI:
-		modeTag = "needs_ci_v2"
+		modeTag = "needs_ci_v3"
 		titlePrefix = "🟡 [Approve CI] "
 	case ciFailed:
-		modeTag = "ready_ci_fail_v2"
+		modeTag = "ready_ci_fail_v3"
 	case gate == nil:
-		modeTag = "ready_unknown_v2"
+		modeTag = "ready_unknown_v3"
 	}
 	dedupeKey := card.HeadSHA + "|" + card.FinalModel + "|" + modeTag
 	if dedupeKey == "||"+modeTag {
 		dedupeKey = strconv.FormatInt(card.LatestRunID, 10) + "|" + modeTag
 	}
+	isForum := s.isMergeChannelForum(ctx, b, forumID)
+	savedCh, savedMsg, _ := strings.Cut(vals["merge_ready:forum_post"], ":")
+	// If switching from an old forum channel to a regular #text channel, don't treat an old forum
+	// thread ID as an active message in the new text channel.
+	if hasActivePost && !isForum && savedCh != forumID {
+		hasActivePost = false
+	}
 	if hasActivePost && vals["merge_ready:notified"] == dedupeKey {
 		return "skipped", nil
 	}
 
-	tags := matchingMergeForumTags(ctx, b, forumID, ws.Name, "ready", card)
 	msg := s.mergeReadyDiscordMessage(ws, card, "")
+
+	if !isForum {
+		// Regular #text channel: edit card in place or send directly to the channel.
+		if hasActivePost && savedCh == forumID && savedMsg != "" {
+			if err := b.Edit(ctx, forumID, savedMsg, msg); err == nil {
+				_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", dedupeKey, "merge_ready")
+				return "updated", nil
+			}
+		}
+		posted, err := b.Send(ctx, forumID, msg)
+		if err != nil {
+			return "", err
+		}
+		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:forum_post", forumID+":"+posted.ID, "merge_ready")
+		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", dedupeKey, "merge_ready")
+		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:archived", "", "merge_ready")
+		return "created", nil
+	}
+
+	// Forum channel path: apply tags, title, and thread creation/in-place updates.
+	tags := matchingMergeForumTags(ctx, b, forumID, ws.Name, "ready", card)
 	msg.Tags = tags
 	authorPart := ""
 	if card.Author != "" {
@@ -2709,14 +2772,11 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 	}
 	title := fmt.Sprintf("%s[%s] %s#%d: %s", titlePrefix, card.RepoShort, authorPart, card.Number, strings.TrimSpace(card.Title))
 
-	if hasActivePost {
-		threadID, msgID, ok := strings.Cut(vals["merge_ready:forum_post"], ":")
-		if ok && threadID != "" && msgID != "" {
-			if err := b.Edit(ctx, threadID, msgID, msg); err == nil {
-				_ = b.UpdateThreadMeta(ctx, threadID, title, tags)
-				_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", dedupeKey, "merge_ready")
-				return "updated", nil
-			}
+	if hasActivePost && savedCh != "" && savedMsg != "" {
+		if err := b.Edit(ctx, savedCh, savedMsg, msg); err == nil {
+			_ = b.UpdateThreadMeta(ctx, savedCh, title, tags)
+			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", dedupeKey, "merge_ready")
+			return "updated", nil
 		}
 	}
 
@@ -2814,9 +2874,15 @@ func (s *Server) syncMergeQueueForWorkspace(ctx context.Context, ws *store.Works
 	}
 
 	if emptyFirst {
-		deleted, failed, eerr := b.EmptyForum(ctx, forumID)
+		var deleted, failed int
+		var eerr error
+		if s.isMergeChannelForum(ctx, b, forumID) {
+			deleted, failed, eerr = b.EmptyForum(ctx, forumID)
+		} else {
+			deleted, failed, eerr = b.EmptyTextChannel(ctx, forumID)
+		}
 		if eerr != nil {
-			return res, fmt.Errorf("could not empty Discord forum: %w", eerr)
+			return res, fmt.Errorf("could not empty Discord channel: %w", eerr)
 		}
 		res.Emptied = deleted
 		res.Errors += failed
@@ -2911,13 +2977,13 @@ func (s *Server) archiveMergeForumPostWithNote(ctx context.Context, ws *store.Wo
 	s.removeMergeForumPost(ctx, ws, num, "", note)
 }
 
-// removeMergeForumPost deletes the PR's Discord forum thread completely so addressed items leave
-// zero clutter in the channel until another decision is needed. If Discord refuses DELETE (e.g.
-// missing Delete/Manage Threads permission), it gracefully falls back to editing the card to Slate
-// and archiving + locking the thread.
+// removeMergeForumPost removes the PR's Discord card completely so addressed items leave zero
+// clutter in the channel until another decision is needed:
+//   - In a regular #text channel: deletes the message (falling back to Slate edit on 403).
+//   - In a Forum channel: deletes the thread (falling back to Slate edit + locked archive on 403).
 func (s *Server) removeMergeForumPost(ctx context.Context, ws *store.Workspace, num int, fallbackThreadID, note string) {
-	forumID, _, _ := s.st.DiscordMergeChannel(ws.ID)
-	if forumID == "" {
+	channelID, _, _ := s.st.DiscordMergeChannel(ws.ID)
+	if channelID == "" {
 		return
 	}
 	b, _ := s.bot(ws)
@@ -2932,20 +2998,47 @@ func (s *Server) removeMergeForumPost(ctx context.Context, ws *store.Workspace, 
 	if err != nil {
 		return
 	}
-	threadID, msgID, _ := strings.Cut(vals["merge_ready:forum_post"], ":")
-	if vals["merge_ready:archived"] == "1" && threadID == "" && fallbackThreadID == "" {
-		return
-	}
-	if threadID == "" {
-		threadID = fallbackThreadID
-	}
-	if threadID == "" {
+	savedCh, msgID, _ := strings.Cut(vals["merge_ready:forum_post"], ":")
+	if vals["merge_ready:archived"] == "1" && savedCh == "" && fallbackThreadID == "" {
 		return
 	}
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	// Primary path: delete the forum thread completely so the channel stays noise-free.
+	// Text channel path: NEVER delete the channel itself — delete only the PR's card message!
+	if !s.isMergeChannelForum(cctx, b, channelID) || savedCh == channelID {
+		targetCh := savedCh
+		if targetCh == "" {
+			targetCh = channelID
+		}
+		if msgID == "" {
+			return
+		}
+		if err := b.Delete(cctx, targetCh, msgID); err == nil {
+			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:forum_post", "", "merge_ready")
+			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", "", "merge_ready")
+			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:archived", "1", "merge_ready")
+			return
+		} else {
+			log.Printf("deleting merge-ready message %s/%s for %s #%d failed (%v); falling back to edit", targetCh, msgID, ws.Name, num, err)
+			superRef, _ := s.workspaceSuperModel(ws)
+			card := s.buildMergeCard(ws, *it, superRef, wsTestInfo{})
+			_ = b.Edit(cctx, targetCh, msgID, s.mergeReadyDiscordMessage(ws, card, note))
+			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:forum_post", "", "merge_ready")
+			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", "", "merge_ready")
+			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:archived", "1", "merge_ready")
+			return
+		}
+	}
+
+	// Forum channel path: delete the forum thread (or edit + lock & archive on 403).
+	threadID := savedCh
+	if threadID == "" {
+		threadID = fallbackThreadID
+	}
+	if threadID == "" || threadID == channelID {
+		return
+	}
 	if err := b.DeleteThread(cctx, threadID); err == nil {
 		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:forum_post", "", "merge_ready")
 		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", "", "merge_ready")
@@ -2955,13 +3048,12 @@ func (s *Server) removeMergeForumPost(ctx context.Context, ws *store.Workspace, 
 		log.Printf("deleting merge-ready forum thread %s for %s #%d failed (%v); falling back to archive", threadID, ws.Name, num, err)
 	}
 
-	// Fallback path: edit card to Slate + lock & archive thread.
 	superRef, _ := s.workspaceSuperModel(ws)
 	card := s.buildMergeCard(ws, *it, superRef, wsTestInfo{})
 	if msgID != "" {
 		_ = b.Edit(cctx, threadID, msgID, s.mergeReadyDiscordMessage(ws, card, note))
 	}
-	mergedTags := matchingMergeForumTags(cctx, b, forumID, ws.Name, "merged", card)
+	mergedTags := matchingMergeForumTags(cctx, b, channelID, ws.Name, "merged", card)
 	if err := b.ArchiveThread(cctx, threadID, mergedTags, true); err != nil {
 		log.Printf("archiving merge-ready forum thread %s for %s #%d: %v", threadID, ws.Name, num, err)
 		return
@@ -2971,8 +3063,52 @@ func (s *Server) removeMergeForumPost(ctx context.Context, ws *store.Workspace, 
 	_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:archived", "1", "merge_ready")
 }
 
-// mergeReadyDiscordMessage builds a Discord Components V2 Executive Scorecard card (Container +
-// Section + TextDisplay + Separator + ActionRow) matching the /merge-ready web scorecard.
+// conciseAuthorHistory distills explore.summary's author blurb into a single short, clean clause
+// for Discord cards (stripping redundant standing prefixes like "CONTRIBUTOR · " and verbose notes).
+func conciseAuthorHistory(raw, standing string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Strip leading GitHub association prefixes already shown in AuthorStanding.
+	for _, pfx := range []string{
+		"FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "CONTRIBUTOR", "COLLABORATOR", "MEMBER", "OWNER", "NONE",
+		standing,
+	} {
+		if pfx == "" {
+			continue
+		}
+		if len(s) >= len(pfx) && strings.EqualFold(s[:len(pfx)], pfx) {
+			rest := strings.TrimSpace(s[len(pfx):])
+			rest = strings.TrimLeft(rest, "·,;:-–— ")
+			s = strings.TrimSpace(rest)
+		}
+	}
+	if s == "" {
+		return ""
+	}
+	// Keep the first high-signal segment (before " · " or verbose ", mostly ..." / "commit authored").
+	if i := strings.Index(s, " · "); i > 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	if i := strings.Index(strings.ToLower(s), ", mostly "); i > 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	if i := strings.Index(strings.ToLower(s), ", only "); i > 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	if r := []rune(s); len(r) > 72 {
+		cut := string(r[:69])
+		if sp := strings.LastIndex(cut, " "); sp > 40 {
+			cut = cut[:sp]
+		}
+		s = strings.TrimRight(cut, ",;: ") + "…"
+	}
+	return s
+}
+
+// mergeReadyDiscordMessage builds a clean, low-clutter Discord Components V2 card (Container +
+// full-width Header + Purpose + 2-line compact facts + ActionRow) tailored for rapid scanning.
 func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, addressedNote string) discord.Message {
 	const (
 		accentGreen = 0x22c55e // 🟢 Ready to Merge
@@ -2989,149 +3125,108 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 		accent = accentAmber
 	}
 
-	// Header section with inline primary GitHub link accessory:
-	//   - Needs Rebase (no pending CI): Open on GitHub (#partial-pull-merging)
-	//   - Pending CI Approval: Approve CI on GitHub (direct Actions run link)
-	//   - Ready to Merge: Merge on GitHub (#partial-pull-merging)
-	heading := fmt.Sprintf("### [%s] #%d — %s", card.RepoShort, card.Number, card.Title)
-	headerBtnLabel := "Merge on GitHub"
-	headerBtnURL := card.PRURL + "#partial-pull-merging"
-	if addressedNote == "" {
-		switch {
-		case card.HasConflicts:
-			// Never invite running CI while a PR has merge conflicts — rebase first.
-			headerBtnLabel = "Open on GitHub"
-			headerBtnURL = card.PRURL + "#partial-pull-merging"
-		case card.CIAwaitingApproval:
-			headerBtnLabel = "Approve CI on GitHub"
-			if card.CIURL != "" {
-				headerBtnURL = card.CIURL
-			} else {
-				headerBtnURL = card.PRURL + "/checks"
-			}
-		}
-	}
-	// Prominent author callout right under the PR title inside the Header Section.
-	authorHeader := fmt.Sprintf("👤 **%s**", card.Author)
-	if card.AuthorStanding != "" {
-		authorHeader += " · `" + card.AuthorStanding + "`"
-	}
-	if card.AuthorHistory != "" {
-		authorHeader += "\n-# " + card.AuthorHistory
-	}
-	headerComponents := []map[string]any{
-		{"type": 10, "content": heading},
+	// Block 1: Full-width PR title + prominent single-line Author header (no right-side accessory
+	// squeezing the title into narrow lines).
+	headerLines := []string{
+		fmt.Sprintf("### [%s] #%d — %s", card.RepoShort, card.Number, card.Title),
 	}
 	if card.Author != "" {
-		headerComponents = append(headerComponents, map[string]any{"type": 10, "content": authorHeader})
-	}
-	headerSection := map[string]any{
-		"type":       9, // Section
-		"components": headerComponents,
-		"accessory": map[string]any{
-			"type":  2,
-			"style": 5,
-			"label": headerBtnLabel,
-			"url":   headerBtnURL,
-		},
+		var authorParts []string
+		authorParts = append(authorParts, fmt.Sprintf("👤 **%s**", card.Author))
+		if card.AuthorStanding != "" {
+			authorParts = append(authorParts, card.AuthorStanding)
+		}
+		if hist := conciseAuthorHistory(card.AuthorHistory, card.AuthorStanding); hist != "" {
+			authorParts = append(authorParts, hist)
+		}
+		headerLines = append(headerLines, strings.Join(authorParts, " · "))
 	}
 
-	// Executive decision signals: Color-coded Action badge, Risk, CI status, Priority, Touches, Author, Reviewer.
-	var metaLines []string
-	var statusParts []string
+	// Block 2: Plain-English Purpose (or concise fallback bullet) + compact 2-line signals footer.
+	var bodyLines []string
 	if addressedNote != "" {
-		statusParts = append(statusParts, "✅ "+addressedNote)
+		bodyLines = append(bodyLines, "✅ "+addressedNote)
 	} else {
+		if card.PurposePlain != "" {
+			bodyLines = append(bodyLines, card.PurposePlain)
+		} else if len(card.Bullets) > 0 {
+			bodyLines = append(bodyLines, card.Bullets[0])
+		}
+
+		// Line 1 of signals: Action badge · Risk · Priority · Touches (+add/-del)
+		var sigParts []string
 		switch {
 		case card.HasConflicts:
-			statusParts = append(statusParts, "🔴 **Needs Rebase**")
+			sigParts = append(sigParts, "🔴 **Needs Rebase**")
 		case card.CIAwaitingApproval:
-			statusParts = append(statusParts, "🟡 **Needs CI approval**")
+			sigParts = append(sigParts, "🟡 **Needs CI approval**")
 		default:
-			statusParts = append(statusParts, "🟢 **Ready to Merge**")
+			sigParts = append(sigParts, "🟢 **Ready to Merge**")
 		}
 		if card.MergeRiskLabel != "" {
-			risk := card.MergeRiskLabel
-			if card.MergeRiskConfidence != "" && card.MergeRiskNote == card.MergeRiskConfidence {
-				risk += " (" + card.MergeRiskConfidence + ")"
-			}
-			statusParts = append(statusParts, fmt.Sprintf("**Risk:** `%s`", risk))
+			sigParts = append(sigParts, fmt.Sprintf("Risk `%s`", card.MergeRiskLabel))
 		}
-		if !card.CIAwaitingApproval {
+		if !card.CIAwaitingApproval && !card.HasConflicts {
 			if card.CIFailed {
-				statusParts = append(statusParts, "✗ **CI Failed**")
+				sigParts = append(sigParts, "✗ **CI Failed**")
 			} else {
 				for _, gp := range card.GitHubGatePills {
 					if strings.Contains(gp.Label, "CI") {
-						statusParts = append(statusParts, "**"+gp.Label+"**")
+						sigParts = append(sigParts, gp.Label)
 						break
 					}
 				}
 			}
 		}
 		if card.Priority != "" {
-			statusParts = append(statusParts, "**Priority:** `"+card.Priority+"`")
+			sigParts = append(sigParts, "`"+card.Priority+"`")
 		}
-	}
-	metaLines = append(metaLines, strings.Join(statusParts, " · "))
+		if len(card.Touches) > 0 {
+			top := card.Touches
+			if len(top) > 3 {
+				top = top[:3]
+			}
+			quoted := make([]string, 0, len(top))
+			for _, t := range top {
+				quoted = append(quoted, "`"+t+"`")
+			}
+			sigParts = append(sigParts, strings.Join(quoted, ", "))
+		}
+		sigParts = append(sigParts, fmt.Sprintf("`+%d / -%d`", card.Additions, card.Deletions))
+		if len(bodyLines) > 0 {
+			bodyLines = append(bodyLines, "")
+		}
+		bodyLines = append(bodyLines, strings.Join(sigParts, " · "))
 
-	if len(card.Touches) > 0 {
-		quoted := make([]string, 0, len(card.Touches))
-		for _, t := range card.Touches {
-			quoted = append(quoted, "`"+t+"`")
+		// Line 2 of signals (muted Discord subtext): Reviewer + non-zero open items (or "clean").
+		var subParts []string
+		if card.FinalModel != "" {
+			subParts = append(subParts, "Reviewed by "+card.FinalModel)
+		} else if card.ModelsSummary != "" {
+			subParts = append(subParts, "Reviewed by "+card.ModelsSummary)
 		}
-		touchLine := "**Touches:** " + strings.Join(quoted, " · ")
-		diffPart := fmt.Sprintf("`+%d / -%d`", card.Additions, card.Deletions)
-		if card.FileCount > 0 {
-			diffPart += fmt.Sprintf(" · %d files", card.FileCount)
+		if len(card.Findings) > 0 {
+			var openParts []string
+			for _, f := range card.Findings {
+				if f.Count > 0 {
+					openParts = append(openParts, fmt.Sprintf("%d %s", f.Count, strings.ToLower(f.Label)))
+				}
+			}
+			if len(openParts) > 0 {
+				subParts = append(subParts, strings.Join(openParts, " · "))
+			} else {
+				subParts = append(subParts, "0 open items")
+			}
 		}
 		if card.ShortSHA != "" {
-			diffPart += " · `" + card.ShortSHA + "`"
+			subParts = append(subParts, card.ShortSHA)
 		}
-		touchLine += " (" + diffPart + ")"
-		metaLines = append(metaLines, touchLine)
-	} else {
-		diffLine := fmt.Sprintf("**Diff:** `+%d / -%d`", card.Additions, card.Deletions)
-		if card.ShortSHA != "" {
-			diffLine += " · `" + card.ShortSHA + "`"
+		if len(subParts) > 0 {
+			bodyLines = append(bodyLines, "-# "+strings.Join(subParts, " · "))
 		}
-		metaLines = append(metaLines, diffLine)
 	}
 
-	var reviewParts []string
-	if card.FinalModel != "" {
-		lbl := "`" + card.FinalModel + "`"
-		if card.AlreadySuper {
-			lbl = "✦ " + lbl
-		}
-		reviewParts = append(reviewParts, "**Reviewed by:** "+lbl)
-	} else if card.ModelsSummary != "" {
-		reviewParts = append(reviewParts, "**Reviewed by:** "+card.ModelsSummary)
-	}
-	if len(card.Findings) > 0 {
-		var fParts []string
-		for _, f := range card.Findings {
-			fParts = append(fParts, fmt.Sprintf("%s: %d", f.Label, f.Count))
-		}
-		reviewParts = append(reviewParts, "**Open items:** "+strings.Join(fParts, " · "))
-	}
-	if len(reviewParts) > 0 {
-		metaLines = append(metaLines, strings.Join(reviewParts, " · "))
-	}
-
-	// Plain-English Purpose (matching web Executive Scorecard), falling back to concise bullets.
-	var bodyBlock string
-	if card.PurposePlain != "" {
-		bodyBlock = "**Purpose:** " + card.PurposePlain
-	} else if len(card.Bullets) > 0 {
-		var bulletLines []string
-		for _, b := range card.Bullets {
-			bulletLines = append(bulletLines, "• "+b)
-		}
-		bodyBlock = strings.Join(bulletLines, "\n")
-	}
-
-	// Bottom action row buttons inside the card container.
+	// Block 3: Clean single bottom ActionRow (all actions together, no cramped header button).
 	shaPrefix := card.HeadSHA
 	if len(shaPrefix) > 12 {
 		shaPrefix = shaPrefix[:12]
@@ -3142,21 +3237,40 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 			"type": 2, "style": 2, "label": "Addressed", "custom_id": "mr:done", "disabled": true,
 		})
 	} else {
+		switch {
+		case card.HasConflicts:
+			if !card.RebaseRequested {
+				actionButtons = append(actionButtons, map[string]any{
+					"type": 2, "style": 1, "label": "Ask Author to Rebase", "custom_id": fmt.Sprintf("rb:%d:%d:%s", ws.ID, card.Number, shaPrefix),
+				})
+			}
+			actionButtons = append(actionButtons, map[string]any{
+				"type": 2, "style": 5, "label": "Open on GitHub", "url": card.PRURL + "#partial-pull-merging",
+			})
+		case card.CIAwaitingApproval:
+			ciLink := card.CIURL
+			if ciLink == "" {
+				ciLink = card.PRURL + "/checks"
+			}
+			actionButtons = append(actionButtons, map[string]any{
+				"type": 2, "style": 5, "label": "Approve CI on GitHub", "url": ciLink,
+			})
+		default:
+			actionButtons = append(actionButtons, map[string]any{
+				"type": 2, "style": 5, "label": "Merge on GitHub", "url": card.PRURL + "#partial-pull-merging",
+			})
+		}
+
 		rwStyle := 1
 		if card.HasConflicts && !card.RebaseRequested {
-			actionButtons = append(actionButtons, map[string]any{
-				"type": 2, "style": 1, "label": "Ask Author to Rebase", "custom_id": fmt.Sprintf("rb:%d:%d:%s", ws.ID, card.Number, shaPrefix),
-			})
 			rwStyle = 2
 		}
 		actionButtons = append(actionButtons, map[string]any{
 			"type": 2, "style": rwStyle, "label": "Request Re-Work", "custom_id": fmt.Sprintf("rw:%d:%d:%s", ws.ID, card.Number, shaPrefix),
 		})
-		if card.CanSuperReview {
+		if card.CanSuperReview && !card.AlreadySuper {
 			lbl := "Frontier Review"
-			if card.AlreadySuper {
-				lbl = "Steered Frontier Review"
-			} else if card.SuperModelLabel != "" {
+			if card.SuperModelLabel != "" {
 				cand := "Frontier Review (" + card.SuperModelLabel + ")"
 				if len(cand) <= 75 {
 					lbl = cand
@@ -3172,20 +3286,19 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 			"type": 2, "style": 5, "label": "Scorecard", "url": fmt.Sprintf("%s%s/merge-ready#pr-%d", base, ws.Path(), card.Number),
 		})
 	}
-	if addressedNote == "" && card.CIFailed && card.CIURL != "" {
+	if addressedNote == "" && card.CIFailed && !card.CIAwaitingApproval && !card.HasConflicts && card.CIURL != "" && len(actionButtons) < 5 {
 		actionButtons = append(actionButtons, map[string]any{
 			"type": 2, "style": 5, "label": "CI Logs", "url": card.CIURL,
 		})
 	}
 
 	inner := []any{
-		headerSection,
-		map[string]any{"type": 10, "content": strings.Join(metaLines, "\n")},
+		map[string]any{"type": 10, "content": strings.Join(headerLines, "\n")},
 	}
-	if bodyBlock != "" {
+	if len(bodyLines) > 0 {
 		inner = append(inner,
 			map[string]any{"type": 14, "divider": true, "spacing": 1},
-			map[string]any{"type": 10, "content": bodyBlock},
+			map[string]any{"type": 10, "content": strings.Join(bodyLines, "\n")},
 		)
 	}
 	if len(actionButtons) > 0 {

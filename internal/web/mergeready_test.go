@@ -254,7 +254,9 @@ type mockMergeDiscord struct {
 	forbidDelete  bool
 	activeThreads []map[string]any
 	archThreads   []map[string]any
+	textMessages  []map[string]any
 	nextThreadNum int
+	nextMsgNum    int
 	srv           *httptest.Server
 }
 
@@ -271,6 +273,7 @@ func startMockMergeDiscord(t *testing.T) *mockMergeDiscord {
 		forbidDel := m.forbidDelete
 		active := m.activeThreads
 		arch := m.archThreads
+		tmsgs := m.textMessages
 		m.mu.Unlock()
 
 		switch {
@@ -282,6 +285,13 @@ func startMockMergeDiscord(t *testing.T) *mockMergeDiscord {
 			io.WriteString(w, `[{"id":"f-merge","name":"ready-to-merge","type":15},{"id":"t1","name":"general","type":0}]`)
 		case r.Method == http.MethodGet && r.URL.Path == "/channels/f-merge":
 			io.WriteString(w, `{"id":"f-merge","guild_id":"g1","name":"ready-to-merge","type":15,"available_tags":[{"id":"tag-r","name":"r"},{"id":"tag-r2","name":"r2"},{"id":"tag-ready","name":"ready-to-merge"},{"id":"tag-merged","name":"merged"},{"id":"tag-low","name":"low-risk"},{"id":"tag-high","name":"medium-high"},{"id":"tag-p1","name":"P1"},{"id":"tag-bug","name":"bug"}]}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/channels/t1":
+			io.WriteString(w, `{"id":"t1","guild_id":"g1","name":"general","type":0}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/channels/t1/messages":
+			if tmsgs == nil {
+				tmsgs = []map[string]any{}
+			}
+			_ = json.NewEncoder(w).Encode(tmsgs)
 		case r.Method == http.MethodGet && r.URL.Path == "/guilds/g1/threads/active":
 			_ = json.NewEncoder(w).Encode(map[string]any{"threads": active})
 		case r.Method == http.MethodGet && r.URL.Path == "/channels/f-merge/threads/archived/public":
@@ -292,6 +302,13 @@ func startMockMergeDiscord(t *testing.T) *mockMergeDiscord {
 			n := m.nextThreadNum
 			m.mu.Unlock()
 			fmt.Fprintf(w, `{"id":"th-mr-%d","message":{"id":"msg-mr-%d"}}`, n, n)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages"):
+			m.mu.Lock()
+			m.nextMsgNum++
+			n := m.nextMsgNum
+			m.mu.Unlock()
+			chID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/channels/"), "/messages")
+			fmt.Fprintf(w, `{"id":"msg-txt-%d","channel_id":%q}`, n, chID)
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/channels/"):
 			if forbidDel {
 				w.WriteHeader(http.StatusForbidden)
@@ -301,8 +318,6 @@ func startMockMergeDiscord(t *testing.T) *mockMergeDiscord {
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPatch:
 			io.WriteString(w, `{}`)
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages"):
-			io.WriteString(w, `{"id":"msg-err","channel_id":"th-mr-1"}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -725,9 +740,9 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 		t.Fatalf("expected 400 for bad role snowflake, got %d", code)
 	}
 	if code, _, _ := c.post("/w/o/r/settings/discord/merge-channel", url.Values{
-		"csrf": {c.csrf()}, "merge_channel": {"t1"}, "merge_role": {"999888"},
+		"csrf": {c.csrf()}, "merge_channel": {"unknown-chan"}, "merge_role": {"999888"},
 	}); code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for non-forum channel, got %d", code)
+		t.Fatalf("expected 400 for unknown channel, got %d", code)
 	}
 	if code, _, _ := c.post("/w/o/r/settings/discord/merge-channel", url.Values{
 		"csrf": {c.csrf()}, "merge_channel": {"f-merge"}, "merge_role": {"999888"},
@@ -810,11 +825,11 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 		"Merge on GitHub",
 		"#partial-pull-merging",
 		"✓ CI Done",
-		"`helios` · `tests`",
+		"`helios`, `tests`",
 		"First-time contributor",
 		"Cuts decode latency by 14% on Blackwell speculative decoding.",
-		"deepseek-4.1-flash-1017",
-		"Medium-High (82%)",
+		"Reviewed by deepseek-4.1-flash-1017",
+		"Risk `Medium-High`",
 		"Request Re-Work",
 		"Frontier Review (gemini-4-neon)",
 		"Scorecard",
@@ -866,8 +881,8 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 	for _, r := range md.snapshot() {
 		if r.Method == http.MethodPatch && r.Path == "/channels/th-mr-1/messages/msg-mr-1" {
 			if strings.Contains(r.Raw, `"accent_color":2278750`) && // 0x22c55e green
-				strings.Contains(r.Raw, "gemini-4-neon") &&
-				strings.Contains(r.Raw, "Steered Frontier Review") {
+				strings.Contains(r.Raw, "Reviewed by gemini-4-neon") &&
+				!strings.Contains(r.Raw, "Frontier Review (gemini-4-neon)") {
 				editedInPlace = true
 			}
 		}
@@ -1259,5 +1274,104 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 	_, afterRefresh := c.get("/merge-ready")
 	if strings.Contains(afterRefresh, "Cross-repo fallback archive PR") {
 		t.Fatalf("merged PR #30 still appeared on /merge-ready after Sync from GitHub")
+	}
+}
+
+func TestMergeReadyDiscordTextChannelFlow(t *testing.T) {
+	md := startMockMergeDiscord(t)
+	e := newEnv(t)
+	gh := &recordingMergeGH{}
+	e.ui.gh = gh
+
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, _ := ed25519.GenerateKey(nil)
+	_ = e.st.SetDiscordBot(ws, "good-token", hex.EncodeToString(pub), derek)
+
+	// Select regular #text channel ("t1", type 0) in Settings -> Discord.
+	c := e.signIn("derek")
+	if code, _, _ := c.post("/w/o/r/settings/discord/merge-channel", url.Values{
+		"csrf": {c.csrf()}, "merge_channel": {"t1"}, "merge_role": {""},
+	}); code != http.StatusSeeOther {
+		t.Fatalf("expected 303 saving text merge channel, got %d", code)
+	}
+
+	type prSeed = struct {
+		title, author, association, headSHA, reviewedSHA string
+		draft                                            bool
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
+		finalModel, lensModel, superModel                string
+	}
+	c41, _, _ := seedPRReview(t, e, ws, 41, prSeed{
+		title:       "Fix rename fallback on mergerfs",
+		author:      "jcartu",
+		association: "CONTRIBUTOR",
+		headSHA:     "4141414141414141414141414141414141414141",
+		reviewedSHA: "4141414141414141414141414141414141414141",
+		labels:      []string{"priority:P2", "bug"},
+		explore:     "**Author:** jcartu (CONTRIBUTOR · 15 merged / 4 closed / 6 open PRs in 180 days, mostly helios and docs · commit authored as foo)\n**Motivation:** Falls back to hard link when RENAME_NOREPLACE fails.\n",
+		summary:     "### Recommendation: Ready To Merge\n\n- **Blockers:** 0 | **Should Fix:** 0 | **Simplify:** 2 | **Nits:** 2\n\nClean fallback.\n",
+		risk:        "low",
+		finalModel:  "gemini-4-neon",
+		superModel:  "gemini-4-neon",
+	})
+
+	// Empty text channel & sync: deletes old messages in t1 and posts card directly to /channels/t1/messages!
+	md.mu.Lock()
+	md.textMessages = []map[string]any{{"id": "old-msg-1"}, {"id": "old-msg-2"}}
+	md.mu.Unlock()
+	code, loc, _ := c.post("/w/o/r/settings/discord/merge-sync", url.Values{
+		"csrf":  {c.csrf()},
+		"empty": {"1"},
+	})
+	if code != http.StatusSeeOther || !strings.Contains(loc, "cleared+2+old+posts") || !strings.Contains(loc, "posted+1+actionable+PRs") {
+		t.Fatalf("text channel empty & sync: status=%d loc=%q", code, loc)
+	}
+	var deletedOld1, deletedOld2, postedTextCard bool
+	for _, r := range md.snapshot() {
+		if r.Method == http.MethodDelete && r.Path == "/channels/t1/messages/old-msg-1" {
+			deletedOld1 = true
+		}
+		if r.Method == http.MethodDelete && r.Path == "/channels/t1/messages/old-msg-2" {
+			deletedOld2 = true
+		}
+		if r.Method == http.MethodPost && r.Path == "/channels/t1/messages" {
+			if strings.Contains(r.Raw, `"flags":32768`) &&
+				strings.Contains(r.Raw, "👤 **jcartu** · Contributor · 15 merged / 4 closed / 6 open PRs in 180 days") &&
+				!strings.Contains(r.Raw, "CONTRIBUTOR ·") &&
+				!strings.Contains(r.Raw, "mostly helios") &&
+				strings.Contains(r.Raw, "Merge on GitHub") {
+				postedTextCard = true
+			}
+		}
+		if r.Method == http.MethodPost && strings.Contains(r.Path, "/threads") {
+			t.Fatalf("text channel must NOT create forum threads: %+v", r)
+		}
+	}
+	if !deletedOld1 || !deletedOld2 || !postedTextCard {
+		t.Fatalf("text channel sync mismatch: del1=%v del2=%v posted=%v reqs=%+v", deletedOld1, deletedOld2, postedTextCard, md.snapshot())
+	}
+
+	// Removing the PR card deletes ONLY /channels/t1/messages/msg-txt-1 — NEVER DELETE /channels/t1!
+	vals, _ := e.st.CaseValues(c41.UUID)
+	if vals["merge_ready:forum_post"] != "t1:msg-txt-1" {
+		t.Fatalf("unexpected saved post pointer: %q", vals["merge_ready:forum_post"])
+	}
+	e.ui.removeMergeForumPost(t.Context(), ws, 41, "t1", "Merged on GitHub")
+	deletedCard := false
+	for _, r := range md.snapshot() {
+		if r.Method == http.MethodDelete && r.Path == "/channels/t1" {
+			t.Fatalf("BUG: removeMergeForumPost must NEVER delete the text channel itself!")
+		}
+		if r.Method == http.MethodDelete && r.Path == "/channels/t1/messages/msg-txt-1" {
+			deletedCard = true
+		}
+	}
+	if !deletedCard {
+		t.Fatalf("expected DELETE /channels/t1/messages/msg-txt-1; reqs=%+v", md.snapshot())
 	}
 }

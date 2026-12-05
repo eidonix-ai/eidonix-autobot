@@ -334,9 +334,73 @@ func (b Bot) Reply(ctx context.Context, channel, messageID string, m Message) (*
 	return b.Send(ctx, channel, m)
 }
 
-// Delete removes messageID from channel.
+// Delete removes messageID from channel. Treating 404 as nil keeps removal idempotent.
 func (b Bot) Delete(ctx context.Context, channel, messageID string) error {
-	return b.call(ctx, "DELETE", "/channels/"+channel+"/messages/"+messageID, nil, nil)
+	err := b.call(ctx, "DELETE", "/channels/"+channel+"/messages/"+messageID, nil, nil)
+	if err != nil {
+		var de *Error
+		if errors.As(err, &de) && de.Status == http.StatusNotFound {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// EmptyTextChannel deletes messages in a regular text channel so an action-only queue starts clean.
+// Fails fast on 403 Missing Permissions so the caller gets an immediate actionable error.
+func (b Bot) EmptyTextChannel(ctx context.Context, channelID string) (deleted, failed int, err error) {
+	before := ""
+	var ids []string
+	seen := map[string]bool{}
+	for page := 0; page < 20; page++ {
+		path := "/channels/" + channelID + "/messages?limit=100"
+		if before != "" {
+			path += "&before=" + before
+		}
+		var batch []struct {
+			ID string `json:"id"`
+		}
+		if err := b.call(ctx, "GET", path, nil, &batch); err != nil {
+			return 0, 0, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for _, m := range batch {
+			if m.ID != "" && !seen[m.ID] {
+				seen[m.ID] = true
+				ids = append(ids, m.ID)
+			}
+		}
+		lastID := batch[len(batch)-1].ID
+		if len(batch) < 100 || lastID == "" || lastID == before {
+			break
+		}
+		before = lastID
+	}
+	var firstErr error
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return deleted, failed, ctx.Err()
+		}
+		if derr := b.Delete(ctx, channelID, id); derr != nil {
+			var de *Error
+			if errors.As(derr, &de) && de.Status == http.StatusForbidden {
+				return deleted, len(ids) - deleted, fmt.Errorf("Discord refused to delete messages (%s) — grant the bot \"Manage Messages\" permission in this channel and try again", de.Message)
+			}
+			if firstErr == nil {
+				firstErr = derr
+			}
+			failed++
+		} else {
+			deleted++
+		}
+	}
+	if deleted == 0 && failed > 0 && firstErr != nil {
+		return 0, failed, firstErr
+	}
+	return deleted, failed, nil
 }
 
 // DeleteThread removes a forum thread completely so resolved items leave no clutter in the channel.
