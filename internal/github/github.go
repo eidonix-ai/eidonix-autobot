@@ -752,3 +752,100 @@ func (c *Client) MergePullRequest(ctx context.Context, token, name string, numbe
 func (c *Client) ClosePullRequest(ctx context.Context, token, name string, number int) error {
 	return c.send(ctx, http.MethodPatch, token, fmt.Sprintf("/repos/%s/pulls/%d", name, number), map[string]any{"state": "closed"}, nil)
 }
+
+// OpenPRConflict is the lightweight mergeability snapshot for one open PR returned by a single
+// GitHub GraphQL query (avoiding N per-PR REST calls when herding stale merge conflicts).
+type OpenPRConflict struct {
+	Number    int
+	Title     string
+	Author    string
+	Body      string
+	HeadSHA   string
+	BaseRef   string
+	Draft     bool
+	Mergeable string // "MERGEABLE", "CONFLICTING", or "UNKNOWN"
+	UpdatedAt time.Time
+}
+
+const openPRConflictsQuery = `query($owner: String!, $repo: String!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes {
+        number
+        title
+        isDraft
+        mergeable
+        headRefOid
+        baseRefName
+        updatedAt
+        body
+        author { login }
+      }
+    }
+  }
+}`
+
+// OpenPRConflicts returns mergeability status for up to 100 open pull requests on owner/repo in a
+// single GitHub GraphQL API call.
+func (c *Client) OpenPRConflicts(ctx context.Context, token, name string) ([]OpenPRConflict, error) {
+	owner, repo, ok := strings.Cut(name, "/")
+	if !ok || owner == "" || repo == "" {
+		return nil, fmt.Errorf("invalid repository name %q", name)
+	}
+	payload := map[string]any{
+		"query":     openPRConflictsQuery,
+		"variables": map[string]any{"owner": owner, "repo": repo},
+	}
+	var resp struct {
+		Data struct {
+			Repository *struct {
+				PullRequests struct {
+					Nodes []struct {
+						Number      int       `json:"number"`
+						Title       string    `json:"title"`
+						IsDraft     bool      `json:"isDraft"`
+						Mergeable   string    `json:"mergeable"`
+						HeadRefOID  string    `json:"headRefOid"`
+						BaseRefName string    `json:"baseRefName"`
+						UpdatedAt   time.Time `json:"updatedAt"`
+						Body        string    `json:"body"`
+						Author      *struct {
+							Login string `json:"login"`
+						} `json:"author"`
+					} `json:"nodes"`
+				} `json:"pullRequests"`
+			} `json:"repository"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := c.send(ctx, http.MethodPost, token, "/graphql", payload, &resp); err != nil {
+		return nil, err
+	}
+	if len(resp.Errors) > 0 && (resp.Data.Repository == nil || len(resp.Data.Repository.PullRequests.Nodes) == 0) {
+		return nil, fmt.Errorf("GitHub GraphQL error: %s", resp.Errors[0].Message)
+	}
+	if resp.Data.Repository == nil {
+		return nil, nil
+	}
+	out := make([]OpenPRConflict, 0, len(resp.Data.Repository.PullRequests.Nodes))
+	for _, n := range resp.Data.Repository.PullRequests.Nodes {
+		author := ""
+		if n.Author != nil {
+			author = n.Author.Login
+		}
+		out = append(out, OpenPRConflict{
+			Number:    n.Number,
+			Title:     n.Title,
+			Author:    author,
+			Body:      n.Body,
+			HeadSHA:   n.HeadRefOID,
+			BaseRef:   n.BaseRefName,
+			Draft:     n.IsDraft,
+			Mergeable: strings.ToUpper(strings.TrimSpace(n.Mergeable)),
+			UpdatedAt: n.UpdatedAt,
+		})
+	}
+	return out, nil
+}

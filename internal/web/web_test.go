@@ -123,6 +123,9 @@ func (fakeGitHub) MergePullRequest(_ context.Context, _, _ string, _ int, sha, _
 func (fakeGitHub) ClosePullRequest(_ context.Context, _, _ string, _ int) error {
 	return nil
 }
+func (fakeGitHub) OpenPRConflicts(_ context.Context, _, _ string) ([]github.OpenPRConflict, error) {
+	return nil, nil
+}
 
 func (fakeGitHub) PRMergeGate(_ context.Context, _, _ string, _ int, _ string) (*github.PRGate, error) {
 	ok := true

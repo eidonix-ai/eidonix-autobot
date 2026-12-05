@@ -601,6 +601,68 @@ func (b Bot) LookupGuildMemberID(ctx context.Context, guildID, handle string) (s
 	return "", nil
 }
 
+// SendDM opens (or reuses) a direct-message channel with userID and posts m to it.
+func (b Bot) SendDM(ctx context.Context, userID string, m Message) (*Posted, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil, errors.New("empty Discord user ID")
+	}
+	var dm struct {
+		ID string `json:"id"`
+	}
+	if err := b.call(ctx, "POST", "/users/@me/channels", map[string]any{"recipient_id": userID}, &dm); err != nil {
+		return nil, err
+	}
+	if dm.ID == "" {
+		return nil, errors.New("Discord returned no DM channel ID")
+	}
+	return b.Send(ctx, dm.ID, m)
+}
+
+// PurgeHumanMessagesOlderThan deletes non-bot, non-pinned messages in channelID whose timestamp is
+// older than maxAge relative to now (defaulting to time.Now()). Bot cards and pinned notes are never touched.
+func (b Bot) PurgeHumanMessagesOlderThan(ctx context.Context, channelID string, maxAge time.Duration, now time.Time) (int, error) {
+	if channelID == "" || maxAge <= 0 {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var msgs []struct {
+		ID        string    `json:"id"`
+		Timestamp time.Time `json:"timestamp"`
+		Pinned    bool      `json:"pinned"`
+		Author    struct {
+			Bot bool `json:"bot"`
+		} `json:"author"`
+	}
+	if err := b.call(ctx, "GET", "/channels/"+channelID+"/messages?limit=100", nil, &msgs); err != nil {
+		return 0, err
+	}
+	cutoff := now.Add(-maxAge)
+	deleted := 0
+	for _, m := range msgs {
+		if ctx.Err() != nil {
+			return deleted, ctx.Err()
+		}
+		if m.ID == "" || m.Author.Bot || m.Pinned {
+			continue
+		}
+		if m.Timestamp.IsZero() || m.Timestamp.After(cutoff) {
+			continue
+		}
+		if derr := b.Delete(ctx, channelID, m.ID); derr != nil {
+			var de *Error
+			if errors.As(derr, &de) && de.Status == http.StatusForbidden {
+				return deleted, derr
+			}
+			continue
+		}
+		deleted++
+	}
+	return deleted, nil
+}
+
 // RecentMessages reads up to limit messages in channelID before beforeID (oldest first).
 func (b Bot) RecentMessages(ctx context.Context, channelID, beforeID string, limit int) ([]ChatMessage, error) {
 	if limit <= 0 || limit > 50 {

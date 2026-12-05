@@ -64,8 +64,12 @@ type Server struct {
 	running      liveRuns      // the workflow runs and agent runs going on, to stop them (see stop.go)
 	slots        slots         // the runs that count against their workspace's limit (see queue.go)
 	pool         *providerPool // load-balancing & failover state across providers (see providerpool.go)
-	mergeGates     prGateCache // 2-minute TTL cache of live GitHub CI & merge-conflict status per PR
-	mergeDiscordMu sync.Mutex  // serializes ordered Discord #text channel slot updates & removals
+	mergeGates     prGateCache          // 2-minute TTL cache of live GitHub CI & merge-conflict status per PR
+	mergeDiscordMu sync.Mutex           // serializes ordered Discord #text channel slot updates & removals
+	herdMu         sync.Mutex           // guards lastHerdAt and lastPurgeAt
+	lastHerdAt     map[int64]time.Time  // per-workspace throttle for 2d/7d conflict herding
+	lastPurgeAt    map[string]time.Time // per-channel throttle for 24h non-bot chat purge
+	nowFn          func() time.Time     // optional clock override for unit tests
 }
 
 // GitHub is what the web interface asks of GitHub. *github.Client is the real one; tests use a fake.
@@ -82,6 +86,7 @@ type GitHub interface {
 	CreatePullRequest(ctx context.Context, token, name, title, body, head, base string, draft bool) (int, string, error)
 	MergePullRequest(ctx context.Context, token, name string, number int, sha, method string) (string, error)
 	ClosePullRequest(ctx context.Context, token, name string, number int) error
+	OpenPRConflicts(ctx context.Context, token, name string) ([]github.OpenPRConflict, error)
 	PRMergeGate(ctx context.Context, token, name string, number int, headSHA string) (*github.PRGate, error)
 	RepoLabels(ctx context.Context, token, name string) ([]github.RepoLabel, error)
 	AddLabels(ctx context.Context, token, name string, number int, labels []string) error

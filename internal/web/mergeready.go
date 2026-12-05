@@ -563,6 +563,9 @@ func (s *Server) WarmMergeGates(ctx context.Context) {
 		dctx, dcancel := context.WithTimeout(ctx, 30*time.Second)
 		defer dcancel()
 		s.reconcileMergeQueueDiscord(dctx, wsByID, rawItems, gatesByKey)
+		hctx, hcancel := context.WithTimeout(ctx, 45*time.Second)
+		defer hcancel()
+		s.herdConflictedPRs(hctx, wsByID)
 	}
 	warm()
 	t := time.NewTicker(2 * time.Minute)
@@ -2411,11 +2414,7 @@ func (s *Server) askAuthorToRebase(w http.ResponseWriter, r *http.Request) {
 	if baseRef == "" {
 		baseRef = "main"
 	}
-	mention := ""
-	if it.Author != "" {
-		mention = "@" + it.Author + " "
-	}
-	body := fmt.Sprintf("Hi %s— this PR currently has merge conflicts with `%s`.\n\nCould you please rebase onto `%s` (or merge `%s` into your branch) and push an update so CI and final merge can proceed? Thanks!", mention, baseRef, baseRef, baseRef)
+	body := rebaseRequestComment(it.Author, baseRef)
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	if _, _, err := s.gh.Comment(ctx, token, ws.Name, num, body); err != nil {
@@ -2427,9 +2426,11 @@ func (s *Server) askAuthorToRebase(w http.ResponseWriter, r *http.Request) {
 		shaMark = "requested"
 	}
 	_ = s.st.SetCaseValue(it.CaseUUID, "rebase_requested_sha", shaMark, "rebase")
+	_ = s.st.SetCaseValue(it.CaseUUID, "rebase_requested_at", s.clockNow().UTC().Format(time.RFC3339), "rebase")
 	if it.HeadSHA != "" {
 		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:dismissed_sha", it.HeadSHA, "merge_ready")
 	}
+	go s.sendAuthorDiscordDM(context.Background(), ws, it.Author, it.AuthorDiscord, "", rebaseRequestDM(ws.Name, num, it.Title, baseRef))
 	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("asked @%s to rebase pull request #%d onto %s", it.Author, num, baseRef))
 	go s.removeMergeForumPost(context.Background(), ws, num, "", fmt.Sprintf("Asked @%s to rebase (%s)", it.Author, me(r).Name()))
 	redirectWith("notice", fmt.Sprintf("Asked @%s to rebase %s #%d onto %s.", it.Author, ws.Name, num, baseRef))
@@ -3181,7 +3182,8 @@ func (s *Server) reconcileMergeQueueDiscord(ctx context.Context, wsByID map[int6
 		return
 	}
 
-	// Regular #text channels: ordered top-to-bottom Green -> Yellow -> Red slot reconciliation.
+	// Regular #text channels: ordered top-to-bottom Green -> Yellow -> Red slot reconciliation,
+	// plus periodic 24-hour sweep of non-bot, non-pinned human chat messages.
 	for channelID, groupWS := range textGroups {
 		var groupItems []store.MergeReadyItem
 		for _, it := range rawItems {
@@ -3190,6 +3192,7 @@ func (s *Server) reconcileMergeQueueDiscord(ctx context.Context, wsByID map[int6
 			}
 		}
 		s.syncMergeTextChannelOrdered(ctx, channelID, textBot[channelID], groupWS, groupItems, gatesByKey, 0, 0)
+		s.maybePurgeMergeChannelChat(ctx, channelID, textBot[channelID])
 	}
 
 	// Forum channels: post Red -> Yellow -> Green so newest threads (Green) sit at the top.
@@ -3972,12 +3975,8 @@ func (s *Server) mergeReadyClick(w http.ResponseWriter, ws *store.Workspace, bod
 		if baseRef == "" {
 			baseRef = "main"
 		}
-		mention := ""
-		if it.Author != "" {
-			mention = "@" + it.Author + " "
-		}
-		commentBody := fmt.Sprintf("Hi %s— this PR currently has merge conflicts with `%s`.\n\nCould you please rebase onto `%s` (or merge `%s` into your branch) and push an update so CI and final merge can proceed? Thanks!", mention, baseRef, baseRef, baseRef)
-		w.Write(discord.Private(fmt.Sprintf("Asking @%s to rebase PR #%d onto `%s` and removing this post until they push.", it.Author, act.num, baseRef)))
+		commentBody := rebaseRequestComment(it.Author, baseRef)
+		w.Write(discord.Private(fmt.Sprintf("Asking @%s to rebase PR #%d onto `%s` (GitHub + Discord DM, 7-day auto-close notice) and removing this card until they push.", it.Author, act.num, baseRef)))
 		go func(wsCopy *store.Workspace, itemCopy store.MergeReadyItem, tok, msgBody, base, who, threadID string) {
 			defer survive("discord rebase click", nil)
 			bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -3994,9 +3993,11 @@ func (s *Server) mergeReadyClick(w http.ResponseWriter, ws *store.Workspace, bod
 				shaMark = "requested"
 			}
 			_ = s.st.SetCaseValue(itemCopy.CaseUUID, "rebase_requested_sha", shaMark, "rebase")
+			_ = s.st.SetCaseValue(itemCopy.CaseUUID, "rebase_requested_at", s.clockNow().UTC().Format(time.RFC3339), "rebase")
 			if itemCopy.HeadSHA != "" {
 				_ = s.st.SetCaseValue(itemCopy.CaseUUID, "merge_ready:dismissed_sha", itemCopy.HeadSHA, "merge_ready")
 			}
+			s.sendAuthorDiscordDM(bgCtx, wsCopy, itemCopy.Author, itemCopy.AuthorDiscord, "", rebaseRequestDM(wsCopy.Name, itemCopy.Number, itemCopy.Title, base))
 			_ = s.st.AddEvent(wsCopy.ID, nil, fmt.Sprintf("asked @%s to rebase pull request #%d onto %s via Discord by %s", itemCopy.Author, itemCopy.Number, base, who))
 			s.removeMergeForumPost(bgCtx, wsCopy, itemCopy.Number, threadID, fmt.Sprintf("Asked @%s to rebase (%s)", itemCopy.Author, who))
 		}(act.targetWS, *it, token, commentBody, baseRef, act.who, act.channelID)
@@ -4184,5 +4185,302 @@ func (s *Server) mergeReadyModalSubmit(w http.ResponseWriter, ws *store.Workspac
 
 	default:
 		w.Write(discord.Private("Unknown modal action."))
+	}
+}
+
+const (
+	conflictNudgeDelay  = 48 * time.Hour     // wait 2 days of merge conflicts before nudging author
+	conflictCloseDelay  = 7 * 24 * time.Hour // wait 7 days after rebase nudge before auto-closing
+	conflictHerdEvery   = 10 * time.Minute   // GraphQL conflict scan cadence per workspace
+	chatPurgeMaxAge     = 24 * time.Hour     // delete non-bot, non-pinned messages in #autobot after 24h
+	chatPurgeEvery      = 10 * time.Minute   // non-bot chat sweep cadence per #text merge channel
+	maxHerdActionsSweep = 5                  // burst cap on nudges/closes per workspace per sweep
+)
+
+func (s *Server) clockNow() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
+}
+
+func rebaseRequestComment(author, baseRef string) string {
+	if strings.TrimSpace(baseRef) == "" {
+		baseRef = "main"
+	}
+	mention := ""
+	if strings.TrimSpace(author) != "" {
+		mention = "@" + strings.TrimSpace(author) + " "
+	}
+	return fmt.Sprintf(
+		"Hi %s— this PR currently has merge conflicts with `%s`.\n\n"+
+			"Could you please rebase onto `%s` (or merge `%s` into your branch) and push an update so review, CI, and merge can proceed?\n\n"+
+			"*Note: If this PR isn't rebased within **7 days**, Autobot will automatically close it to keep the review queue clean. You're always welcome to rebase and reopen it anytime!*",
+		mention, baseRef, baseRef, baseRef,
+	)
+}
+
+func rebaseRequestDM(wsName string, number int, title, baseRef string) string {
+	if strings.TrimSpace(baseRef) == "" {
+		baseRef = "main"
+	}
+	prURL := fmt.Sprintf("https://github.com/%s/pull/%d", wsName, number)
+	label := fmt.Sprintf("**%s #%d**", wsName, number)
+	if t := strings.TrimSpace(title); t != "" {
+		label += fmt.Sprintf(" (%s)", t)
+	}
+	return fmt.Sprintf(
+		"Hi! Your PR %s currently has merge conflicts with `%s`:\n%s\n\n"+
+			"Could you please rebase onto `%s` and push an update when you get a chance? "+
+			"If it isn't rebased within **7 days**, Autobot will automatically close it (you can always rebase and reopen it anytime).",
+		label, baseRef, prURL, baseRef,
+	)
+}
+
+func autoCloseConflictComment(author, baseRef string) string {
+	if strings.TrimSpace(baseRef) == "" {
+		baseRef = "main"
+	}
+	mention := ""
+	if strings.TrimSpace(author) != "" {
+		mention = "@" + strings.TrimSpace(author) + " "
+	}
+	return fmt.Sprintf(
+		"Hi %s— closing this PR automatically because it has remained un-rebased with merge conflicts against `%s` for 7 days since the rebase reminder.\n\n"+
+			"Whenever you're ready, feel free to rebase onto `%s` and reopen it — Autobot will automatically pick it back up!",
+		mention, baseRef, baseRef,
+	)
+}
+
+func autoCloseConflictDM(wsName string, number int, title, baseRef string) string {
+	if strings.TrimSpace(baseRef) == "" {
+		baseRef = "main"
+	}
+	prURL := fmt.Sprintf("https://github.com/%s/pull/%d", wsName, number)
+	label := fmt.Sprintf("**%s #%d**", wsName, number)
+	if t := strings.TrimSpace(title); t != "" {
+		label += fmt.Sprintf(" (%s)", t)
+	}
+	return fmt.Sprintf(
+		"Heads up: Autobot just closed %s after 7 days with unresolved merge conflicts against `%s`:\n%s\n\n"+
+			"Feel free to rebase onto `%s` and reopen it anytime!",
+		label, baseRef, prURL, baseRef,
+	)
+}
+
+// sendAuthorDiscordDM resolves an author's Discord handle (from explicitHandle, PR body, or their
+// previous PRs) to a guild member ID and sends a direct message via the workspace's Discord bot.
+// Missing handles or closed DMs are logged quietly without failing the calling GitHub action.
+func (s *Server) sendAuthorDiscordDM(ctx context.Context, ws *store.Workspace, author, explicitHandle, prBody, text string) bool {
+	if ws == nil || strings.TrimSpace(text) == "" {
+		return false
+	}
+	forumID, _, _ := s.st.DiscordMergeChannel(ws.ID)
+	if forumID == "" {
+		return false
+	}
+	b, _ := s.bot(ws)
+	if b == nil {
+		return false
+	}
+	handle := strings.TrimSpace(explicitHandle)
+	if handle == "" && prBody != "" {
+		handle = store.ParseDiscordHandle(prBody)
+	}
+	if handle == "" && author != "" {
+		handle = s.st.AuthorDiscordHandle(author)
+	}
+	if handle == "" {
+		return false
+	}
+	userID := s.resolveDiscordMemberID(ctx, b, forumID, handle)
+	if userID == "" {
+		return false
+	}
+	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := b.SendDM(dctx, userID, discord.Message{Text: text}); err != nil {
+		log.Printf("discord DM to @%s (%s) for %s: %v", handle, userID, ws.Name, err)
+		return false
+	}
+	return true
+}
+
+// maybePurgeMergeChannelChat periodically deletes non-bot, non-pinned human chat messages older
+// than 24 hours from a regular #text merge queue channel so the dashboard stays clean over time.
+func (s *Server) maybePurgeMergeChannelChat(ctx context.Context, channelID string, b *discord.Bot) {
+	if channelID == "" || b == nil {
+		return
+	}
+	now := s.clockNow()
+	s.herdMu.Lock()
+	if s.lastPurgeAt == nil {
+		s.lastPurgeAt = map[string]time.Time{}
+	}
+	if last := s.lastPurgeAt[channelID]; !last.IsZero() && now.Sub(last) < chatPurgeEvery {
+		s.herdMu.Unlock()
+		return
+	}
+	s.lastPurgeAt[channelID] = now
+	s.herdMu.Unlock()
+
+	deleted, err := b.PurgeHumanMessagesOlderThan(ctx, channelID, chatPurgeMaxAge, now)
+	if err != nil {
+		log.Printf("purging old human messages in Discord merge channel %s: %v", channelID, err)
+		return
+	}
+	if deleted > 0 {
+		log.Printf("purged %d non-bot message(s) older than 24h from Discord merge channel %s", deleted, channelID)
+	}
+}
+
+// herdConflictedPRs scans open non-draft PRs (1 GraphQL call per configured workspace every 10m):
+//   - After 48h with merge conflicts on the same SHA: nudges the author on GitHub + Discord DM
+//     with a 7-day auto-close notice.
+//   - After 7 full days since the nudge with no rebase/push: closes the PR automatically via
+//     GitHub Triage permission, posts a friendly closing note (GitHub + Discord DM), and cleans up.
+func (s *Server) herdConflictedPRs(ctx context.Context, wsByID map[int64]*store.Workspace) {
+	now := s.clockNow()
+	for id, ws := range wsByID {
+		if ctx.Err() != nil {
+			return
+		}
+		if forumID, _, _ := s.st.DiscordMergeChannel(id); forumID == "" {
+			continue
+		}
+		s.herdMu.Lock()
+		if s.lastHerdAt == nil {
+			s.lastHerdAt = map[int64]time.Time{}
+		}
+		if last := s.lastHerdAt[id]; !last.IsZero() && now.Sub(last) < conflictHerdEvery {
+			s.herdMu.Unlock()
+			continue
+		}
+		s.lastHerdAt[id] = now
+		s.herdMu.Unlock()
+
+		s.herdWorkspaceConflictedPRs(ctx, ws)
+	}
+}
+
+func (s *Server) herdWorkspaceConflictedPRs(ctx context.Context, ws *store.Workspace) {
+	if ws == nil || s.facts(ctx, ws).private {
+		return
+	}
+	token, err := s.token(ws)
+	if err != nil || token == "" {
+		return
+	}
+	prs, err := s.gh.OpenPRConflicts(ctx, token, ws.Name)
+	if err != nil {
+		log.Printf("conflict herder (%s): %v", ws.Name, err)
+		return
+	}
+	now := s.clockNow()
+	actions := 0
+	for _, pr := range prs {
+		if ctx.Err() != nil {
+			return
+		}
+		if pr.Number <= 0 || pr.Draft || pr.HeadSHA == "" {
+			continue
+		}
+		switch pr.Mergeable {
+		case "MERGEABLE":
+			// Conflict resolved: reset any active conflict/rebase timers cleanly.
+			c, cerr := s.st.CaseByNumber(ws.ID, pr.Number)
+			if cerr != nil || c == nil {
+				continue
+			}
+			vals, _ := s.st.CaseValues(c.UUID)
+			for _, k := range []string{"conflict_first_seen_sha", "conflict_first_seen_at", "rebase_requested_sha", "rebase_requested_at", "auto_close_failed_sha"} {
+				if vals[k] != "" {
+					_ = s.st.SetCaseValue(c.UUID, k, "", "rebase")
+				}
+			}
+		case "CONFLICTING":
+			c, cerr := s.st.CaseByNumber(ws.ID, pr.Number)
+			if cerr != nil || c == nil {
+				c, _, cerr = s.st.OpenCase(ws, pr.Number, "pr", pr.Title, "")
+				if cerr != nil || c == nil {
+					continue
+				}
+			}
+			vals, _ := s.st.CaseValues(c.UUID)
+			if !strings.EqualFold(vals["conflict_first_seen_sha"], pr.HeadSHA) {
+				nowStr := now.UTC().Format(time.RFC3339)
+				_ = s.st.SetCaseValue(c.UUID, "conflict_first_seen_sha", pr.HeadSHA, "rebase")
+				_ = s.st.SetCaseValue(c.UUID, "conflict_first_seen_at", nowStr, "rebase")
+				// Only clear an earlier rebase request if the author pushed a new commit (SHA changed).
+				if vals["rebase_requested_sha"] != "" && !strings.EqualFold(vals["rebase_requested_sha"], pr.HeadSHA) {
+					_ = s.st.SetCaseValue(c.UUID, "rebase_requested_sha", "", "rebase")
+					_ = s.st.SetCaseValue(c.UUID, "rebase_requested_at", "", "rebase")
+					_ = s.st.SetCaseValue(c.UUID, "auto_close_failed_sha", "", "rebase")
+					vals["rebase_requested_sha"] = ""
+					vals["rebase_requested_at"] = ""
+					vals["auto_close_failed_sha"] = ""
+				}
+				vals["conflict_first_seen_sha"] = pr.HeadSHA
+				vals["conflict_first_seen_at"] = nowStr
+			}
+
+			if actions >= maxHerdActionsSweep {
+				continue
+			}
+			baseRef := strings.TrimSpace(pr.BaseRef)
+			if baseRef == "" {
+				baseRef = "main"
+			}
+
+			// Step 1: Not yet nudged for this SHA -> wait 2 full days, then ping on GitHub + Discord DM.
+			if !strings.EqualFold(vals["rebase_requested_sha"], pr.HeadSHA) {
+				firstSeen, perr := time.Parse(time.RFC3339, vals["conflict_first_seen_at"])
+				if perr != nil || now.Sub(firstSeen) < conflictNudgeDelay {
+					continue
+				}
+				if _, _, cerr := s.gh.Comment(ctx, token, ws.Name, pr.Number, rebaseRequestComment(pr.Author, baseRef)); cerr != nil {
+					log.Printf("conflict herder nudge comment (%s #%d): %v", ws.Name, pr.Number, cerr)
+					continue
+				}
+				nowStr := now.UTC().Format(time.RFC3339)
+				_ = s.st.SetCaseValue(c.UUID, "rebase_requested_sha", pr.HeadSHA, "rebase")
+				_ = s.st.SetCaseValue(c.UUID, "rebase_requested_at", nowStr, "rebase")
+				_ = s.st.SetCaseValue(c.UUID, "merge_ready:dismissed_sha", pr.HeadSHA, "merge_ready")
+				dmSent := s.sendAuthorDiscordDM(ctx, ws, pr.Author, "", pr.Body, rebaseRequestDM(ws.Name, pr.Number, pr.Title, baseRef))
+				_ = s.st.AddEvent(ws.ID, nil, fmt.Sprintf("auto-nudged @%s to rebase pull request #%d onto %s (discord_dm=%v, 7-day auto-close timer started)", pr.Author, pr.Number, baseRef, dmSent))
+				s.removeMergeForumPost(ctx, ws, pr.Number, "", fmt.Sprintf("Auto-nudged @%s to rebase (7-day timer started)", pr.Author))
+				actions++
+				continue
+			}
+
+			// Step 2: Already nudged for this SHA -> wait 7 full days, then auto-close cleanly.
+			if strings.EqualFold(vals["auto_close_failed_sha"], pr.HeadSHA) {
+				continue
+			}
+			requestedAt, perr := time.Parse(time.RFC3339, vals["rebase_requested_at"])
+			if perr != nil {
+				// Backfill timestamp for legacy manual rebase requests so every PR gets a full 7-day grace window.
+				_ = s.st.SetCaseValue(c.UUID, "rebase_requested_at", now.UTC().Format(time.RFC3339), "rebase")
+				continue
+			}
+			if now.Sub(requestedAt) < conflictCloseDelay {
+				continue
+			}
+			if cerr := s.gh.ClosePullRequest(ctx, token, ws.Name, pr.Number); cerr != nil {
+				log.Printf("conflict herder auto-close (%s #%d): %v", ws.Name, pr.Number, cerr)
+				if !github.IsTransient(cerr) {
+					_ = s.st.SetCaseValue(c.UUID, "auto_close_failed_sha", pr.HeadSHA, "rebase")
+				}
+				continue
+			}
+			if _, _, cerr := s.gh.Comment(ctx, token, ws.Name, pr.Number, autoCloseConflictComment(pr.Author, baseRef)); cerr != nil {
+				log.Printf("conflict herder closing comment (%s #%d): %v", ws.Name, pr.Number, cerr)
+			}
+			s.sendAuthorDiscordDM(ctx, ws, pr.Author, "", pr.Body, autoCloseConflictDM(ws.Name, pr.Number, pr.Title, baseRef))
+			_ = s.st.MarkItemClosed(ws.ID, pr.Number)
+			_ = s.st.AddEvent(ws.ID, nil, fmt.Sprintf("auto-closed pull request #%d after 7 days with unresolved merge conflicts", pr.Number))
+			s.removeMergeForumPost(ctx, ws, pr.Number, "", "Auto-closed after 7 days with unresolved merge conflicts")
+			actions++
+		}
 	}
 }

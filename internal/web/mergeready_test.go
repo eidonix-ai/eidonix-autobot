@@ -31,11 +31,21 @@ type mergeCall struct {
 
 type recordingMergeGH struct {
 	fakeGitHub
-	mu     sync.Mutex
-	calls  []mergeCall
-	closed []int
-	gates  map[int]*github.PRGate
-	listed []github.Listed
+	mu        sync.Mutex
+	calls     []mergeCall
+	closed    []int
+	closeErr  error
+	gates     map[int]*github.PRGate
+	listed    []github.Listed
+	conflicts []github.OpenPRConflict
+}
+
+func (g *recordingMergeGH) OpenPRConflicts(_ context.Context, _, _ string) ([]github.OpenPRConflict, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]github.OpenPRConflict, len(g.conflicts))
+	copy(out, g.conflicts)
+	return out, nil
 }
 
 func (g *recordingMergeGH) ListPulls(_ context.Context, _, _ string, _ string, _ int) ([]github.Listed, error) {
@@ -58,9 +68,12 @@ func (g *recordingMergeGH) MergePullRequest(_ context.Context, _, name string, n
 
 func (g *recordingMergeGH) ClosePullRequest(_ context.Context, _, _ string, number int) error {
 	g.mu.Lock()
-	g.closed = append(g.closed, number)
+	err := g.closeErr
+	if err == nil {
+		g.closed = append(g.closed, number)
+	}
 	g.mu.Unlock()
-	return nil
+	return err
 }
 
 func (g *recordingMergeGH) PRMergeGate(_ context.Context, _, _ string, number int, _ string) (*github.PRGate, error) {
@@ -303,6 +316,9 @@ func startMockMergeDiscord(t *testing.T) *mockMergeDiscord {
 			_ = json.NewEncoder(w).Encode(map[string]any{"threads": active})
 		case r.Method == http.MethodGet && r.URL.Path == "/channels/f-merge/threads/archived/public":
 			_ = json.NewEncoder(w).Encode(map[string]any{"threads": arch, "has_more": false})
+		case r.Method == http.MethodPost && r.URL.Path == "/users/@me/channels":
+			recipient, _ := parsed["recipient_id"].(string)
+			fmt.Fprintf(w, `{"id":"dm-%s"}`, recipient)
 		case r.Method == http.MethodPost && r.URL.Path == "/channels/f-merge/threads":
 			m.mu.Lock()
 			m.nextThreadNum++
@@ -1555,5 +1571,139 @@ func TestMergeReadyDiscordTextChannelFlow(t *testing.T) {
 	if v50After["merge_ready:forum_post"] != topSlot || v51After["merge_ready:forum_post"] != midSlot || v52After["merge_ready:forum_post"] != botSlot {
 		t.Fatalf("expected #50->%s, #51->%s, #52->%s; got #50=%s, #51=%s, #52=%s",
 			topSlot, midSlot, botSlot, v50After["merge_ready:forum_post"], v51After["merge_ready:forum_post"], v52After["merge_ready:forum_post"])
+	}
+}
+
+func TestConflictHerderNudgeAndAutoCloseAndChatPurge(t *testing.T) {
+	md := startMockMergeDiscord(t)
+	e := newEnv(t)
+	gh := &recordingMergeGH{}
+	e.ui.gh = gh
+
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	e.ui.nowFn = func() time.Time { return now }
+
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, _ := ed25519.GenerateKey(nil)
+	_ = e.st.SetDiscordBot(ws, "good-token", hex.EncodeToString(pub), derek)
+	_ = e.st.SetDiscordMergeChannel(ws, "t1", "autobot", "", derek)
+
+	// Record PR #80 (conflicting non-draft), PR #81 (conflicting draft — must be ignored),
+	// and PR #82 (conflicting non-draft that resolves before 7 days).
+	for _, num := range []int{80, 81, 82} {
+		_ = e.st.SaveItem(ws.ID, store.Item{
+			Number: num, Kind: "pr", Title: fmt.Sprintf("PR %d", num), State: "open",
+			Author: "jcartu", Body: "Fix stuff.\nDiscord: jcartu_dc\n", Created: now, Updated: now,
+		}, nil)
+	}
+	gh.mu.Lock()
+	gh.conflicts = []github.OpenPRConflict{
+		{Number: 80, Title: "Stale conflicted PR", Author: "jcartu", Body: "Discord: jcartu_dc", HeadSHA: "sha80a", BaseRef: "main", Mergeable: "CONFLICTING"},
+		{Number: 81, Title: "Draft conflicted PR", Author: "jcartu", Body: "Discord: jcartu_dc", HeadSHA: "sha81a", BaseRef: "main", Draft: true, Mergeable: "CONFLICTING"},
+		{Number: 82, Title: "Will rebase later", Author: "alice", Body: "", HeadSHA: "sha82a", BaseRef: "main", Mergeable: "CONFLICTING"},
+	}
+	gh.mu.Unlock()
+	wsMap := map[int64]*store.Workspace{ws.ID: ws}
+
+	// T+0: first observation records conflict_first_seen_at — zero comments, zero DMs, zero closes!
+	fakeComments = nil
+	e.ui.herdConflictedPRs(t.Context(), wsMap)
+	if len(fakeComments) != 0 || len(gh.closedSnapshot()) != 0 {
+		t.Fatalf("T+0 must not comment or close: comments=%d closed=%v", len(fakeComments), gh.closedSnapshot())
+	}
+
+	// T+25h: still under 48h — zero comments, zero DMs!
+	now = now.Add(25 * time.Hour)
+	e.ui.herdConflictedPRs(t.Context(), wsMap)
+	if len(fakeComments) != 0 {
+		t.Fatalf("T+25h must not nudge yet: comments=%v", fakeComments)
+	}
+
+	// T+49h (>2 days): nudges #80 and #82 on GitHub (with 7-day warning) AND DMs jcartu on Discord (#81 draft skipped!).
+	now = now.Add(24 * time.Hour)
+	beforeNudge := len(md.snapshot())
+	e.ui.herdConflictedPRs(t.Context(), wsMap)
+	if len(fakeComments) != 2 {
+		t.Fatalf("expected 2 GitHub rebase nudges (#80 & #82, skipping draft #81), got %d: %+v", len(fakeComments), fakeComments)
+	}
+	if !strings.Contains(fakeComments[0], "7 days") || !strings.Contains(fakeComments[0], "automatically close") {
+		t.Fatalf("nudge comment missing 7-day auto-close warning: %s", fakeComments[0])
+	}
+	dmSent := false
+	for _, r := range md.snapshot()[beforeNudge:] {
+		if r.Method == http.MethodPost && r.Path == "/channels/dm-u-jcartu-99/messages" && strings.Contains(r.Raw, "o/r #80") && strings.Contains(r.Raw, "7 days") {
+			dmSent = true
+		}
+	}
+	if !dmSent {
+		t.Fatalf("expected Discord DM to u-jcartu-99 for PR #80; reqs=%+v", md.snapshot()[beforeNudge:])
+	}
+
+	// Author fixes conflicts on #82 (becomes MERGEABLE); #80 stays conflicted.
+	// T+5d after nudge: still <7 days -> zero double-pings and zero closes!
+	gh.mu.Lock()
+	gh.conflicts[2].Mergeable = "MERGEABLE"
+	gh.mu.Unlock()
+	fakeComments = nil
+	now = now.Add(5 * 24 * time.Hour)
+	e.ui.herdConflictedPRs(t.Context(), wsMap)
+	if len(fakeComments) != 0 || len(gh.closedSnapshot()) != 0 {
+		t.Fatalf("T+5d after nudge must not double-ping or close early: comments=%d closed=%v", len(fakeComments), gh.closedSnapshot())
+	}
+	// Verify #82's timers were cleared when it became MERGEABLE.
+	c82, _ := e.st.CaseByNumber(ws.ID, 82)
+	v82, _ := e.st.CaseValues(c82.UUID)
+	if v82["conflict_first_seen_sha"] != "" || v82["rebase_requested_sha"] != "" {
+		t.Fatalf("expected #82 timers cleared on MERGEABLE, got %+v", v82)
+	}
+
+	// T+7d+1h after nudge: PR #80 is automatically closed via ClosePullRequest + closing GitHub comment + Discord DM!
+	now = now.Add(2*24*time.Hour + time.Hour)
+	beforeClose := len(md.snapshot())
+	e.ui.herdConflictedPRs(t.Context(), wsMap)
+	if closed := gh.closedSnapshot(); len(closed) != 1 || closed[0] != 80 {
+		t.Fatalf("expected PR #80 auto-closed after 7 days, got %v", closed)
+	}
+	if len(fakeComments) != 1 || !strings.Contains(fakeComments[0], "closing this PR automatically") {
+		t.Fatalf("expected closing comment on PR #80, got %+v", fakeComments)
+	}
+	closeDM := false
+	for _, r := range md.snapshot()[beforeClose:] {
+		if r.Method == http.MethodPost && r.Path == "/channels/dm-u-jcartu-99/messages" && strings.Contains(r.Raw, "just closed") {
+			closeDM = true
+		}
+	}
+	if !closeDM {
+		t.Fatalf("expected auto-close Discord DM to u-jcartu-99; reqs=%+v", md.snapshot()[beforeClose:])
+	}
+
+	// Verify 24-hour non-bot chat purge in #autobot:
+	// - deletes old non-pinned human message (>24h)
+	// - preserves recent human message (<24h)
+	// - preserves old pinned human message (>24h, pinned=true)
+	// - preserves old bot card (>24h, author.bot=true)
+	md.mu.Lock()
+	md.textMessages = []map[string]any{
+		{"id": "h-old", "timestamp": now.Add(-25 * time.Hour).Format(time.RFC3339), "pinned": false, "author": map[string]any{"bot": false}},
+		{"id": "h-new", "timestamp": now.Add(-2 * time.Hour).Format(time.RFC3339), "pinned": false, "author": map[string]any{"bot": false}},
+		{"id": "h-pin", "timestamp": now.Add(-48 * time.Hour).Format(time.RFC3339), "pinned": true, "author": map[string]any{"bot": false}},
+		{"id": "b-old", "timestamp": now.Add(-72 * time.Hour).Format(time.RFC3339), "pinned": false, "author": map[string]any{"bot": true}},
+	}
+	md.mu.Unlock()
+	b, _ := e.ui.bot(ws)
+	beforePurge := len(md.snapshot())
+	e.ui.maybePurgeMergeChannelChat(t.Context(), "t1", b)
+	var purged []string
+	for _, r := range md.snapshot()[beforePurge:] {
+		if r.Method == http.MethodDelete && strings.HasPrefix(r.Path, "/channels/t1/messages/") {
+			purged = append(purged, strings.TrimPrefix(r.Path, "/channels/t1/messages/"))
+		}
+	}
+	if strings.Join(purged, ",") != "h-old" {
+		t.Fatalf("expected ONLY non-pinned human message >24h (h-old) to be purged, got %v", purged)
 	}
 }

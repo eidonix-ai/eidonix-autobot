@@ -394,23 +394,34 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 		it.AuthorDiscord = ParseDiscordHandle(body)
 	}
 	if it.AuthorDiscord == "" && it.Author != "" {
-		brows, berr := s.db.Query(`SELECT body FROM items
-			WHERE kind = 'pr' AND author = ? AND lower(body) LIKE '%discord%'
-			ORDER BY updated_at DESC LIMIT 5`, it.Author)
-		if berr == nil {
-			for brows.Next() {
-				var b string
-				if brows.Scan(&b) == nil {
-					if h := ParseDiscordHandle(b); h != "" {
-						it.AuthorDiscord = h
-						break
-					}
-				}
-			}
-			brows.Close()
-		}
+		it.AuthorDiscord = s.AuthorDiscordHandle(it.Author)
 	}
 	return nil
+}
+
+// AuthorDiscordHandle searches an author's recent PR descriptions across all workspaces for a
+// previously declared Discord handle (e.g. "Discord: @handle").
+func (s *Store) AuthorDiscordHandle(author string) string {
+	author = strings.TrimSpace(author)
+	if author == "" {
+		return ""
+	}
+	brows, err := s.db.Query(`SELECT body FROM items
+		WHERE kind = 'pr' AND author = ? AND lower(body) LIKE '%discord%'
+		ORDER BY updated_at DESC LIMIT 5`, author)
+	if err != nil {
+		return ""
+	}
+	defer brows.Close()
+	for brows.Next() {
+		var b string
+		if brows.Scan(&b) == nil {
+			if h := ParseDiscordHandle(b); h != "" {
+				return h
+			}
+		}
+	}
+	return ""
 }
 
 var discordHandleLineRE = regexp.MustCompile(`(?i)^discord(?:\s+(?:handle|user(?:name)?|id|name))?\s*[:\-–—]\s*(.+)$`)
