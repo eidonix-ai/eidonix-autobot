@@ -2714,19 +2714,19 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 
 	// Deduplicate by (head_sha | final_model | mode) while an active post exists so state transitions
 	// (e.g. Needs Rebase -> Needs CI -> Ready to Merge) update the card & thread title cleanly in place.
-	modeTag := "ready_ok_v4"
+	modeTag := "ready_ok_v5"
 	titlePrefix := "🟢 [Merge] "
 	switch {
 	case hasConflict:
-		modeTag = "needs_rebase_v4"
+		modeTag = "needs_rebase_v5"
 		titlePrefix = "🔴 [Rebase] "
 	case awaitingCI:
-		modeTag = "needs_ci_v4"
+		modeTag = "needs_ci_v5"
 		titlePrefix = "🟡 [Approve CI] "
 	case ciFailed:
-		modeTag = "ready_ci_fail_v4"
+		modeTag = "ready_ci_fail_v5"
 	case gate == nil:
-		modeTag = "ready_unknown_v4"
+		modeTag = "ready_unknown_v5"
 	}
 	dedupeKey := card.HeadSHA + "|" + card.FinalModel + "|" + modeTag
 	if dedupeKey == "||"+modeTag {
@@ -3154,7 +3154,7 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 			bodyLines = append(bodyLines, card.Bullets[0])
 		}
 
-		// Line 1 of signals: Action badge · Risk · Priority · Touches (+add/-del)
+		// Line 1 of signals: Action badge · Risk · CI · Diff
 		var sigParts []string
 		switch {
 		case card.HasConflicts:
@@ -3179,25 +3179,42 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 				}
 			}
 		}
-		if card.Priority != "" {
-			sigParts = append(sigParts, "`"+card.Priority+"`")
-		}
-		if len(card.Touches) > 0 {
-			top := card.Touches
-			if len(top) > 3 {
-				top = top[:3]
-			}
-			quoted := make([]string, 0, len(top))
-			for _, t := range top {
-				quoted = append(quoted, "`"+t+"`")
-			}
-			sigParts = append(sigParts, strings.Join(quoted, ", "))
-		}
 		sigParts = append(sigParts, fmt.Sprintf("`+%d / -%d`", card.Additions, card.Deletions))
 		if len(bodyLines) > 0 {
 			bodyLines = append(bodyLines, "")
 		}
 		bodyLines = append(bodyLines, strings.Join(sigParts, " · "))
+
+		// Line 2 of signals: Areas touched (danger-first) + GitHub tags (excluding internal triage:* labels).
+		var scopeParts []string
+		if len(card.Touches) > 0 {
+			top := card.Touches
+			if len(top) > 5 {
+				top = top[:5]
+			}
+			quoted := make([]string, 0, len(top))
+			for _, t := range top {
+				quoted = append(quoted, "`"+t+"`")
+			}
+			scopeParts = append(scopeParts, "**Touches:** "+strings.Join(quoted, " "))
+		}
+		var visibleTags []string
+		for _, l := range card.Labels {
+			low := strings.ToLower(strings.TrimSpace(l))
+			if low == "" || strings.HasPrefix(low, "triage:") {
+				continue
+			}
+			visibleTags = append(visibleTags, "`"+l+"`")
+			if len(visibleTags) >= 6 {
+				break
+			}
+		}
+		if len(visibleTags) > 0 {
+			scopeParts = append(scopeParts, "**Tags:** "+strings.Join(visibleTags, " "))
+		}
+		if len(scopeParts) > 0 {
+			bodyLines = append(bodyLines, strings.Join(scopeParts, " · "))
+		}
 
 		// Line 2 of signals (muted Discord subtext): Reviewer + non-zero open items (or "clean").
 		var subParts []string
@@ -3210,7 +3227,11 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 			var openParts []string
 			for _, f := range card.Findings {
 				if f.Count > 0 {
-					openParts = append(openParts, fmt.Sprintf("%d %s", f.Count, strings.ToLower(f.Label)))
+					lbl := strings.ToLower(f.Label)
+					if f.Count == 1 {
+						lbl = strings.TrimSuffix(lbl, "s")
+					}
+					openParts = append(openParts, fmt.Sprintf("%d %s", f.Count, lbl))
 				}
 			}
 			if len(openParts) > 0 {
