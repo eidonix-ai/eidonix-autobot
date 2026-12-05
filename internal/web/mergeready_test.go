@@ -922,6 +922,7 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 			if strings.Contains(r.Raw, "🟡 [Approve CI] [r] dave · #23") &&
 				strings.Contains(r.Raw, `"accent_color":16096779`) && // 0xf59e0b yellow
 				strings.Contains(r.Raw, "Approve CI on GitHub") &&
+				strings.Contains(r.Raw, "/w/o/r/merge-ready?show=awaiting_ci#pr-23") &&
 				strings.Contains(r.Raw, "https://github.com/o/r/actions/runs/9001") {
 				foundYellowCI = true
 			}
@@ -953,6 +954,7 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 			if strings.Contains(r.Raw, "🔴 [Rebase] [r] ray · #24") &&
 				strings.Contains(r.Raw, `"accent_color":15680580`) && // 0xef4444 red
 				strings.Contains(r.Raw, "Ask Author to Rebase") &&
+				strings.Contains(r.Raw, "/w/o/r/merge-ready?show=blocked#pr-24") &&
 				strings.Contains(r.Raw, fmt.Sprintf("rb:%d:24:242424242424", ws1.ID)) {
 				foundRedRebase = true
 			}

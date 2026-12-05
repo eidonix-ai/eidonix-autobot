@@ -2714,19 +2714,19 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 
 	// Deduplicate by (head_sha | final_model | mode) while an active post exists so state transitions
 	// (e.g. Needs Rebase -> Needs CI -> Ready to Merge) update the card & thread title cleanly in place.
-	modeTag := "ready_ok_v5"
+	modeTag := "ready_ok_v6"
 	titlePrefix := "🟢 [Merge] "
 	switch {
 	case hasConflict:
-		modeTag = "needs_rebase_v5"
+		modeTag = "needs_rebase_v6"
 		titlePrefix = "🔴 [Rebase] "
 	case awaitingCI:
-		modeTag = "needs_ci_v5"
+		modeTag = "needs_ci_v6"
 		titlePrefix = "🟡 [Approve CI] "
 	case ciFailed:
-		modeTag = "ready_ci_fail_v5"
+		modeTag = "ready_ci_fail_v6"
 	case gate == nil:
-		modeTag = "ready_unknown_v5"
+		modeTag = "ready_unknown_v6"
 	}
 	dedupeKey := card.HeadSHA + "|" + card.FinalModel + "|" + modeTag
 	if dedupeKey == "||"+modeTag {
@@ -3304,8 +3304,15 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 		}
 	}
 	if base := strings.TrimRight(s.siteAddress(), "/"); base != "" {
+		showParam := ""
+		switch {
+		case card.HasConflicts:
+			showParam = "?show=blocked"
+		case card.CIAwaitingApproval:
+			showParam = "?show=awaiting_ci"
+		}
 		actionButtons = append(actionButtons, map[string]any{
-			"type": 2, "style": 5, "label": "Scorecard", "url": fmt.Sprintf("%s%s/merge-ready#pr-%d", base, ws.Path(), card.Number),
+			"type": 2, "style": 5, "label": "Scorecard", "url": fmt.Sprintf("%s%s/merge-ready%s#pr-%d", base, ws.Path(), showParam, card.Number),
 		})
 	}
 	if addressedNote == "" && card.CIFailed && !card.CIAwaitingApproval && !card.HasConflicts && card.CIURL != "" && len(actionButtons) < 5 {
