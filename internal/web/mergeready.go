@@ -515,6 +515,7 @@ type mergeCard struct {
 	Number              int
 	Title               string
 	Author              string
+	AuthorDiscord       string // parsed from PR body ("Discord: ...") or recent PRs by same author
 	AuthorStanding      string // e.g. "First-time contributor", "Contributor", "Org member"
 	AuthorHistory       string // concise author context from explore.summary, if present
 	PRURL               string
@@ -1498,6 +1499,7 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		Number:              it.Number,
 		Title:               it.Title,
 		Author:              it.Author,
+		AuthorDiscord:       it.AuthorDiscord,
 		AuthorStanding:      formatAuthorStanding(it.Association),
 		AuthorHistory:       authorHistory,
 		PRURL:               prURL,
@@ -2714,19 +2716,19 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 
 	// Deduplicate by (head_sha | final_model | mode) while an active post exists so state transitions
 	// (e.g. Needs Rebase -> Needs CI -> Ready to Merge) update the card & thread title cleanly in place.
-	modeTag := "ready_ok_v6"
+	modeTag := "ready_ok_v7"
 	titlePrefix := "🟢 [Merge] "
 	switch {
 	case hasConflict:
-		modeTag = "needs_rebase_v6"
+		modeTag = "needs_rebase_v7"
 		titlePrefix = "🔴 [Rebase] "
 	case awaitingCI:
-		modeTag = "needs_ci_v6"
+		modeTag = "needs_ci_v7"
 		titlePrefix = "🟡 [Approve CI] "
 	case ciFailed:
-		modeTag = "ready_ci_fail_v6"
+		modeTag = "ready_ci_fail_v7"
 	case gate == nil:
-		modeTag = "ready_unknown_v6"
+		modeTag = "ready_unknown_v7"
 	}
 	dedupeKey := card.HeadSHA + "|" + card.FinalModel + "|" + modeTag
 	if dedupeKey == "||"+modeTag {
@@ -3133,7 +3135,11 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 	}
 	if card.Author != "" {
 		var authorParts []string
-		authorParts = append(authorParts, fmt.Sprintf("👤 **%s**", card.Author))
+		who := fmt.Sprintf("👤 **%s**", card.Author)
+		if card.AuthorDiscord != "" {
+			who += fmt.Sprintf(" (Discord: `%s`)", card.AuthorDiscord)
+		}
+		authorParts = append(authorParts, who)
 		if card.AuthorStanding != "" {
 			authorParts = append(authorParts, card.AuthorStanding)
 		}

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ type MergeReadyItem struct {
 	Number              int
 	Title               string
 	Author              string
+	AuthorDiscord       string // parsed from PR body (e.g. "Discord: jcartu") or author's recent PRs
 	Association         string // GitHub author_association (FIRST_TIME_CONTRIBUTOR, CONTRIBUTOR, MEMBER, OWNER, ...)
 	HeadSHA             string
 	BaseRef             string
@@ -383,7 +385,79 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 			it.FinalModel = it.Models[0].Model
 		}
 	}
+
+	// 7. Parse contributor's Discord handle from this PR's description, falling back to their most
+	// recent PRs if they included it earlier.
+	var body string
+	if s.db.QueryRow(`SELECT body FROM items WHERE workspace_id = ? AND number = ? AND kind = 'pr'`,
+		it.WorkspaceID, it.Number).Scan(&body) == nil {
+		it.AuthorDiscord = ParseDiscordHandle(body)
+	}
+	if it.AuthorDiscord == "" && it.Author != "" {
+		brows, berr := s.db.Query(`SELECT body FROM items
+			WHERE kind = 'pr' AND author = ? AND lower(body) LIKE '%discord%'
+			ORDER BY updated_at DESC LIMIT 5`, it.Author)
+		if berr == nil {
+			for brows.Next() {
+				var b string
+				if brows.Scan(&b) == nil {
+					if h := ParseDiscordHandle(b); h != "" {
+						it.AuthorDiscord = h
+						break
+					}
+				}
+			}
+			brows.Close()
+		}
+	}
 	return nil
+}
+
+var discordHandleLineRE = regexp.MustCompile(`(?i)^discord(?:\s+(?:handle|user(?:name)?|id|name))?\s*[:\-–—]\s*(.+)$`)
+
+// ParseDiscordHandle extracts a contributor's Discord handle or display name from a PR description
+// line such as "Discord: jcartu", "**Discord:** @Brandonmusic", or "Discord: Repne Scasb".
+// Returns "" for missing values, URLs, or template placeholders (N/A, none, <handle>).
+func ParseDiscordHandle(body string) string {
+	if !strings.Contains(strings.ToLower(body), "discord") {
+		return ""
+	}
+	for _, raw := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		line = strings.TrimLeft(line, "-*># \t")
+		line = strings.ReplaceAll(line, "**", "")
+		line = strings.ReplaceAll(line, "__", "")
+		line = strings.TrimSpace(line)
+		m := discordHandleLineRE.FindStringSubmatch(line)
+		if len(m) < 2 {
+			continue
+		}
+		val := strings.TrimSpace(m[1])
+		for _, sep := range []string{"<!--", " | ", " · ", " (", " — ", " -- "} {
+			if i := strings.Index(val, sep); i >= 0 {
+				val = strings.TrimSpace(val[:i])
+			}
+		}
+		val = strings.Trim(val, "`\"'.,; ")
+		val = strings.TrimPrefix(val, "@")
+		val = strings.TrimSpace(val)
+		if val == "" || len([]rune(val)) > 40 {
+			continue
+		}
+		low := strings.ToLower(val)
+		if low == "n/a" || low == "na" || low == "none" || low == "null" || low == "-" ||
+			low == "todo" || low == "tbd" || low == "same" || low == "optional" ||
+			strings.Contains(low, "http://") || strings.Contains(low, "https://") ||
+			strings.Contains(low, "discord.gg") || strings.Contains(low, "discord.com") ||
+			strings.HasPrefix(val, "<") || strings.HasPrefix(val, "[") || strings.HasPrefix(val, "(") {
+			continue
+		}
+		return val
+	}
+	return ""
 }
 
 func firstNonEmpty(vals ...string) string {

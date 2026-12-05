@@ -1377,4 +1377,38 @@ func TestMergeReadyDiscordTextChannelFlow(t *testing.T) {
 	if !deletedCard {
 		t.Fatalf("expected DELETE /channels/t1/messages/msg-txt-1; reqs=%+v", md.snapshot())
 	}
+
+	// Verify ParseDiscordHandle extracts real handles and ignores placeholders/URLs.
+	cases := []struct{ body, want string }{
+		{"Fixes bug\nDiscord: jcartu\n", "jcartu"},
+		{"- **Discord:** `@Brandonmusic`", "Brandonmusic"},
+		{"Discord handle: Repne Scasb", "Repne Scasb"},
+		{"Discord: N/A", ""},
+		{"Discord: <your handle>", ""},
+		{"Join our Discord: https://discord.gg/abc", ""},
+	}
+	for _, tc := range cases {
+		if got := store.ParseDiscordHandle(tc.body); got != tc.want {
+			t.Errorf("ParseDiscordHandle(%q) = %q, want %q", tc.body, got, tc.want)
+		}
+	}
+	// Save a PR body with "Discord: jcartu_dc" and confirm it renders on the Web Scorecard & Discord card!
+	_ = e.st.SaveItem(ws.ID, store.Item{
+		Number: 41, Kind: "pr", Title: "Fix rename fallback on mergerfs", State: "open",
+		Author: "jcartu", Association: "CONTRIBUTOR", Body: "Fixes mergerfs.\n\nDiscord: jcartu_dc\n",
+		Labels: []string{"priority:P2", "bug"}, Created: time.Now(), Updated: time.Now(),
+	}, nil)
+	_, webHTML := c.get("/merge-ready")
+	if !strings.Contains(webHTML, "Discord: jcartu_dc") {
+		t.Errorf("GET /merge-ready missing parsed Discord handle badge")
+	}
+	it41, err := e.st.MergeReadyPR(ws.ID, 41)
+	if err != nil || it41.AuthorDiscord != "jcartu_dc" {
+		t.Fatalf("expected AuthorDiscord=jcartu_dc, got %q (err=%v)", it41.AuthorDiscord, err)
+	}
+	msg41 := e.ui.mergeReadyDiscordMessage(ws, e.ui.buildMergeCard(ws, *it41, workflow.ModelRef{}, wsTestInfo{}), "")
+	rawMsg41, _ := json.Marshal(msg41)
+	if !strings.Contains(string(rawMsg41), "👤 **jcartu** (Discord: `jcartu_dc`)") {
+		t.Fatalf("Discord card missing author Discord handle: %s", rawMsg41)
+	}
 }

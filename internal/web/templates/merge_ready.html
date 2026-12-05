@@ -182,6 +182,7 @@
           <div class="sc-author-block">
             <div class="sc-author-top">
               <a class="sc-author-name" href="https://github.com/{{.Author}}" target="_blank" rel="noopener noreferrer">{{.Author}}</a>
+              {{with .AuthorDiscord}}<span class="sc-standing" title="Discord handle from PR description">Discord: {{.}}</span>{{end}}
               {{with .AuthorStanding}}<span class="sc-standing">{{.}}</span>{{end}}
             </div>
             {{with .AuthorHistory}}
