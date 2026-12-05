@@ -360,7 +360,8 @@ func (b Bot) EmptyTextChannel(ctx context.Context, channelID string) (deleted, f
 			path += "&before=" + before
 		}
 		var batch []struct {
-			ID string `json:"id"`
+			ID     string `json:"id"`
+			Pinned bool   `json:"pinned"`
 		}
 		if err := b.call(ctx, "GET", path, nil, &batch); err != nil {
 			return 0, 0, err
@@ -369,7 +370,7 @@ func (b Bot) EmptyTextChannel(ctx context.Context, channelID string) (deleted, f
 			break
 		}
 		for _, m := range batch {
-			if m.ID != "" && !seen[m.ID] {
+			if m.ID != "" && !m.Pinned && !seen[m.ID] {
 				seen[m.ID] = true
 				ids = append(ids, m.ID)
 			}
@@ -620,9 +621,10 @@ func (b Bot) SendDM(ctx context.Context, userID string, m Message) (*Posted, err
 }
 
 // PurgeHumanMessagesOlderThan deletes non-bot, non-pinned messages in channelID whose timestamp is
-// older than maxAge relative to now (defaulting to time.Now()). Bot cards and pinned notes are never touched.
+// older than maxAge relative to now (defaulting to time.Now()). Passing maxAge <= 0 deletes all
+// non-bot, non-pinned messages immediately. Bot cards and pinned notes are never touched.
 func (b Bot) PurgeHumanMessagesOlderThan(ctx context.Context, channelID string, maxAge time.Duration, now time.Time) (int, error) {
-	if channelID == "" || maxAge <= 0 {
+	if channelID == "" {
 		return 0, nil
 	}
 	if now.IsZero() {
@@ -648,7 +650,7 @@ func (b Bot) PurgeHumanMessagesOlderThan(ctx context.Context, channelID string, 
 		if m.ID == "" || m.Author.Bot || m.Pinned {
 			continue
 		}
-		if m.Timestamp.IsZero() || m.Timestamp.After(cutoff) {
+		if maxAge > 0 && (m.Timestamp.IsZero() || m.Timestamp.After(cutoff)) {
 			continue
 		}
 		if derr := b.Delete(ctx, channelID, m.ID); derr != nil {

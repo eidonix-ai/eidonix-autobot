@@ -132,6 +132,11 @@
     <input type="hidden" name="empty" value="1">
     <button class="secondary">Empty channel &amp; sync</button>
   </form>
+  <form method="post" action="{{.WS.Path}}/settings/discord/merge-sync">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="purge_chat" value="1">
+    <button class="secondary">Purge non-bot chat now</button>
+  </form>
 </div>
 {{end}}
 {{end}}

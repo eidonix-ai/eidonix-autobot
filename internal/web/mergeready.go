@@ -2612,7 +2612,36 @@ func (s *Server) startSuperReviewForPR(ctx context.Context, ws *store.Workspace,
 			break
 		}
 	}
-	// Prefer a completed non-NoTools review agent linked from PRSuperReview, else the last completed non-NoTools agent.
+	// Prefer a completed non-NoTools review agent linked from PRSuperReview (in src's graph or current
+	// graph), then named Final review / Re-review / Review summary, then the last completed review agent
+	// feeding a Post step (handles older runs whose graph predated the PRSuperReview block).
+	curEscID := ""
+	for _, n := range curG.Nodes {
+		if n.Type == workflow.PRSuperReview {
+			curEscID = n.ID
+			break
+		}
+	}
+	var srcReach, curReach map[string]bool
+	if escID != "" {
+		srcReach = g.ReachableFrom(escID)
+	}
+	if curEscID != "" {
+		curReach = curG.ReachableFrom(curEscID)
+	}
+	nodeByID := map[string]workflow.Node{}
+	for _, n := range g.Nodes {
+		nodeByID[n.ID] = n
+	}
+	feedsPost := map[string]bool{}
+	for _, e := range g.Links {
+		if dst, ok := nodeByID[e.To]; ok && dst.Type == workflow.Post {
+			feedsPost[e.From] = true
+		}
+	}
+
+	var bestNamed, bestPostFeed, bestAny string
+	var bestAnyRun int64
 	for _, n := range g.Nodes {
 		if n.Type != workflow.Agent {
 			continue
@@ -2625,27 +2654,30 @@ func (s *Server) startSuperReviewForPR(ctx context.Context, ws *store.Workspace,
 		if aerr != nil || a.EffectiveNoTools() {
 			continue
 		}
-		if escID != "" && g.ReachableFrom(escID)[n.ID] {
+		if srcReach[n.ID] || curReach[n.ID] {
 			targetID = n.ID
 			break
 		}
 		low := strings.ToLower(workflow.DisplayName(n))
-		if strings.Contains(low, "re-review") || strings.Contains(low, "final review") {
-			targetID = n.ID
+		if strings.Contains(low, "re-review") || strings.Contains(low, "final review") || strings.Contains(low, "review summary") {
+			bestNamed = n.ID
+		}
+		if feedsPost[n.ID] {
+			bestPostFeed = n.ID
+		}
+		if st.AgentRun > bestAnyRun && !strings.Contains(low, "explore") && !strings.Contains(low, "malicious") && !strings.Contains(low, "value proposition") {
+			bestAny = n.ID
+			bestAnyRun = st.AgentRun
 		}
 	}
 	if targetID == "" {
-		// Try using current graph's super review link if src predated PRSuperReview.
-		for _, n := range curG.Nodes {
-			if n.Type == workflow.Agent {
-				if st, ok := steps[n.ID]; ok && st.Status == "done" {
-					low := strings.ToLower(workflow.DisplayName(n))
-					if strings.Contains(low, "re-review") || strings.Contains(low, "final review") {
-						targetID = n.ID
-						break
-					}
-				}
-			}
+		switch {
+		case bestNamed != "":
+			targetID = bestNamed
+		case bestPostFeed != "":
+			targetID = bestPostFeed
+		case bestAny != "":
+			targetID = bestAny
 		}
 	}
 	if targetID == "" {
@@ -3343,6 +3375,25 @@ func (s *Server) syncMergeQueueForWorkspace(ctx context.Context, ws *store.Works
 func (s *Server) syncMergeChannelDiscord(w http.ResponseWriter, r *http.Request) {
 	ws, ok := s.openWorkspace(w, r)
 	if !ok {
+		return
+	}
+	if r.PostForm.Get("purge_chat") == "1" {
+		forumID, _, _ := s.st.DiscordMergeChannel(ws.ID)
+		b, _ := s.bot(ws)
+		if forumID == "" || b == nil {
+			http.Redirect(w, r, ws.Path()+"/settings?discord_error="+url.QueryEscape("No Discord bot or merge channel is configured.")+"#discord", http.StatusSeeOther)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		deleted, err := b.PurgeHumanMessagesOlderThan(ctx, forumID, 0, s.clockNow())
+		if err != nil {
+			http.Redirect(w, r, ws.Path()+"/settings?discord_error="+url.QueryEscape("Could not purge chat: "+err.Error())+"#discord", http.StatusSeeOther)
+			return
+		}
+		msg := fmt.Sprintf("Purged %d non-bot message(s) (bot cards and pinned notes preserved).", deleted)
+		_ = s.st.AddEvent(ws.ID, me(r), strings.ToLower(msg))
+		http.Redirect(w, r, ws.Path()+"/settings?discord_notice="+url.QueryEscape(msg)+"#discord", http.StatusSeeOther)
 		return
 	}
 	emptyFirst := r.PostForm.Get("empty") == "1"

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -211,6 +212,7 @@ func (s *Server) setMergeChannel(w http.ResponseWriter, r *http.Request) {
 // checked to be signed by Discord with that workspace's application's public key; anything else
 // is refused.
 func (s *Server) interaction(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	ws, err := s.st.Workspace(r.PathValue("owner") + "/" + r.PathValue("repo"))
 	if err != nil {
 		http.NotFound(w, r)
@@ -223,6 +225,7 @@ func (s *Server) interaction(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil || !discord.Verify(key, r.Header.Get("X-Signature-Ed25519"), r.Header.Get("X-Signature-Timestamp"), body) {
+		log.Printf("discord interaction (%s): rejected bad signature (%s)", ws.Name, time.Since(started).Round(time.Millisecond))
 		http.Error(w, "bad signature", http.StatusUnauthorized)
 		return
 	}
@@ -233,6 +236,11 @@ func (s *Server) interaction(w http.ResponseWriter, r *http.Request) {
 		} `json:"data"`
 	}
 	json.Unmarshal(body, &in)
+	defer func() {
+		if in.Type != 1 {
+			log.Printf("discord interaction (%s): type=%d custom_id=%q dur=%s", ws.Name, in.Type, in.Data.CustomID, time.Since(started).Round(time.Millisecond))
+		}
+	}()
 	w.Header().Set("Content-Type", "application/json")
 	if in.Type == 1 { // Discord checking the endpoint
 		io.WriteString(w, `{"type":1}`)

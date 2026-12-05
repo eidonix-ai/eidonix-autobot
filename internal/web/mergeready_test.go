@@ -1706,4 +1706,56 @@ func TestConflictHerderNudgeAndAutoCloseAndChatPurge(t *testing.T) {
 	if strings.Join(purged, ",") != "h-old" {
 		t.Fatalf("expected ONLY non-pinned human message >24h (h-old) to be purged, got %v", purged)
 	}
+
+	// Verify immediate "Purge non-bot chat now" (purge_chat=1) deletes BOTH old & recent non-pinned human messages,
+	// while still preserving pinned human messages and bot cards!
+	c := e.signIn("derek")
+	beforeNowPurge := len(md.snapshot())
+	code, loc, _ := c.post("/w/o/r/settings/discord/merge-sync", url.Values{
+		"csrf": {c.csrf()}, "purge_chat": {"1"},
+	})
+	if code != http.StatusSeeOther || !strings.Contains(loc, "Purged+2+non-bot+message") {
+		t.Fatalf("expected 303 purging 2 human messages, got %d %q", code, loc)
+	}
+	var purgedNow []string
+	for _, r := range md.snapshot()[beforeNowPurge:] {
+		if r.Method == http.MethodDelete && strings.HasPrefix(r.Path, "/channels/t1/messages/") {
+			purgedNow = append(purgedNow, strings.TrimPrefix(r.Path, "/channels/t1/messages/"))
+		}
+	}
+	if strings.Join(purgedNow, ",") != "h-old,h-new" {
+		t.Fatalf("expected immediate purge to delete h-old,h-new only (preserving h-pin and b-old), got %v", purgedNow)
+	}
+
+	// Verify startSuperReviewForPR locates older "code review summary" runs that predated PRSuperReview (e.g. PR #461 run #26).
+	oldG := workflow.Graph{
+		Defaults: workflow.ModelDefaults{Super: workflow.ModelRef{Provider: 1, Model: "gemini-4-neon"}},
+		Nodes: []workflow.Node{
+			{ID: "ev1", Type: "pr_opened", Name: "PR opened"},
+			{ID: "sum1", Type: workflow.Agent, Name: "code review summary"},
+			{ID: "post1", Type: workflow.Post, Name: "Post 2"},
+		},
+		Links: []workflow.Link{{From: "ev1", Out: "out", To: "sum1"}, {From: "sum1", Out: "out", To: "post1"}},
+	}
+	rawOldG, _ := json.Marshal(oldG)
+	_, _ = e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(rawOldG), nil)
+	_ = e.st.SaveItem(ws.ID, store.Item{
+		Number: 83, Kind: "pr", Title: "Legacy graph PR", State: "open", Author: "jcartu", HeadSHA: "sha83a", Created: now, Updated: now,
+	}, nil)
+	c83, _, _ := e.st.OpenCase(ws, 83, "pr", "Legacy graph PR", "")
+	_ = e.st.SetCaseValue(c83.UUID, "review.summary", "### Recommendation: Ready To Merge\n\nLooks good.", "sum1")
+	oldRunID, _ := e.st.StartWorkflowRun(store.WorkflowRun{
+		WorkspaceID: ws.ID, Kind: workflow.PR, EventNode: "ev1", Item: 83, HeadSHA: "sha83a", Graph: string(rawOldG),
+	}, []string{"ev1", "sum1", "post1"}, nil)
+	arSum, _, _, _ := e.st.StartAgentRun(store.AgentRun{
+		WorkspaceID: ws.ID, Kind: workflow.PR, NodeID: "sum1", NodeName: "code review summary", Item: 83, Model: "deepseek-4.1-flash-1017",
+	}, nil)
+	_ = e.st.SaveAgentRun(arSum, "met", "### Recommendation: Ready To Merge", 0)
+	_ = e.st.SetWorkflowStep(oldRunID, store.WorkflowStep{NodeID: "ev1", Status: "done"})
+	_ = e.st.SetWorkflowStep(oldRunID, store.WorkflowStep{NodeID: "sum1", Status: "done", AgentRun: arSum})
+	_ = e.st.SetWorkflowStep(oldRunID, store.WorkflowStep{NodeID: "post1", Status: "done"})
+	_ = e.st.FinishWorkflowRun(oldRunID, "done")
+	if newRunID, serr := e.ui.startSuperReviewForPR(t.Context(), ws, 83, "derek", "Check bounds"); serr != nil || newRunID == 0 {
+		t.Fatalf("startSuperReviewForPR on legacy 'code review summary' graph failed: runID=%d err=%v", newRunID, serr)
+	}
 }
