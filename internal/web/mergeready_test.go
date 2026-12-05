@@ -804,7 +804,7 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 		t.Errorf("expected green Components V2 Container for Ready to Merge, got: %s", postReq.Raw)
 	}
 	for _, want := range []string{
-		"🟢 [Merge] [r] #21 by alice",
+		"🟢 [Merge] [r] alice · #21",
 		"👤 **alice**",
 		"🟢 **Ready to Merge**",
 		"Merge on GitHub",
@@ -903,7 +903,7 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 	foundYellowCI := false
 	for _, r := range md.snapshot()[before23:] {
 		if r.Method == http.MethodPost && r.Path == "/channels/f-merge/threads" {
-			if strings.Contains(r.Raw, "🟡 [Approve CI] [r] #23 by dave") &&
+			if strings.Contains(r.Raw, "🟡 [Approve CI] [r] dave · #23") &&
 				strings.Contains(r.Raw, `"accent_color":16096779`) && // 0xf59e0b yellow
 				strings.Contains(r.Raw, "Approve CI on GitHub") &&
 				strings.Contains(r.Raw, "https://github.com/o/r/actions/runs/9001") {
@@ -934,7 +934,7 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 	foundRedRebase := false
 	for _, r := range md.snapshot()[before24:] {
 		if r.Method == http.MethodPost && r.Path == "/channels/f-merge/threads" {
-			if strings.Contains(r.Raw, "🔴 [Rebase] [r] #24 by ray") &&
+			if strings.Contains(r.Raw, "🔴 [Rebase] [r] ray · #24") &&
 				strings.Contains(r.Raw, `"accent_color":15680580`) && // 0xef4444 red
 				strings.Contains(r.Raw, "Ask Author to Rebase") &&
 				strings.Contains(r.Raw, fmt.Sprintf("rb:%d:24:242424242424", ws1.ID)) {

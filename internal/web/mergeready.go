@@ -2705,9 +2705,9 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 	msg.Tags = tags
 	authorPart := ""
 	if card.Author != "" {
-		authorPart = " by " + card.Author
+		authorPart = card.Author + " · "
 	}
-	title := fmt.Sprintf("%s[%s] #%d%s: %s", titlePrefix, card.RepoShort, card.Number, authorPart, strings.TrimSpace(card.Title))
+	title := fmt.Sprintf("%s[%s] %s#%d: %s", titlePrefix, card.RepoShort, authorPart, card.Number, strings.TrimSpace(card.Title))
 
 	if hasActivePost {
 		threadID, msgID, ok := strings.Cut(vals["merge_ready:forum_post"], ":")
