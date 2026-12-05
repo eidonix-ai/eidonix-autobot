@@ -329,17 +329,7 @@
 
       <div class="sc-action-group">
         {{if eq .Verdict "ready"}}
-        <form class="sc-merge-form" method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/merge" onsubmit="return confirm('Merge {{.WorkspaceName}} #{{.Number}} ({{.ShortSHA}})?');">
-          <input type="hidden" name="csrf" value="{{$.CSRF}}">
-          <input type="hidden" name="sha" value="{{.HeadSHA}}">
-          <input type="hidden" name="from" value="{{$.BasePath}}">
-          <select name="method" aria-label="Merge method">
-            <option value="squash">Squash</option>
-            <option value="merge">Merge</option>
-            <option value="rebase">Rebase</option>
-          </select>
-          <button class="{{if .Stale}}secondary{{else}}merge-primary{{end}}"{{if .Stale}} title="New commits pushed after last review — GitHub will still verify head SHA"{{end}}>Merge</button>
-        </form>
+        <a class="button {{if .Stale}}secondary{{else}}merge-primary{{end}}" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer"{{if .Stale}} title="New commits pushed after last review — review on GitHub before merging"{{else}} title="Open PR #{{.Number}} on GitHub to merge under your GitHub identity"{{end}}>Merge on GitHub ↗</a>
         {{end}}
 
         <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/close" style="margin:0" onsubmit="return confirm('Close {{.WorkspaceName}} #{{.Number}} without merging?');">
