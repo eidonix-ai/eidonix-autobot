@@ -49,6 +49,7 @@ func (s *Server) facts(ctx context.Context, ws *store.Workspace) repoFacts {
 		return f
 	}
 	f = repoFacts{private: true, at: time.Now()}
+	checked := false
 	token, err := s.token(ws)
 	switch {
 	case err != nil:
@@ -56,20 +57,23 @@ func (s *Server) facts(ctx context.Context, ws *store.Workspace) repoFacts {
 		// Without a token Autobot sees only public repositories.
 		if _, err := s.gh.RepoName(ctx, "", ws.Name); err == nil {
 			f.private = false
+			checked = true
 		}
 	default:
 		if private, err := s.gh.Private(ctx, token, ws.Name); err == nil {
-			f.private, f.readable = private, true
+			f.private, f.readable, checked = private, true, true
 		}
-		if f.private {
+		if f.private && checked {
 			if secret, err := s.gh.File(ctx, token, ws.Name, SecretPath); err == nil {
 				f.secret = strings.TrimSpace(secret)
 			}
 		}
 	}
-	s.access.mu.Lock()
-	s.access.byWS[ws.ID] = f
-	s.access.mu.Unlock()
+	if checked {
+		s.access.mu.Lock()
+		s.access.byWS[ws.ID] = f
+		s.access.mu.Unlock()
+	}
 	return f
 }
 

@@ -449,7 +449,9 @@ func (s *Server) WarmMergeGates(ctx context.Context) {
 			return
 		}
 		gatesByKey := s.fetchPRGates(wctx, wsByID, ready)
-		s.reconcileMergeQueueDiscord(wctx, wsByID, rawItems, gatesByKey)
+		dctx, dcancel := context.WithTimeout(ctx, 30*time.Second)
+		defer dcancel()
+		s.reconcileMergeQueueDiscord(dctx, wsByID, rawItems, gatesByKey)
 	}
 	warm()
 	t := time.NewTicker(2 * time.Minute)
