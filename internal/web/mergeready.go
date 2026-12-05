@@ -2313,7 +2313,11 @@ func (s *Server) askAuthorToRebase(w http.ResponseWriter, r *http.Request) {
 		shaMark = "requested"
 	}
 	_ = s.st.SetCaseValue(it.CaseUUID, "rebase_requested_sha", shaMark, "rebase")
+	if it.HeadSHA != "" {
+		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:dismissed_sha", it.HeadSHA, "merge_ready")
+	}
 	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("asked @%s to rebase pull request #%d onto %s", it.Author, num, baseRef))
+	go s.removeMergeForumPost(context.Background(), ws, num, "", fmt.Sprintf("Asked @%s to rebase (%s)", it.Author, me(r).Name()))
 	redirectWith("notice", fmt.Sprintf("Asked @%s to rebase %s #%d onto %s.", it.Author, ws.Name, num, baseRef))
 }
 
@@ -2547,7 +2551,14 @@ func matchingMergeForumTags(ctx context.Context, b *discord.Bot, forumID, wsName
 	want := []string{repo, wsName}
 	switch statusTag {
 	case "ready":
-		want = append(want, "ready-to-merge", "ready", "merge-ready")
+		switch {
+		case card.HasConflicts:
+			want = append(want, "needs-rebase", "rebase", "conflicts", "merge-conflict")
+		case card.CIAwaitingApproval:
+			want = append(want, "needs-ci", "pending-ci", "ci-approval", "awaiting-ci")
+		default:
+			want = append(want, "ready-to-merge", "ready", "merge-ready")
+		}
 	case "merged":
 		want = append(want, "merged", "archived", "done")
 	}
@@ -2608,7 +2619,7 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 	verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
 	stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
 	prURL := fmt.Sprintf("https://github.com/%s/pull/%d", ws.Name, it.Number)
-	ghBlocked, _, ciFailed, hasConflict, ciURL, ghPills := evaluatePRGate(gate, prURL)
+	ghBlocked, awaitingCI, ciFailed, hasConflict, ciURL, ghPills := evaluatePRGate(gate, prURL)
 
 	vals, _ := s.st.CaseValues(it.CaseUUID)
 	hasActivePost := vals["merge_ready:forum_post"] != "" && vals["merge_ready:archived"] != "1"
@@ -2620,16 +2631,23 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 		dismissed = ""
 	}
 	isDismissed := dismissed != "" && it.HeadSHA != "" && (dismissed == it.HeadSHA || dismissed == "super:"+it.HeadSHA)
+	rebaseAlreadyRequested := hasConflict && vals["rebase_requested_sha"] != "" && (it.HeadSHA == "" || strings.EqualFold(vals["rebase_requested_sha"], it.HeadSHA))
 
-	if verdict != "ready" || stale || ghBlocked || isDismissed {
+	// Actionable on Discord right now:
+	//   1) 🟢 Ready to merge (fresh, conflict-free, CI completed)
+	//   2) 🟡 Pending CI approval (fresh, Autobot-approved, waiting for maintainer to approve Actions)
+	//   3) 🔴 Needs rebase (fresh, Autobot-approved, has merge conflicts and author not yet asked to rebase)
+	// Excluded while CI is running, already dismissed/rebase-requested for this SHA, or stale.
+	actionable := verdict == "ready" && !stale && (!ghBlocked || awaitingCI || hasConflict) && !isDismissed && !rebaseAlreadyRequested
+	if !actionable {
 		if hasActivePost {
-			reason := "No longer ready to merge"
+			reason := "No longer needs action"
 			if stale {
 				reason = "New commits pushed — waiting for re-review"
-			} else if hasConflict {
-				reason = "Merge conflicts detected — waiting for rebase"
+			} else if rebaseAlreadyRequested {
+				reason = "Waiting for author to rebase"
 			} else if ghBlocked {
-				reason = "Waiting for GitHub CI"
+				reason = "CI running on GitHub"
 			}
 			s.removeMergeForumPost(ctx, ws, it.Number, "", reason)
 			return "removed", nil
@@ -2644,21 +2662,32 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 	superRef, _ := s.workspaceSuperModel(ws)
 	card := s.buildMergeCard(ws, it, superRef, wsTestInfo{})
 	card.GitHubBlocked = ghBlocked
+	card.CIAwaitingApproval = awaitingCI
 	card.CIFailed = ciFailed
 	card.HasConflicts = hasConflict
+	card.RebaseRequested = rebaseAlreadyRequested
 	card.CIURL = ciURL
 	card.GitHubGatePills = ghPills
 
-	// Deduplicate by (head_sha | final_model | ci_failed) while an active post exists.
-	ciStateTag := "ok"
-	if ciFailed {
-		ciStateTag = "fail"
-	} else if gate == nil {
-		ciStateTag = "unknown"
+	// Deduplicate by (head_sha | final_model | mode) while an active post exists so state transitions
+	// (e.g. Needs Rebase -> Needs CI -> Ready to Merge) update the card & thread title cleanly in place.
+	modeTag := "ready_ok"
+	titleDot := "🟢 "
+	switch {
+	case hasConflict:
+		modeTag = "needs_rebase"
+		titleDot = "🔴 "
+	case awaitingCI:
+		modeTag = "needs_ci"
+		titleDot = "🟡 "
+	case ciFailed:
+		modeTag = "ready_ci_fail"
+	case gate == nil:
+		modeTag = "ready_unknown"
 	}
-	dedupeKey := card.HeadSHA + "|" + card.FinalModel + "|" + ciStateTag
-	if dedupeKey == "||"+ciStateTag {
-		dedupeKey = strconv.FormatInt(card.LatestRunID, 10) + "|" + ciStateTag
+	dedupeKey := card.HeadSHA + "|" + card.FinalModel + "|" + modeTag
+	if dedupeKey == "||"+modeTag {
+		dedupeKey = strconv.FormatInt(card.LatestRunID, 10) + "|" + modeTag
 	}
 	if hasActivePost && vals["merge_ready:notified"] == dedupeKey {
 		return "skipped", nil
@@ -2667,18 +2696,19 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 	tags := matchingMergeForumTags(ctx, b, forumID, ws.Name, "ready", card)
 	msg := s.mergeReadyDiscordMessage(ws, card, "")
 	msg.Tags = tags
+	title := titleDot + discordItemTitle(ws.Name, workflow.PR, card.Number, card.Title)
 
 	if hasActivePost {
 		threadID, msgID, ok := strings.Cut(vals["merge_ready:forum_post"], ":")
 		if ok && threadID != "" && msgID != "" {
 			if err := b.Edit(ctx, threadID, msgID, msg); err == nil {
+				_ = b.UpdateThreadMeta(ctx, threadID, title, tags)
 				_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", dedupeKey, "merge_ready")
 				return "updated", nil
 			}
 		}
 	}
 
-	title := discordItemTitle(ws.Name, workflow.PR, card.Number, card.Title)
 	posted, err := b.CreatePost(ctx, forumID, title, msg)
 	if err != nil {
 		return "", err
@@ -2836,7 +2866,7 @@ func (s *Server) syncMergeChannelDiscord(w http.ResponseWriter, r *http.Request)
 	if emptyFirst {
 		parts = append(parts, fmt.Sprintf("cleared %d old posts", res.Emptied))
 	}
-	parts = append(parts, fmt.Sprintf("posted %d ready PRs", res.Created))
+	parts = append(parts, fmt.Sprintf("posted %d actionable PRs", res.Created))
 	if res.Updated > 0 {
 		parts = append(parts, fmt.Sprintf("updated %d", res.Updated))
 	}
@@ -2934,19 +2964,41 @@ func (s *Server) removeMergeForumPost(ctx context.Context, ws *store.Workspace, 
 // Section + TextDisplay + Separator + ActionRow) matching the /merge-ready web scorecard.
 func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, addressedNote string) discord.Message {
 	const (
-		accentGreen = 0x22c55e // Ready + CI clean + low/medium risk (or Frontier-reviewed)
-		accentAmber = 0xf59e0b // Ready with elevated risk (un-escalated) OR CI failed
+		accentGreen = 0x22c55e // 🟢 Ready to Merge
+		accentAmber = 0xf59e0b // 🟡 Pending CI approval (or CI failed)
+		accentRed   = 0xef4444 // 🔴 Needs Rebase (merge conflicts)
 		accentSlate = 0x64748b // Addressed / archived fallback
 	)
 	accent := accentGreen
 	if addressedNote != "" {
 		accent = accentSlate
-	} else if card.CIFailed || (!card.AlreadySuper && strings.Contains(strings.ToLower(card.MergeRisk), "high")) {
+	} else if card.HasConflicts {
+		accent = accentRed
+	} else if card.CIAwaitingApproval || card.CIFailed {
 		accent = accentAmber
 	}
 
-	// Header section with inline "Merge on GitHub" link accessory anchored directly to the merge box.
+	// Header section with inline primary GitHub link accessory:
+	//   - Needs Rebase (no pending CI): Open on GitHub (#partial-pull-merging)
+	//   - Pending CI Approval: Approve CI on GitHub (direct Actions run link)
+	//   - Ready to Merge: Merge on GitHub (#partial-pull-merging)
 	heading := fmt.Sprintf("### [%s] #%d — %s", card.RepoShort, card.Number, card.Title)
+	headerBtnLabel := "Merge on GitHub"
+	headerBtnURL := card.PRURL + "#partial-pull-merging"
+	if addressedNote == "" {
+		switch {
+		case card.CIAwaitingApproval:
+			headerBtnLabel = "Approve CI on GitHub"
+			if card.CIURL != "" {
+				headerBtnURL = card.CIURL
+			} else {
+				headerBtnURL = card.PRURL + "/checks"
+			}
+		case card.HasConflicts:
+			headerBtnLabel = "Open on GitHub"
+			headerBtnURL = card.PRURL + "#partial-pull-merging"
+		}
+	}
 	headerSection := map[string]any{
 		"type": 9, // Section
 		"components": []map[string]any{
@@ -2955,46 +3007,49 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 		"accessory": map[string]any{
 			"type":  2,
 			"style": 5,
-			"label": "Merge on GitHub",
-			"url":   card.PRURL + "#partial-pull-merging",
+			"label": headerBtnLabel,
+			"url":   headerBtnURL,
 		},
 	}
 
-	// Executive decision signals: Risk, CI status, Priority, Touches, Author, Reviewer & Open Items.
+	// Executive decision signals: Color-coded Action badge, Risk, CI status, Priority, Touches, Author, Reviewer.
 	var metaLines []string
 	var statusParts []string
 	if addressedNote != "" {
 		statusParts = append(statusParts, "✅ "+addressedNote)
 	} else {
-		if card.MergeRiskLabel != "" {
-			dot := "🟢"
-			switch card.MergeRiskTone {
-			case "risk-med":
-				dot = "🟡"
-			case "risk-high":
-				dot = "🔴"
+		switch {
+		case card.HasConflicts:
+			statusParts = append(statusParts, "🔴 **Needs Rebase**")
+			if card.CIAwaitingApproval {
+				statusParts = append(statusParts, "🟡 **Needs CI approval**")
 			}
+		case card.CIAwaitingApproval:
+			statusParts = append(statusParts, "🟡 **Needs CI approval**")
+		default:
+			statusParts = append(statusParts, "🟢 **Ready to Merge**")
+		}
+		if card.MergeRiskLabel != "" {
 			risk := card.MergeRiskLabel
 			if card.MergeRiskConfidence != "" && card.MergeRiskNote == card.MergeRiskConfidence {
 				risk += " (" + card.MergeRiskConfidence + ")"
 			}
-			statusParts = append(statusParts, fmt.Sprintf("**Risk:** %s `%s`", dot, risk))
+			statusParts = append(statusParts, fmt.Sprintf("**Risk:** `%s`", risk))
 		}
-		if card.CIFailed {
-			statusParts = append(statusParts, "✗ **CI Failed**")
-		} else {
-			for _, gp := range card.GitHubGatePills {
-				if strings.Contains(gp.Label, "CI") {
-					statusParts = append(statusParts, "**"+gp.Label+"**")
-					break
+		if !card.CIAwaitingApproval {
+			if card.CIFailed {
+				statusParts = append(statusParts, "✗ **CI Failed**")
+			} else {
+				for _, gp := range card.GitHubGatePills {
+					if strings.Contains(gp.Label, "CI") {
+						statusParts = append(statusParts, "**"+gp.Label+"**")
+						break
+					}
 				}
 			}
 		}
 		if card.Priority != "" {
 			statusParts = append(statusParts, "**Priority:** `"+card.Priority+"`")
-		}
-		if len(statusParts) == 0 {
-			statusParts = append(statusParts, "**Status:** Ready to Merge")
 		}
 	}
 	metaLines = append(metaLines, strings.Join(statusParts, " · "))
@@ -3079,8 +3134,15 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 			"type": 2, "style": 2, "label": "Addressed", "custom_id": "mr:done", "disabled": true,
 		})
 	} else {
+		rwStyle := 1
+		if card.HasConflicts && !card.RebaseRequested {
+			actionButtons = append(actionButtons, map[string]any{
+				"type": 2, "style": 1, "label": "Ask Author to Rebase", "custom_id": fmt.Sprintf("rb:%d:%d:%s", ws.ID, card.Number, shaPrefix),
+			})
+			rwStyle = 2
+		}
 		actionButtons = append(actionButtons, map[string]any{
-			"type": 2, "style": 1, "label": "Request Re-Work", "custom_id": fmt.Sprintf("rw:%d:%d:%s", ws.ID, card.Number, shaPrefix),
+			"type": 2, "style": rwStyle, "label": "Request Re-Work", "custom_id": fmt.Sprintf("rw:%d:%d:%s", ws.ID, card.Number, shaPrefix),
 		})
 		if card.CanSuperReview {
 			lbl := "Frontier Review"
@@ -3271,6 +3333,51 @@ func (s *Server) mergeReadyClick(w http.ResponseWriter, ws *store.Workspace, bod
 			"Leave blank for a standard deep review, or focus on specific files/risks...",
 			false,
 		))
+		return
+
+	case "rb":
+		token, err := s.token(act.targetWS)
+		if err != nil || token == "" {
+			w.Write(discord.Private("This workspace has no GitHub token configured."))
+			return
+		}
+		it, err := s.st.MergeReadyPR(act.targetWS.ID, act.num)
+		if err != nil {
+			w.Write(discord.Private(fmt.Sprintf("Pull request #%d could not be loaded (it may already be closed).", act.num)))
+			return
+		}
+		baseRef := strings.TrimSpace(it.BaseRef)
+		if baseRef == "" {
+			baseRef = "main"
+		}
+		mention := ""
+		if it.Author != "" {
+			mention = "@" + it.Author + " "
+		}
+		commentBody := fmt.Sprintf("Hi %s— this PR currently has merge conflicts with `%s`.\n\nCould you please rebase onto `%s` (or merge `%s` into your branch) and push an update so CI and final merge can proceed? Thanks!", mention, baseRef, baseRef, baseRef)
+		w.Write(discord.Private(fmt.Sprintf("Asking @%s to rebase PR #%d onto `%s` and removing this post until they push.", it.Author, act.num, baseRef)))
+		go func(wsCopy *store.Workspace, itemCopy store.MergeReadyItem, tok, msgBody, base, who, threadID string) {
+			defer survive("discord rebase click", nil)
+			bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if _, _, cerr := s.gh.Comment(bgCtx, tok, wsCopy.Name, itemCopy.Number, msgBody); cerr != nil {
+				log.Printf("discord rebase comment (%s #%d): %v", wsCopy.Name, itemCopy.Number, cerr)
+				if b, _ := s.bot(wsCopy); b != nil && threadID != "" {
+					_, _ = b.Send(bgCtx, threadID, discord.Message{Text: fmt.Sprintf("⚠️ Could not post rebase request on PR #%d: %v", itemCopy.Number, cerr)})
+				}
+				return
+			}
+			shaMark := itemCopy.HeadSHA
+			if shaMark == "" {
+				shaMark = "requested"
+			}
+			_ = s.st.SetCaseValue(itemCopy.CaseUUID, "rebase_requested_sha", shaMark, "rebase")
+			if itemCopy.HeadSHA != "" {
+				_ = s.st.SetCaseValue(itemCopy.CaseUUID, "merge_ready:dismissed_sha", itemCopy.HeadSHA, "merge_ready")
+			}
+			_ = s.st.AddEvent(wsCopy.ID, nil, fmt.Sprintf("asked @%s to rebase pull request #%d onto %s via Discord by %s", itemCopy.Author, itemCopy.Number, base, who))
+			s.removeMergeForumPost(bgCtx, wsCopy, itemCopy.Number, threadID, fmt.Sprintf("Asked @%s to rebase (%s)", itemCopy.Author, who))
+		}(act.targetWS, *it, token, commentBody, baseRef, act.who, act.channelID)
 		return
 
 	case "mr":

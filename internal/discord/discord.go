@@ -465,6 +465,22 @@ func (b Bot) ArchiveThread(ctx context.Context, threadID string, tags []string, 
 	return b.call(ctx, "PATCH", "/channels/"+threadID, payload, nil)
 }
 
+// UpdateThreadMeta updates an open forum thread's title (clamped to 100 runes) and optional tags
+// so status transitions (e.g. Needs CI -> Ready to Merge) update cleanly in the Forum post list.
+func (b Bot) UpdateThreadMeta(ctx context.Context, threadID, title string, tags []string) error {
+	payload := map[string]any{}
+	if title != "" {
+		payload["name"] = clampRunes(title, 100)
+	}
+	if len(tags) > 0 {
+		payload["applied_tags"] = tags
+	}
+	if len(payload) == 0 {
+		return nil
+	}
+	return b.call(ctx, "PATCH", "/channels/"+threadID, payload, nil)
+}
+
 // ChatMessage is a message read from a Discord channel, for context around a mention.
 type ChatMessage struct {
 	ID      string

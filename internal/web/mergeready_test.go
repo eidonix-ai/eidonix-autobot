@@ -792,10 +792,12 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 	if _, hasContent := msgObj["content"]; hasContent {
 		t.Fatalf("Components V2 payload must NOT contain legacy content field: %s", postReq.Raw)
 	}
-	if !strings.Contains(postReq.Raw, `"type":17`) || !strings.Contains(postReq.Raw, `"accent_color":16096779`) { // 0xf59e0b amber
-		t.Errorf("expected amber Components V2 Container, got: %s", postReq.Raw)
+	if !strings.Contains(postReq.Raw, `"type":17`) || !strings.Contains(postReq.Raw, `"accent_color":2278750`) { // 0x22c55e green for Ready to Merge
+		t.Errorf("expected green Components V2 Container for Ready to Merge, got: %s", postReq.Raw)
 	}
 	for _, want := range []string{
+		"🟢 [r] PR #21",
+		"🟢 **Ready to Merge**",
 		"Merge on GitHub",
 		"#partial-pull-merging",
 		"✓ CI Done",
@@ -865,10 +867,13 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 		t.Fatalf("Frontier Review did not edit existing forum starter message in place; reqs=%+v", md.snapshot())
 	}
 
-	// CI-blocked PR (#23 awaiting approval) must NOT open a Discord forum post!
+	// Pending CI approval PR (#23) posts a YELLOW (0xf59e0b) action card with "Approve CI on GitHub"!
+	conflictFalse := false
 	gh.mu.Lock()
 	gh.gates = map[int]*github.PRGate{
-		23: {CIState: "awaiting_approval", AwaitingApproval: 1},
+		23: {CIState: "awaiting_approval", AwaitingApproval: 1, CIURL: "https://github.com/o/r/actions/runs/9001"},
+		24: {Mergeable: &conflictFalse, MergeableState: "dirty", CIState: "awaiting_approval", AwaitingApproval: 1},
+		25: {CIState: "pending", PendingRuns: 1},
 	}
 	gh.mu.Unlock()
 	_, runID23, _ := seedPRReview(t, e, ws1, 23, prSeed2{
@@ -886,8 +891,70 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 		ws:  ws1,
 		run: &store.WorkflowRun{ID: runID23, Kind: workflow.PR, Item: 23, DryRun: false},
 	})
-	if len(md.snapshot()) != before23 {
-		t.Fatalf("CI-blocked PR #23 should not post to Discord")
+	foundYellowCI := false
+	for _, r := range md.snapshot()[before23:] {
+		if r.Method == http.MethodPost && r.Path == "/channels/f-merge/threads" {
+			if strings.Contains(r.Raw, "🟡 [r] PR #23") &&
+				strings.Contains(r.Raw, `"accent_color":16096779`) && // 0xf59e0b yellow
+				strings.Contains(r.Raw, "Approve CI on GitHub") &&
+				strings.Contains(r.Raw, "https://github.com/o/r/actions/runs/9001") {
+				foundYellowCI = true
+			}
+		}
+	}
+	if !foundYellowCI {
+		t.Fatalf("Pending CI approval PR #23 did not post yellow card; reqs=%+v", md.snapshot()[before23:])
+	}
+
+	// Merge-conflicted PR (#24) posts a RED (0xef4444) action card with "Ask Author to Rebase"!
+	c24, runID24, _ := seedPRReview(t, e, ws1, 24, prSeed2{
+		title:       "Needs rebase onto main",
+		author:      "ray",
+		association: "CONTRIBUTOR",
+		headSHA:     "2424242424242424242424242424242424242424",
+		reviewedSHA: "2424242424242424242424242424242424242424",
+		summary:     "### Recommendation: Ready To Merge\n\nClean logic.\n",
+		finalModel:  "deepseek-4.1-flash-1017",
+		superModel:  "gemini-4-neon",
+	})
+	before24 := len(md.snapshot())
+	e.ui.notifyMergeReady(t.Context(), &runState{
+		ws:  ws1,
+		run: &store.WorkflowRun{ID: runID24, Kind: workflow.PR, Item: 24, DryRun: false},
+	})
+	foundRedRebase := false
+	for _, r := range md.snapshot()[before24:] {
+		if r.Method == http.MethodPost && r.Path == "/channels/f-merge/threads" {
+			if strings.Contains(r.Raw, "🔴 [r] PR #24") &&
+				strings.Contains(r.Raw, `"accent_color":15680580`) && // 0xef4444 red
+				strings.Contains(r.Raw, "Ask Author to Rebase") &&
+				strings.Contains(r.Raw, fmt.Sprintf("rb:%d:24:242424242424", ws1.ID)) {
+				foundRedRebase = true
+			}
+		}
+	}
+	if !foundRedRebase {
+		t.Fatalf("Merge-conflicted PR #24 did not post red Needs Rebase card; reqs=%+v", md.snapshot()[before24:])
+	}
+
+	// PR with CI currently running (#25 pending) must NOT post to Discord yet!
+	_, runID25, _ := seedPRReview(t, e, ws1, 25, prSeed2{
+		title:       "CI currently running",
+		author:      "frank",
+		association: "MEMBER",
+		headSHA:     "2525252525252525252525252525252525252525",
+		reviewedSHA: "2525252525252525252525252525252525252525",
+		summary:     "### Recommendation: Ready To Merge\n\nRunning CI.\n",
+		finalModel:  "deepseek-4.1-flash-1017",
+		superModel:  "gemini-4-neon",
+	})
+	before25 := len(md.snapshot())
+	e.ui.notifyMergeReady(t.Context(), &runState{
+		ws:  ws1,
+		run: &store.WorkflowRun{ID: runID25, Kind: workflow.PR, Item: 25, DryRun: false},
+	})
+	if len(md.snapshot()) != before25 {
+		t.Fatalf("PR #25 with CI currently running should not post to Discord")
 	}
 
 	// Non-ready PR (#22 Changes Requested) must never open a forum post.
@@ -997,43 +1064,43 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 		t.Fatalf("expected super dismissed_sha, got %q", vals21["merge_ready:dismissed_sha"])
 	}
 
-	// 4. When Frontier Review finishes Ready (notifyMergeReady), it clears "super:..." and opens a fresh post (th-mr-2)!
+	// 4. When Frontier Review finishes Ready (notifyMergeReady), it clears "super:..." and opens a fresh post (th-mr-4)!
 	e.ui.notifyMergeReady(t.Context(), &runState{
 		ws:  ws1,
 		run: &store.WorkflowRun{ID: runID2, Kind: workflow.PR, Item: 21, DryRun: false},
 	})
 	vals21, _ = e.st.CaseValues(c21.UUID)
-	if vals21["merge_ready:forum_post"] != "th-mr-2:msg-mr-2" {
-		t.Fatalf("expected fresh post th-mr-2 after Frontier Review completed, got %q", vals21["merge_ready:forum_post"])
+	if vals21["merge_ready:forum_post"] != "th-mr-4:msg-mr-4" {
+		t.Fatalf("expected fresh post th-mr-4 after Frontier Review completed, got %q", vals21["merge_ready:forum_post"])
 	}
 
 	// 5. Clicking "Request Re-Work" ("rw:...") opens a native Discord Modal (type 9, required: true)!
-	code, resp = click(fmt.Sprintf("rw:%d:21:111122223333", ws1.ID), "th-mr-2", "8", nil)
+	code, resp = click(fmt.Sprintf("rw:%d:21:111122223333", ws1.ID), "th-mr-4", "8", nil)
 	if code != http.StatusOK || !strings.Contains(resp, `"type":9`) || !strings.Contains(resp, fmt.Sprintf("rwm:%d:21:111122223333", ws1.ID)) || !strings.Contains(resp, `"required":true`) {
 		t.Fatalf("rw click should return type 9 modal: %d %s", code, resp)
 	}
 
-	// 6. Submitting Request Re-Work modal ("rwm:...") replies immediately, drafts via LLM, comments on GitHub, and deletes th-mr-2!
+	// 6. Submitting Request Re-Work modal ("rwm:...") replies immediately, drafts via LLM, comments on GitHub, and deletes th-mr-4!
 	fakeComments = nil
-	code, resp = submitModal(fmt.Sprintf("rwm:%d:21:111122223333", ws1.ID), "th-mr-2", "note", "Fix the nit", "8", nil)
+	code, resp = submitModal(fmt.Sprintf("rwm:%d:21:111122223333", ws1.ID), "th-mr-4", "note", "Fix the nit", "8", nil)
 	if code != http.StatusOK || !strings.Contains(resp, "Autobot is drafting and posting the re-work comment on PR #21") {
 		t.Fatalf("rwm modal submit failed: %d %s", code, resp)
 	}
 	deadline = time.Now().Add(2 * time.Second)
-	th2Deleted := false
+	th4Deleted := false
 	for time.Now().Before(deadline) {
 		for _, r := range md.snapshot() {
-			if r.Method == http.MethodDelete && r.Path == "/channels/th-mr-2" {
-				th2Deleted = true
+			if r.Method == http.MethodDelete && r.Path == "/channels/th-mr-4" {
+				th4Deleted = true
 			}
 		}
-		if th2Deleted {
+		if th4Deleted {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if !th2Deleted {
-		t.Fatalf("rwm modal submit did not delete thread th-mr-2; reqs=%+v", md.snapshot())
+	if !th4Deleted {
+		t.Fatalf("rwm modal submit did not delete thread th-mr-4; reqs=%+v", md.snapshot())
 	}
 	if !strings.Contains(modalLLMSeen, "Fix the nit") {
 		t.Fatalf("rwm did not pass maintainer directive to LLM: %s", modalLLMSeen)
@@ -1044,6 +1111,36 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 	vals21, _ = e.st.CaseValues(c21.UUID)
 	if vals21["merge_ready:dismissed_sha"] != "1111222233334444555566667777888899990000" {
 		t.Fatalf("expected dismissed_sha after rework modal, got %q", vals21["merge_ready:dismissed_sha"])
+	}
+
+	// 6b. Clicking "Ask Author to Rebase" ("rb:...") on PR #24 posts rebase comment as Autobot and deletes th-mr-3!
+	fakeComments = nil
+	code, resp = click(fmt.Sprintf("rb:%d:24:242424242424", ws1.ID), "th-mr-3", "8", nil)
+	if code != http.StatusOK || !strings.Contains(resp, "Asking @ray to rebase PR #24") {
+		t.Fatalf("rb click failed: %d %s", code, resp)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	th3Deleted := false
+	for time.Now().Before(deadline) {
+		for _, r := range md.snapshot() {
+			if r.Method == http.MethodDelete && r.Path == "/channels/th-mr-3" {
+				th3Deleted = true
+			}
+		}
+		if th3Deleted {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !th3Deleted {
+		t.Fatalf("rb click did not delete thread th-mr-3; reqs=%+v", md.snapshot())
+	}
+	if len(fakeComments) != 1 || !strings.Contains(fakeComments[0], "@ray") || !strings.Contains(fakeComments[0], "rebase onto `main`") {
+		t.Fatalf("expected rebase comment from Discord click, got %+v", fakeComments)
+	}
+	vals24, _ := e.st.CaseValues(c24.UUID)
+	if vals24["rebase_requested_sha"] != "2424242424242424242424242424242424242424" {
+		t.Fatalf("expected rebase_requested_sha on PR #24, got %q", vals24["rebase_requested_sha"])
 	}
 
 	// 7. Cross-repo click MUST be rejected if target workspace uses a DIFFERENT Discord public key!
@@ -1101,7 +1198,7 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 		"csrf":  {c.csrf()},
 		"empty": {"1"},
 	})
-	if syncCode != http.StatusSeeOther || !strings.Contains(syncLoc, "cleared+2+old+posts") || !strings.Contains(syncLoc, "posted+1+ready+PRs") {
+	if syncCode != http.StatusSeeOther || !strings.Contains(syncLoc, "cleared+2+old+posts") || !strings.Contains(syncLoc, "posted+1+actionable+PRs") {
 		t.Fatalf("POST merge-sync empty=1: status=%d loc=%q", syncCode, syncLoc)
 	}
 	var deletedOldActive, deletedOldArch, touchedOther bool

@@ -229,7 +229,7 @@ func (s *Server) interaction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(in.Data.CustomID, "rw:") || strings.HasPrefix(in.Data.CustomID, "fr:") ||
-		strings.HasPrefix(in.Data.CustomID, "mr:") || strings.HasPrefix(in.Data.CustomID, "sr:") {
+		strings.HasPrefix(in.Data.CustomID, "rb:") || strings.HasPrefix(in.Data.CustomID, "mr:") || strings.HasPrefix(in.Data.CustomID, "sr:") {
 		s.mergeReadyClick(w, ws, body)
 		return
 	}
