@@ -828,16 +828,25 @@ func mergeFilterURL(basePath, show, ws, label string) string {
 	return basePath
 }
 
-func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, superRef workflow.ModelRef) mergeCard {
-	verdict, vlabel := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
-	stale := false
-	if it.HeadSHA != "" && it.ReviewedSHA != "" {
-		shortRev := it.ReviewedSHA
-		if len(shortRev) > 7 {
-			shortRev = shortRev[:7]
-		}
-		stale = !strings.HasPrefix(it.HeadSHA, shortRev)
+type wsTestInfo struct {
+	canTest      bool
+	hardwareHint string
+}
+
+func prIsStale(headSHA, reviewedSHA string) bool {
+	if headSHA == "" || reviewedSHA == "" {
+		return false
 	}
+	shortRev := reviewedSHA
+	if len(shortRev) > 7 {
+		shortRev = shortRev[:7]
+	}
+	return !strings.HasPrefix(headSHA, shortRev)
+}
+
+func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, superRef workflow.ModelRef, testInfo wsTestInfo) mergeCard {
+	verdict, vlabel := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
+	stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
 	shortSHA := it.HeadSHA
 	if len(shortSHA) > 7 {
 		shortSHA = shortSHA[:7]
@@ -931,8 +940,6 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		valURL = fmt.Sprintf("%s/cases/%d/value-proposition", ws.Path(), it.Number)
 	}
 
-	testNodeID, _, onlineMachines := s.workspaceTestNode(ws)
-
 	card := mergeCard{
 		WorkspaceID:         it.WorkspaceID,
 		WorkspaceName:       it.WorkspaceName,
@@ -972,8 +979,8 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		FinalModel:          it.FinalModel,
 		ModelsSummary:       modelsSummary,
 		ModelChips:          modelChips,
-		CanSendToTest:       testNodeID != "" && len(onlineMachines) > 0 && it.LatestRunID > 0,
-		TestHardwareHint:    strings.Join(onlineMachines, ", "),
+		CanSendToTest:       testInfo.canTest && it.LatestRunID > 0,
+		TestHardwareHint:    testInfo.hardwareHint,
 		PurposePlain:        plainPurpose(motivationMD, recMD),
 		AssessmentLine:      assessment,
 		HasTests:            hasTests,
@@ -1072,6 +1079,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 
 	wsByID := map[int64]*store.Workspace{}
 	superByWS := map[int64]workflow.ModelRef{}
+	testByWS := map[int64]wsTestInfo{}
 	var allIDs []int64
 	for i := range allWSS {
 		ws := &allWSS[i]
@@ -1079,6 +1087,11 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		allIDs = append(allIDs, ws.ID)
 		ref, _ := s.workspaceSuperModel(ws)
 		superByWS[ws.ID] = ref
+		nodeID, _, online := s.workspaceTestNode(ws)
+		testByWS[ws.ID] = wsTestInfo{
+			canTest:      nodeID != "" && len(online) > 0,
+			hardwareHint: strings.Join(online, ", "),
+		}
 	}
 
 	rawItems, err := s.st.MergeReadyPRs(allIDs)
@@ -1087,33 +1100,23 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		return
 	}
 
-	// Build cards once so we can compute exact counts for status tabs, repo chips, and tag chips.
-	var built []mergeCard
-	for _, it := range rawItems {
-		ws := wsByID[it.WorkspaceID]
-		if ws == nil {
-			continue
-		}
-		built = append(built, s.buildMergeCard(ws, it, superByWS[ws.ID]))
-	}
-
-	matchesStatus := func(c mergeCard, mode string) bool {
+	matchesStatus := func(verdict string, stale bool, mode string) bool {
 		switch mode {
 		case "ready":
-			return c.Verdict == "ready" && !c.Stale
+			return verdict == "ready" && !stale
 		case "stale":
-			return c.Verdict == "ready" && c.Stale
+			return verdict == "ready" && stale
 		case "changes":
-			return c.Verdict == "changes_requested"
+			return verdict == "changes_requested"
 		default:
 			return true
 		}
 	}
-	hasLabel := func(c mergeCard, want string) bool {
+	hasLabel := func(labels []string, want string) bool {
 		if want == "" {
 			return true
 		}
-		for _, l := range c.Labels {
+		for _, l := range labels {
 			if strings.EqualFold(l, want) {
 				return true
 			}
@@ -1121,40 +1124,56 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		return false
 	}
 
+	// Phase 1: compute tab counts, repo counts, and tag facets from the lightweight batch rows
+	// (zero scratchpad reads, zero Goldmark rendering on filtered-out PRs).
 	var freshReadyCount, staleReadyCount, changesCount, allCount int
 	repoCounts := map[string]int{}
 	labelCounts := map[string]int{}
-	var cards []mergeCard
+	var matched []store.MergeReadyItem
 
-	for _, card := range built {
-		// Repo counts for the currently selected status + label.
-		if matchesStatus(card, show) && hasLabel(card, filterLabel) {
-			repoCounts[card.WorkspaceName]++
-		}
-		// Apply workspace filter for tab counts, label facets, and cards.
-		if filterWS != "" && !strings.EqualFold(card.WorkspaceName, filterWS) {
+	for _, it := range rawItems {
+		ws := wsByID[it.WorkspaceID]
+		if ws == nil {
 			continue
 		}
-		if hasLabel(card, filterLabel) {
+		verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
+		stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
+
+		if matchesStatus(verdict, stale, show) && hasLabel(it.Labels, filterLabel) {
+			repoCounts[it.WorkspaceName]++
+		}
+		if filterWS != "" && !strings.EqualFold(it.WorkspaceName, filterWS) {
+			continue
+		}
+		if hasLabel(it.Labels, filterLabel) {
 			allCount++
-			if card.Verdict == "ready" && !card.Stale {
+			if verdict == "ready" && !stale {
 				freshReadyCount++
-			} else if card.Verdict == "ready" && card.Stale {
+			} else if verdict == "ready" && stale {
 				staleReadyCount++
-			} else if card.Verdict == "changes_requested" {
+			} else if verdict == "changes_requested" {
 				changesCount++
 			}
 		}
-		if !matchesStatus(card, show) {
+		if !matchesStatus(verdict, stale, show) {
 			continue
 		}
-		for _, l := range card.Labels {
+		for _, l := range it.Labels {
 			labelCounts[l]++
 		}
-		if !hasLabel(card, filterLabel) {
+		if !hasLabel(it.Labels, filterLabel) {
 			continue
 		}
-		// Wire clickable filter URLs on each card's repo, priority, and label chips.
+		matched = append(matched, it)
+	}
+
+	// Phase 2: enrich & render Markdown ONLY for the PRs actually displayed on this page.
+	cards := make([]mergeCard, 0, len(matched))
+	for i := range matched {
+		it := matched[i]
+		ws := wsByID[it.WorkspaceID]
+		_ = s.st.EnrichMergeReadyItem(&it)
+		card := s.buildMergeCard(ws, it, superByWS[ws.ID], testByWS[ws.ID])
 		if single == nil {
 			nextWS := card.WorkspaceName
 			if strings.EqualFold(filterWS, card.WorkspaceName) {
@@ -1748,7 +1767,7 @@ func (s *Server) notifyMergeReady(ctx context.Context, rs *runState) {
 		return
 	}
 	superRef, _ := s.workspaceSuperModel(rs.ws)
-	card := s.buildMergeCard(rs.ws, *it, superRef)
+	card := s.buildMergeCard(rs.ws, *it, superRef, wsTestInfo{})
 	if card.Verdict != "ready" {
 		return
 	}
@@ -1827,7 +1846,7 @@ func (s *Server) archiveMergeForumPostWithNote(ctx context.Context, ws *store.Wo
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	superRef, _ := s.workspaceSuperModel(ws)
-	card := s.buildMergeCard(ws, *it, superRef)
+	card := s.buildMergeCard(ws, *it, superRef, wsTestInfo{})
 	_ = b.Edit(cctx, threadID, msgID, s.mergeReadyDiscordMessage(ws, card, note))
 	mergedTags := matchingMergeForumTags(cctx, b, forumID, ws.Name, "merged", card.MergeRisk)
 	if err := b.ArchiveThread(cctx, threadID, mergedTags, true); err != nil {
@@ -2078,7 +2097,7 @@ func (s *Server) mergeReadyClick(w http.ResponseWriter, ws *store.Workspace, bod
 		_ = s.st.MarkItemMerged(targetWS.ID, num)
 		_ = s.st.AddEvent(targetWS.ID, nil, fmt.Sprintf("merged pull request #%d (squash) via Discord by %s", num, who))
 		superRef, _ := s.workspaceSuperModel(targetWS)
-		card := s.buildMergeCard(targetWS, *it, superRef)
+		card := s.buildMergeCard(targetWS, *it, superRef, wsTestInfo{})
 		short := mergedSHA
 		if len(short) > 7 {
 			short = short[:7]

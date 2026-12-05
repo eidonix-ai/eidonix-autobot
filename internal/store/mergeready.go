@@ -12,7 +12,7 @@ type ReviewedModel struct {
 	Roles []string // e.g. ["Re-review"] or ["Code correctness", "Gates and contracts"]
 }
 
-// MergeReadyItem holds all local database facts about an open non-draft PR with a case file, for
+// MergeReadyItem holds local database facts about an open non-draft PR with a case file, for
 // the Merge Ready dashboard and low-noise Discord alerts.
 type MergeReadyItem struct {
 	WorkspaceID         int64
@@ -66,8 +66,10 @@ func (s *Store) MarkItemClosed(workspaceID int64, number int) error {
 	return err
 }
 
-// MergeReadyPRs loads all open, non-draft pull requests with a real case file across workspaceIDs,
-// ordered newest-updated first, enriched with labels, review outputs, merge risk, and models used.
+// MergeReadyPRs loads a fast lightweight summary of all open, non-draft pull requests with a real
+// case file across workspaceIDs using 4 batch queries (no N+1, no large scratchpad reads):
+// base PR fields, labels, opening 300-char verdict header, and latest reviewed head_sha.
+// Call EnrichMergeReadyItem only on the subset of PRs actually rendered or alerted.
 func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 	if len(workspaceIDs) == 0 {
 		return nil, nil
@@ -78,6 +80,8 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 	for i, id := range workspaceIDs {
 		args[i] = id
 	}
+
+	// 1. Base open non-draft PR rows with real case files.
 	rows, err := s.db.Query(`SELECT i.workspace_id, w.name, i.number, i.title, i.author, i.association, i.head_sha, i.base_ref,
 		i.additions, i.deletions, i.created_at, i.updated_at, c.uuid
 		FROM items i
@@ -89,7 +93,13 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 		return nil, err
 	}
 	defer rows.Close()
+	type prKey struct {
+		ws  int64
+		num int
+	}
 	var items []MergeReadyItem
+	byPR := map[prKey]int{}
+	byUUID := map[string]int{}
 	for rows.Next() {
 		var it MergeReadyItem
 		var created, updated int64
@@ -103,20 +113,113 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 		if updated != 0 {
 			it.UpdatedAt = time.Unix(updated, 0)
 		}
+		idx := len(items)
 		items = append(items, it)
+		byPR[prKey{it.WorkspaceID, it.Number}] = idx
+		byUUID[it.CaseUUID] = idx
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	for i := range items {
-		if err := s.enrichMergeReadyItem(&items[i]); err != nil {
-			return nil, err
+	if len(items) == 0 {
+		return nil, nil
+	}
+
+	// 2. Batch-load labels for open PRs across workspaceIDs.
+	lrows, err := s.db.Query(`SELECT l.workspace_id, l.number, l.label
+		FROM item_labels l
+		JOIN items i ON i.workspace_id = l.workspace_id AND i.number = l.number
+		WHERE l.workspace_id IN (`+placeholders+`) AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0
+		ORDER BY l.label`, args...)
+	if err == nil {
+		for lrows.Next() {
+			var wsID int64
+			var num int
+			var lbl string
+			if lrows.Scan(&wsID, &num, &lbl) == nil {
+				if idx, ok := byPR[prKey{wsID, num}]; ok {
+					items[idx].Labels = append(items[idx].Labels, lbl)
+				}
+			}
+		}
+		lrows.Close()
+	}
+
+	// 3. Batch-load ONLY the opening 320 chars of verdict keys (never reading megabytes of scratchpads).
+	vrows, err := s.db.Query(`SELECT cv.case_uuid, cv.name, SUBSTR(cv.value, 1, 320)
+		FROM case_values cv
+		JOIN cases c ON c.uuid = cv.case_uuid AND c.dry_run_of = 0
+		JOIN items i ON i.workspace_id = c.workspace_id AND i.number = c.number
+		WHERE c.workspace_id IN (`+placeholders+`) AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0
+		  AND cv.name IN ('re_review_summary','post_summary','re_review.summary','final_review.summary','re_review.report','final_review.report','re_review','final_review')`, args...)
+	if err == nil {
+		verdictMap := map[int]map[string]string{}
+		for vrows.Next() {
+			var uuid, name, snippet string
+			if vrows.Scan(&uuid, &name, &snippet) == nil {
+				if idx, ok := byUUID[uuid]; ok {
+					m := verdictMap[idx]
+					if m == nil {
+						m = map[string]string{}
+						verdictMap[idx] = m
+					}
+					m[name] = snippet
+				}
+			}
+		}
+		vrows.Close()
+		for idx, vals := range verdictMap {
+			items[idx].ReviewSummary = firstNonEmpty(vals["re_review_summary"], vals["post_summary"], vals["re_review.summary"], vals["final_review.summary"])
+			items[idx].ReviewReport = firstNonEmpty(vals["re_review.report"], vals["final_review.report"], vals["re_review"], vals["final_review"])
 		}
 	}
+
+	// 4. Batch-load latest completed non-dry PR workflow run head_sha (preferring runs that ran an agent step)
+	// so freshness (Fresh vs Stale) is known accurately in 1 query.
+	rrows, err := s.db.Query(`SELECT r.workspace_id, r.item, r.id, r.head_sha, r.finished_at,
+		EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = r.id AND s.agent_run != 0 AND s.status = 'done') AS has_agent
+		FROM workflow_runs r
+		JOIN items i ON i.workspace_id = r.workspace_id AND i.number = r.item
+		WHERE r.workspace_id IN (`+placeholders+`) AND r.kind = 'pr' AND r.dry_run = 0 AND r.status = 'done'
+		  AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0
+		ORDER BY r.id DESC`, args...)
+	if err == nil {
+		hasAgentSeen := map[int]bool{}
+		for rrows.Next() {
+			var wsID, runID, fin int64
+			var num int
+			var sha string
+			var hasAgent bool
+			if rrows.Scan(&wsID, &num, &runID, &sha, &fin, &hasAgent) != nil {
+				continue
+			}
+			idx, ok := byPR[prKey{wsID, num}]
+			if !ok {
+				continue
+			}
+			items[idx].RunCount++
+			if hasAgent && !hasAgentSeen[idx] {
+				hasAgentSeen[idx] = true
+				items[idx].LatestRunID = runID
+				items[idx].ReviewedSHA = sha
+				if fin != 0 {
+					items[idx].ReviewedAt = time.Unix(fin, 0)
+				}
+			} else if items[idx].LatestRunID == 0 {
+				items[idx].LatestRunID = runID
+				items[idx].ReviewedSHA = sha
+				if fin != 0 {
+					items[idx].ReviewedAt = time.Unix(fin, 0)
+				}
+			}
+		}
+		rrows.Close()
+	}
+
 	return items, nil
 }
 
-// MergeReadyPR loads one open PR's merge-ready record by (workspaceID, number), or ErrNotFound.
+// MergeReadyPR loads one PR's full enriched merge-ready record by (workspaceID, number), or ErrNotFound.
 func (s *Store) MergeReadyPR(workspaceID int64, number int) (*MergeReadyItem, error) {
 	var it MergeReadyItem
 	var created, updated int64
@@ -137,14 +240,7 @@ func (s *Store) MergeReadyPR(workspaceID int64, number int) (*MergeReadyItem, er
 	if updated != 0 {
 		it.UpdatedAt = time.Unix(updated, 0)
 	}
-	if err := s.enrichMergeReadyItem(&it); err != nil {
-		return nil, err
-	}
-	return &it, nil
-}
-
-func (s *Store) enrichMergeReadyItem(it *MergeReadyItem) error {
-	// 1. Labels.
+	// Load labels for single-PR lookups.
 	lrows, err := s.db.Query(`SELECT label FROM item_labels WHERE workspace_id = ? AND number = ? ORDER BY label`, it.WorkspaceID, it.Number)
 	if err == nil {
 		for lrows.Next() {
@@ -155,8 +251,17 @@ func (s *Store) enrichMergeReadyItem(it *MergeReadyItem) error {
 		}
 		lrows.Close()
 	}
+	if err := s.EnrichMergeReadyItem(&it); err != nil {
+		return nil, err
+	}
+	return &it, nil
+}
 
-	// 1b. Touched files (from local item_files index, ordered by largest diff first).
+// EnrichMergeReadyItem loads the detailed fields (touched files, targeted case_values without giant
+// scratchpads, published Value Proposition link, reviewed models, and test results) for one PR.
+// Called ONLY on PRs that will actually be displayed or alerted.
+func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
+	// 1. Touched files (ordered by largest diff first).
 	frows, err := s.db.Query(`SELECT path, status, additions, deletions FROM item_files
 		WHERE workspace_id = ? AND number = ? ORDER BY (additions + deletions) DESC, path ASC`, it.WorkspaceID, it.Number)
 	if err == nil {
@@ -169,48 +274,70 @@ func (s *Store) enrichMergeReadyItem(it *MergeReadyItem) error {
 		frows.Close()
 	}
 
-	// 2. Case values (explore summary, review reports, summaries, merge risk, value proposition, model).
-	vals, err := s.CaseValues(it.CaseUUID)
+	// 2. Targeted case_values ONLY (skips giant 40KB scratchpads and unrelated lens logs).
+	vals := map[string]string{}
+	cvrows, err := s.db.Query(`SELECT name, value FROM case_values
+		WHERE case_uuid = ? AND name IN (
+			'explore.summary','explore',
+			're_review.report','final_review.report','re_review','final_review',
+			're_review_summary','post_summary','re_review.summary','final_review.summary',
+			'value_proposition.report','value_proposition.summary','value_proposition',
+			'merge_risk','merge_risk.confidence',
+			're_review.model','final_review.model',
+			'test_engineer.report','test_engineer.summary','test_engineer'
+		)`, it.CaseUUID)
 	if err == nil {
-		it.ExploreSummary = firstNonEmpty(vals["explore.summary"], vals["explore.report"], vals["explore"])
-		it.ReviewReport = firstNonEmpty(vals["re_review.report"], vals["final_review.report"], vals["re_review"], vals["final_review"])
-		it.ReviewSummary = firstNonEmpty(vals["re_review_summary"], vals["post_summary"], vals["re_review.summary"], vals["final_review.summary"])
-		it.ValueProp = firstNonEmpty(vals["value_proposition.report"], vals["value_proposition.summary"], vals["value_proposition"])
-		it.MergeRisk = strings.TrimSpace(vals["merge_risk"])
-		it.MergeRiskConfidence = strings.TrimSpace(vals["merge_risk.confidence"])
-		it.FinalModel = firstNonEmpty(vals["re_review.model"], vals["final_review.model"])
-		it.TestEngineerReport = firstNonEmpty(vals["test_engineer.report"], vals["test_engineer.summary"], vals["test_engineer"])
+		for cvrows.Next() {
+			var k, v string
+			if cvrows.Scan(&k, &v) == nil {
+				vals[k] = v
+			}
+		}
+		cvrows.Close()
 	}
+	it.ExploreSummary = firstNonEmpty(vals["explore.summary"], vals["explore"])
+	it.ReviewReport = firstNonEmpty(vals["re_review.report"], vals["final_review.report"], vals["re_review"], vals["final_review"])
+	it.ReviewSummary = firstNonEmpty(vals["re_review_summary"], vals["post_summary"], vals["re_review.summary"], vals["final_review.summary"])
+	it.ValueProp = firstNonEmpty(vals["value_proposition.report"], vals["value_proposition.summary"], vals["value_proposition"])
+	it.MergeRisk = strings.TrimSpace(vals["merge_risk"])
+	it.MergeRiskConfidence = strings.TrimSpace(vals["merge_risk.confidence"])
+	it.FinalModel = firstNonEmpty(vals["re_review.model"], vals["final_review.model"])
+	it.TestEngineerReport = firstNonEmpty(vals["test_engineer.report"], vals["test_engineer.summary"], vals["test_engineer"])
+
+	// 3. Matching test_runs row on head_sha (uses test_runs_ws_sha index).
 	if it.HeadSHA != "" {
 		_ = s.db.QueryRow(`SELECT id, state, summary FROM test_runs
-			WHERE workspace_id = ? AND (commit_sha = ? OR ref = ?)
-			ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.HeadSHA, it.HeadSHA).
+			WHERE workspace_id = ? AND commit_sha = ?
+			ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.HeadSHA).
 			Scan(&it.TestRunID, &it.TestRunState, &it.TestRunSummary)
 	}
-	// Published Value Proposition page UUID, if present.
+
+	// 4. Published Value Proposition page UUID (uses published_case_tag index).
 	_ = s.db.QueryRow(`SELECT uuid FROM published
 		WHERE case_uuid = ? AND tag IN ('value_proposition.report', 'value_proposition.summary', 'value_proposition')
 		ORDER BY created_at DESC LIMIT 1`, it.CaseUUID).Scan(&it.ValuePropPageUUID)
 
-	// 3. Latest completed non-dry PR workflow run that actually ran an agent review (or any completed non-dry PR run), plus total completed runs.
-	_ = s.db.QueryRow(`SELECT count(*) FROM workflow_runs
-		WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done'`,
-		it.WorkspaceID, it.Number).Scan(&it.RunCount)
-	var fin int64
-	_ = s.db.QueryRow(`SELECT id, head_sha, finished_at FROM workflow_runs
-		WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done'
-		AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = workflow_runs.id AND s.agent_run != 0 AND s.status = 'done')
-		ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.Number).Scan(&it.LatestRunID, &it.ReviewedSHA, &fin)
+	// 5. Latest completed non-dry PR workflow run (when not already populated by batch MergeReadyPRs).
 	if it.LatestRunID == 0 {
+		_ = s.db.QueryRow(`SELECT count(*) FROM workflow_runs
+			WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done'`,
+			it.WorkspaceID, it.Number).Scan(&it.RunCount)
+		var fin int64
 		_ = s.db.QueryRow(`SELECT id, head_sha, finished_at FROM workflow_runs
 			WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done'
+			AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = workflow_runs.id AND s.agent_run != 0 AND s.status = 'done')
 			ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.Number).Scan(&it.LatestRunID, &it.ReviewedSHA, &fin)
-	}
-	if fin != 0 {
-		it.ReviewedAt = time.Unix(fin, 0)
+		if it.LatestRunID == 0 {
+			_ = s.db.QueryRow(`SELECT id, head_sha, finished_at FROM workflow_runs
+				WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done'
+				ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.Number).Scan(&it.LatestRunID, &it.ReviewedSHA, &fin)
+		}
+		if fin != 0 {
+			it.ReviewedAt = time.Unix(fin, 0)
+		}
 	}
 
-	// 4. All distinct models that ran non-dry completed agent steps on this PR (newest first, so final/re-review model leads).
+	// 6. All distinct models that ran non-dry completed agent steps on this PR (uses agent_runs_item index).
 	arows, err := s.db.Query(`SELECT model, node_name FROM agent_runs
 		WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND test = 0 AND status IN ('met', 'done') AND model != ''
 		ORDER BY id DESC`, it.WorkspaceID, it.Number)
