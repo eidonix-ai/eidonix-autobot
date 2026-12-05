@@ -832,7 +832,11 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 		"Merge on GitHub",
 		"#partial-pull-merging",
 		"✓ CI Done",
-		"`helios` `tests` `bug` `priority:P1`",
+		"```ansi\\n",
+		`\u001b[1;31mbug\u001b[0m`,
+		`\u001b[1;31mpriority:P1\u001b[0m`,
+		`\u001b[0;37mhelios\u001b[0m`,
+		`\u001b[0;37mtests\u001b[0m`,
 		"First-time contributor",
 		"Cuts decode latency by 14% on Blackwell speculative decoding.",
 		"Reviewed by deepseek-4.1-flash-1017",
@@ -1416,14 +1420,18 @@ func TestMergeReadyDiscordTextChannelFlow(t *testing.T) {
 	rawMsg41, _ := json.Marshal(msg41)
 	for _, want := range []string{
 		"### [r #41: Fix rename fallback on mergerfs](https://github.com/o/r/pull/41)",
-		"👤 **jcartu** · Contributor",
-		"· @jcartu_dc",
+		"👤 **jcartu** · @jcartu_dc · Contributor",
 	} {
 		if !strings.Contains(string(rawMsg41), want) {
 			t.Fatalf("Discord card missing %q: %s", want, rawMsg41)
 		}
 	}
-	// When guild member search resolves jcartu_dc -> u-jcartu-99, upsert renders clickable <@u-jcartu-99> pill!
+	// Verify the ANSI tag row sits right below the top title link (before Ready to Merge).
+	rawStr41 := string(rawMsg41)
+	if !(strings.Index(rawStr41, "### [r #41:") < strings.Index(rawStr41, "```ansi") && strings.Index(rawStr41, "```ansi") < strings.Index(rawStr41, "**Ready to Merge**")) {
+		t.Fatalf("expected ```ansi tag row immediately below top title link: %s", rawStr41)
+	}
+	// When guild member search resolves jcartu_dc -> u-jcartu-99, upsert renders clickable <@u-jcartu-99> pill right after GitHub username!
 	beforeResolve := len(md.snapshot())
 	okBool := true
 	if status, uerr := e.ui.upsertMergeForumPost(t.Context(), ws, *it41, &github.PRGate{Mergeable: &okBool, MergeableState: "clean", CIState: "passed"}, false); uerr != nil || status != "created" {
@@ -1431,11 +1439,121 @@ func TestMergeReadyDiscordTextChannelFlow(t *testing.T) {
 	}
 	foundClickableMention := false
 	for _, r := range md.snapshot()[beforeResolve:] {
-		if r.Method == http.MethodPost && r.Path == "/channels/t1/messages" && strings.Contains(r.Raw, `\u003c@u-jcartu-99\u003e`) {
+		if r.Method == http.MethodPost && r.Path == "/channels/t1/messages" && strings.Contains(r.Raw, `👤 **jcartu** · \u003c@u-jcartu-99\u003e · Contributor`) {
 			foundClickableMention = true
 		}
 	}
 	if !foundClickableMention {
-		t.Fatalf("expected clickable <@u-jcartu-99> mention pill in Discord payload; reqs=%+v", md.snapshot()[beforeResolve:])
+		t.Fatalf("expected clickable <@u-jcartu-99> mention pill right after GitHub handle in Discord payload; reqs=%+v", md.snapshot()[beforeResolve:])
+	}
+
+	// Verify #text channel strict top-to-bottom sorting: Green (Ready to Merge) -> Yellow (Needs CI) -> Red (Needs Rebase),
+	// AND in-place slot reordering when statuses change (0 deletes, 0 new messages).
+	e.ui.removeMergeForumPost(t.Context(), ws, 41, "t1", "reset")
+	c50, _, _ := seedPRReview(t, e, ws, 50, prSeed{
+		title:       "Conflicted PR should sit at bottom",
+		author:      "red_dev",
+		association: "CONTRIBUTOR",
+		headSHA:     "5050505050505050505050505050505050505050",
+		reviewedSHA: "5050505050505050505050505050505050505050",
+		labels:      []string{"performance", "documentation", "enhancement"},
+		summary:     "### Recommendation: Ready To Merge\n\nNeeds rebase.\n",
+		risk:        "low",
+		finalModel:  "deepseek-4.1-flash-1017",
+	})
+	c51, _, _ := seedPRReview(t, e, ws, 51, prSeed{
+		title:       "Awaiting CI PR should sit in middle",
+		author:      "yellow_dev",
+		association: "CONTRIBUTOR",
+		headSHA:     "5151515151515151515151515151515151515151",
+		reviewedSHA: "5151515151515151515151515151515151515151",
+		labels:      []string{"area:api", "model:deepseek-v4"},
+		summary:     "### Recommendation: Ready To Merge\n\nAwaiting CI.\n",
+		risk:        "medium",
+		finalModel:  "deepseek-4.1-flash-1017",
+	})
+	// Mark PR #41 dismissed so only #50 (Red), #51 (Yellow), #52 (Green) are active.
+	_ = e.st.SetCaseValue(c41.UUID, "merge_ready:dismissed_sha", "4141414141414141414141414141414141414141", "merge_ready")
+	c52, _, _ := seedPRReview(t, e, ws, 52, prSeed{
+		title:       "Ready PR should sit at very top",
+		author:      "green_dev",
+		association: "MEMBER",
+		headSHA:     "5252525252525252525252525252525252525252",
+		reviewedSHA: "5252525252525252525252525252525252525252",
+		labels:      []string{"bug", "priority:P1"},
+		summary:     "### Recommendation: Ready To Merge\n\nReady now.\n",
+		risk:        "low",
+		finalModel:  "deepseek-4.1-flash-1017",
+	})
+	conflictBool := false
+	cleanBool := true
+	rawAll, _ := e.st.MergeReadyPRs([]int64{ws.ID})
+	gatesMap := map[string]*github.PRGate{
+		fmt.Sprintf("%d:50:5050505050505050505050505050505050505050", ws.ID): {Mergeable: &conflictBool, MergeableState: "dirty", CIState: "awaiting_approval"},
+		fmt.Sprintf("%d:51:5151515151515151515151515151515151515151", ws.ID): {Mergeable: &cleanBool, MergeableState: "clean", CIState: "awaiting_approval", AwaitingApproval: 1},
+		fmt.Sprintf("%d:52:5252525252525252525252525252525252525252", ws.ID): {Mergeable: &cleanBool, MergeableState: "clean", CIState: "passed"},
+	}
+	beforeSort := len(md.snapshot())
+	e.ui.reconcileMergeQueueDiscord(t.Context(), map[int64]*store.Workspace{ws.ID: ws}, rawAll, gatesMap)
+	var postedOrder []string
+	for _, r := range md.snapshot()[beforeSort:] {
+		if r.Method == http.MethodPost && r.Path == "/channels/t1/messages" {
+			switch {
+			case strings.Contains(r.Raw, "#52:"):
+				postedOrder = append(postedOrder, "green-52")
+			case strings.Contains(r.Raw, "#51:"):
+				postedOrder = append(postedOrder, "yellow-51")
+			case strings.Contains(r.Raw, "#50:"):
+				postedOrder = append(postedOrder, "red-50")
+				// Also verify GitHub-matching ANSI colors for performance (green), documentation (blue), enhancement (cyan).
+				for _, wantANSI := range []string{`\u001b[1;32mperformance\u001b[0m`, `\u001b[1;34mdocumentation\u001b[0m`, `\u001b[1;36menhancement\u001b[0m`} {
+					if !strings.Contains(r.Raw, wantANSI) {
+						t.Errorf("PR #50 missing ANSI color %s: %s", wantANSI, r.Raw)
+					}
+				}
+			}
+		}
+	}
+	if strings.Join(postedOrder, ",") != "green-52,yellow-51,red-50" {
+		t.Fatalf("expected top-to-bottom Green -> Yellow -> Red order, got %v", postedOrder)
+	}
+	// Now flip #50 to Green and #52 to Red: existing message slots must be PATCHed in place so #50 takes top slot and #52 takes bottom slot!
+	v50Before, _ := e.st.CaseValues(c50.UUID)
+	v51Before, _ := e.st.CaseValues(c51.UUID)
+	v52Before, _ := e.st.CaseValues(c52.UUID)
+	topSlot := v52Before["merge_ready:forum_post"]
+	midSlot := v51Before["merge_ready:forum_post"]
+	botSlot := v50Before["merge_ready:forum_post"]
+	gatesFlipped := map[string]*github.PRGate{
+		fmt.Sprintf("%d:50:5050505050505050505050505050505050505050", ws.ID): {Mergeable: &cleanBool, MergeableState: "clean", CIState: "passed"},
+		fmt.Sprintf("%d:51:5151515151515151515151515151515151515151", ws.ID): {Mergeable: &cleanBool, MergeableState: "clean", CIState: "awaiting_approval", AwaitingApproval: 1},
+		fmt.Sprintf("%d:52:5252525252525252525252525252525252525252", ws.ID): {Mergeable: &conflictBool, MergeableState: "dirty", CIState: "passed"},
+	}
+	beforeFlip := len(md.snapshot())
+	e.ui.reconcileMergeQueueDiscord(t.Context(), map[int64]*store.Workspace{ws.ID: ws}, rawAll, gatesFlipped)
+	var flipPosts, flipDeletes, flipPatches int
+	for _, r := range md.snapshot()[beforeFlip:] {
+		switch r.Method {
+		case http.MethodPost:
+			if r.Path == "/channels/t1/messages" {
+				flipPosts++
+			}
+		case http.MethodDelete:
+			flipDeletes++
+		case http.MethodPatch:
+			if strings.HasPrefix(r.Path, "/channels/t1/messages/") {
+				flipPatches++
+			}
+		}
+	}
+	if flipPosts != 0 || flipDeletes != 0 || flipPatches != 2 {
+		t.Fatalf("expected 2 in-place PATCHes (0 POST, 0 DELETE) when swapping top & bottom cards, got posts=%d deletes=%d patches=%d", flipPosts, flipDeletes, flipPatches)
+	}
+	v50After, _ := e.st.CaseValues(c50.UUID)
+	v51After, _ := e.st.CaseValues(c51.UUID)
+	v52After, _ := e.st.CaseValues(c52.UUID)
+	if v50After["merge_ready:forum_post"] != topSlot || v51After["merge_ready:forum_post"] != midSlot || v52After["merge_ready:forum_post"] != botSlot {
+		t.Fatalf("expected #50->%s, #51->%s, #52->%s; got #50=%s, #51=%s, #52=%s",
+			topSlot, midSlot, botSlot, v50After["merge_ready:forum_post"], v51After["merge_ready:forum_post"], v52After["merge_ready:forum_post"])
 	}
 }

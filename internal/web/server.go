@@ -18,6 +18,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	_ "time/tzdata" // the Eastern-time display works on hosts without a zoneinfo database
@@ -63,7 +64,8 @@ type Server struct {
 	running      liveRuns      // the workflow runs and agent runs going on, to stop them (see stop.go)
 	slots        slots         // the runs that count against their workspace's limit (see queue.go)
 	pool         *providerPool // load-balancing & failover state across providers (see providerpool.go)
-	mergeGates   prGateCache   // 2-minute TTL cache of live GitHub CI & merge-conflict status per PR
+	mergeGates     prGateCache // 2-minute TTL cache of live GitHub CI & merge-conflict status per PR
+	mergeDiscordMu sync.Mutex  // serializes ordered Discord #text channel slot updates & removals
 }
 
 // GitHub is what the web interface asks of GitHub. *github.Client is the real one; tests use a fake.
