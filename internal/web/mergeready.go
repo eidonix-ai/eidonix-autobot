@@ -1682,14 +1682,14 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 	}
 	gatesByKey := s.fetchPRGates(r.Context(), wsByID, readyCandidates, 3*time.Second)
 
-	matchesStatus := func(verdict string, stale, ghBlocked, awaitingCI bool, mode string) bool {
+	matchesStatus := func(verdict string, stale, ghBlocked, awaitingCI, hasConflict bool, mode string) bool {
 		switch mode {
 		case "ready":
 			return verdict == "ready" && !stale && !ghBlocked
 		case "awaiting_ci":
-			return verdict == "ready" && !stale && awaitingCI
+			return verdict == "ready" && !stale && awaitingCI && !hasConflict
 		case "blocked":
-			return verdict == "ready" && !stale && ghBlocked && !awaitingCI
+			return verdict == "ready" && !stale && ghBlocked && (hasConflict || !awaitingCI)
 		case "stale":
 			return verdict == "ready" && stale
 		case "changes":
@@ -1749,7 +1749,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			maintModify, canPush = gate.MaintainerCanModify, gate.CanPush
 		}
 
-		if matchesStatus(verdict, stale, ghBlocked, awaitingCI, show) && hasLabel(it.Labels, filterLabel) {
+		if matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, show) && hasLabel(it.Labels, filterLabel) {
 			repoCounts[it.WorkspaceName]++
 		}
 		if filterWS != "" && !strings.EqualFold(it.WorkspaceName, filterWS) {
@@ -1759,7 +1759,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			allCount++
 			if verdict == "ready" && !stale && !ghBlocked {
 				freshReadyCount++
-			} else if verdict == "ready" && !stale && awaitingCI {
+			} else if verdict == "ready" && !stale && awaitingCI && !hasConflict {
 				awaitingCICount++
 			} else if verdict == "ready" && !stale && ghBlocked {
 				blockedCount++
@@ -1769,7 +1769,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 				changesCount++
 			}
 		}
-		if !matchesStatus(verdict, stale, ghBlocked, awaitingCI, show) {
+		if !matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, show) {
 			continue
 		}
 		for _, l := range it.Labels {
@@ -2994,6 +2994,10 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 	headerBtnURL := card.PRURL + "#partial-pull-merging"
 	if addressedNote == "" {
 		switch {
+		case card.HasConflicts:
+			// Never invite running CI while a PR has merge conflicts — rebase first.
+			headerBtnLabel = "Open on GitHub"
+			headerBtnURL = card.PRURL + "#partial-pull-merging"
 		case card.CIAwaitingApproval:
 			headerBtnLabel = "Approve CI on GitHub"
 			if card.CIURL != "" {
@@ -3001,9 +3005,6 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 			} else {
 				headerBtnURL = card.PRURL + "/checks"
 			}
-		case card.HasConflicts:
-			headerBtnLabel = "Open on GitHub"
-			headerBtnURL = card.PRURL + "#partial-pull-merging"
 		}
 	}
 	headerSection := map[string]any{
@@ -3028,9 +3029,6 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 		switch {
 		case card.HasConflicts:
 			statusParts = append(statusParts, "🔴 **Needs Rebase**")
-			if card.CIAwaitingApproval {
-				statusParts = append(statusParts, "🟡 **Needs CI approval**")
-			}
 		case card.CIAwaitingApproval:
 			statusParts = append(statusParts, "🟡 **Needs CI approval**")
 		default:

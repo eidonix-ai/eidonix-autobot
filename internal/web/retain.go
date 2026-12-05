@@ -7,9 +7,14 @@ import (
 	"time"
 )
 
-// Retain deletes run details that have outlived their keeping (see store.PruneRuns): once at
-// start, then every day, until ctx ends.
+// Retain deletes run details that have outlived their keeping (see store.PruneRuns): after a
+// brief startup delay so deploys stay responsive, then every day, until ctx ends.
 func (s *Server) Retain(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(5 * time.Minute):
+	}
 	t := time.NewTicker(24 * time.Hour)
 	defer t.Stop()
 	for {

@@ -525,22 +525,30 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 	if strings.Contains(body, "Ask Author to Rebase") || strings.Contains(body, "Resolve Merge Conflict") {
 		t.Errorf("clean PR #11 should not show merge-conflict actions")
 	}
-	// show=awaiting_ci displays PR #15 with exact conflict & CI approval reasons + rebase & disabled Resolve Merge Conflict!
-	_, blockedBody := c.get("/merge-ready?show=awaiting_ci")
-	for _, want := range []string{"Bound persisting L2 cache limit", "✗ Merge conflicts", "✗ 2 workflows awaiting approval", "Approve CI on GitHub", "Ask Author to Rebase", "Resolve Merge Conflict", "does not have write permissions on this repo"} {
+	// Conflicted PR #15 (even though CI is also awaiting approval) MUST land in show=blocked — never
+	// show=awaiting_ci — and must NOT prompt "Approve CI on GitHub" while unmergeable!
+	_, awaitBody := c.get("/merge-ready?show=awaiting_ci")
+	if strings.Contains(awaitBody, "Bound persisting L2 cache limit") {
+		t.Errorf("conflicted PR #15 must not appear in show=awaiting_ci (CI should not run while unmergeable)")
+	}
+	_, blockedBody := c.get("/merge-ready?show=blocked")
+	for _, want := range []string{"Bound persisting L2 cache limit", "✗ Merge conflicts", "Open on GitHub", "Ask Author to Rebase", "Resolve Merge Conflict", "does not have write permissions on this repo"} {
 		if !strings.Contains(blockedBody, want) {
-			t.Errorf("show=awaiting_ci missing %q", want)
+			t.Errorf("show=blocked missing %q", want)
 		}
 	}
+	if strings.Contains(blockedBody, "Approve CI on GitHub") {
+		t.Errorf("conflicted PR #15 must not offer Approve CI on GitHub")
+	}
 	if strings.Contains(blockedBody, "Fix FP8 KV cache alignment") {
-		t.Errorf("show=awaiting_ci should not include clean PR #11")
+		t.Errorf("show=blocked should not include clean PR #11")
 	}
 
 	// Clicking Ask Author to Rebase posts a rebase comment as Autobot and flips the status badge to "Rebase requested"!
 	fakeComments = nil
 	rCode, rLoc, _ := c.post("/w/o/r/merge-ready/15/rebase", url.Values{
 		"csrf": {c.csrf()},
-		"from": {"/merge-ready?show=awaiting_ci"},
+		"from": {"/merge-ready?show=blocked"},
 	})
 	if rCode != http.StatusSeeOther || !strings.Contains(rLoc, "notice=Asked+%40ray+to+rebase") {
 		t.Fatalf("POST rebase: status=%d loc=%q", rCode, rLoc)
@@ -548,7 +556,7 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 	if len(fakeComments) != 1 || !strings.Contains(fakeComments[0], "@ray") || !strings.Contains(fakeComments[0], "rebase onto `main`") {
 		t.Fatalf("unexpected rebase comments: %+v", fakeComments)
 	}
-	_, afterRebase := c.get("/merge-ready?show=awaiting_ci")
+	_, afterRebase := c.get("/merge-ready?show=blocked")
 	if !strings.Contains(afterRebase, "Rebase requested") || !strings.Contains(afterRebase, "Rebase Requested") {
 		t.Errorf("expected Rebase requested badge & disabled button after posting rebase request")
 	}
