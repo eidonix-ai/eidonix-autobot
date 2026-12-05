@@ -224,7 +224,12 @@ func (s *Server) interaction(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"type":1}`)
 		return
 	}
-	if strings.HasPrefix(in.Data.CustomID, "mr:") || strings.HasPrefix(in.Data.CustomID, "sr:") {
+	if in.Type == 5 && (strings.HasPrefix(in.Data.CustomID, "rwm:") || strings.HasPrefix(in.Data.CustomID, "frm:")) {
+		s.mergeReadyModalSubmit(w, ws, body)
+		return
+	}
+	if strings.HasPrefix(in.Data.CustomID, "rw:") || strings.HasPrefix(in.Data.CustomID, "fr:") ||
+		strings.HasPrefix(in.Data.CustomID, "mr:") || strings.HasPrefix(in.Data.CustomID, "sr:") {
 		s.mergeReadyClick(w, ws, body)
 		return
 	}

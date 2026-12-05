@@ -107,8 +107,13 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data := map[string]any{}
-	if r.URL.Query().Has("saved") {
+	if msg := strings.TrimSpace(r.URL.Query().Get("notice")); msg != "" {
+		data["Notice"] = msg
+	} else if r.URL.Query().Has("saved") {
 		data["Notice"] = "Saved."
+	}
+	if derr := strings.TrimSpace(r.URL.Query().Get("discord_error")); derr != "" {
+		data["DiscordError"] = derr
 	}
 	s.settingsPage(w, r, http.StatusOK, ws, data)
 }

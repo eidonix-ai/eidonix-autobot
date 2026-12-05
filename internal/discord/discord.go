@@ -339,6 +339,109 @@ func (b Bot) Delete(ctx context.Context, channel, messageID string) error {
 	return b.call(ctx, "DELETE", "/channels/"+channel+"/messages/"+messageID, nil, nil)
 }
 
+// DeleteThread removes a forum thread completely so resolved items leave no clutter in the channel.
+// Treating 404 as nil keeps removal idempotent.
+func (b Bot) DeleteThread(ctx context.Context, threadID string) error {
+	err := b.call(ctx, "DELETE", "/channels/"+threadID, nil, nil)
+	if err != nil {
+		var de *Error
+		if errors.As(err, &de) && de.Status == http.StatusNotFound {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// ListForumThreads returns all thread IDs (both active and archived public threads) in forumID.
+func (b Bot) ListForumThreads(ctx context.Context, forumID string) ([]string, error) {
+	var ch struct {
+		GuildID string `json:"guild_id"`
+	}
+	if err := b.call(ctx, "GET", "/channels/"+forumID, nil, &ch); err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var ids []string
+	add := func(id string) {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if ch.GuildID != "" {
+		var active struct {
+			Threads []struct {
+				ID       string `json:"id"`
+				ParentID string `json:"parent_id"`
+			} `json:"threads"`
+		}
+		if err := b.call(ctx, "GET", "/guilds/"+ch.GuildID+"/threads/active", nil, &active); err != nil {
+			return nil, err
+		}
+		for _, t := range active.Threads {
+			if t.ParentID == forumID {
+				add(t.ID)
+			}
+		}
+	}
+	before := ""
+	for page := 0; page < 20; page++ {
+		path := "/channels/" + forumID + "/threads/archived/public?limit=100"
+		if before != "" {
+			path += "&before=" + before
+		}
+		var arch struct {
+			Threads []struct {
+				ID             string `json:"id"`
+				ThreadMetadata struct {
+					ArchiveTimestamp string `json:"archive_timestamp"`
+				} `json:"thread_metadata"`
+			} `json:"threads"`
+			HasMore bool `json:"has_more"`
+		}
+		if err := b.call(ctx, "GET", path, nil, &arch); err != nil {
+			// Some guilds/channels may return 403 on archived threads; return what we have if active succeeded.
+			var de *Error
+			if errors.As(err, &de) && (de.Status == http.StatusForbidden || de.Status == http.StatusNotFound) {
+				break
+			}
+			return ids, err
+		}
+		if len(arch.Threads) == 0 {
+			break
+		}
+		for _, t := range arch.Threads {
+			add(t.ID)
+		}
+		lastTS := arch.Threads[len(arch.Threads)-1].ThreadMetadata.ArchiveTimestamp
+		if !arch.HasMore || lastTS == "" || lastTS == before {
+			break
+		}
+		before = lastTS
+	}
+	return ids, nil
+}
+
+// EmptyForum deletes every thread (active and archived) in forumID so the channel starts clean.
+func (b Bot) EmptyForum(ctx context.Context, forumID string) (deleted, failed int, err error) {
+	ids, err := b.ListForumThreads(ctx, forumID)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return deleted, failed, ctx.Err()
+		}
+		if derr := b.DeleteThread(ctx, id); derr != nil {
+			failed++
+		} else {
+			deleted++
+		}
+	}
+	return deleted, failed, nil
+}
+
 // ArchiveThread updates a forum thread's tags (when non-empty), optionally locks it, and archives it
 // so it leaves the active forum post list cleanly.
 func (b Bot) ArchiveThread(ctx context.Context, threadID string, tags []string, locked bool) error {
@@ -450,5 +553,46 @@ func Update(m Message) []byte {
 // Private is the answer to a click that only the clicker sees.
 func Private(text string) []byte {
 	b, _ := json.Marshal(map[string]any{"type": 4, "data": map[string]any{"content": text, "flags": 64, "allowed_mentions": map[string]any{"parse": []string{}}}})
+	return b
+}
+
+func clampRunes(s string, maxLen int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= maxLen {
+		return string(r)
+	}
+	if maxLen <= 1 {
+		return string(r[:maxLen])
+	}
+	return string(r[:maxLen-1]) + "…"
+}
+
+// Modal returns a Discord Interaction Response Type 9 (MODAL) containing a single multi-line
+// paragraph text input (custom_id=inputID). Lengths are clamped to Discord's strict modal limits.
+func Modal(customID, title, inputID, label, placeholder string, required bool) []byte {
+	input := map[string]any{
+		"type":       4, // Text Input
+		"custom_id":  inputID,
+		"label":      clampRunes(label, 45),
+		"style":      2, // Paragraph
+		"required":   required,
+		"max_length": 1000,
+	}
+	if placeholder != "" {
+		input["placeholder"] = clampRunes(placeholder, 100)
+	}
+	b, _ := json.Marshal(map[string]any{
+		"type": 9, // MODAL
+		"data": map[string]any{
+			"custom_id": customID,
+			"title":     clampRunes(title, 45),
+			"components": []map[string]any{
+				{
+					"type":       1, // Action Row
+					"components": []map[string]any{input},
+				},
+			},
+		},
+	})
 	return b
 }

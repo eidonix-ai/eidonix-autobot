@@ -484,6 +484,9 @@ func (pw *pollWS) see(ctx context.Context, l github.Listed) error {
 	}
 	if it.HeadSHA != prev.HeadSHA {
 		news = append(news, "pushes")
+		// New commits invalidate the previous Ready-to-Merge decision; remove any active Discord
+		// card immediately so the channel only shows PRs ready for a decision right now.
+		go pw.s.removeMergeForumPost(context.Background(), pw.ws, l.Number, "", "New commits pushed — waiting for re-review")
 	}
 	if it.EditSig != prev.EditSig {
 		news = append(news, "edits")
