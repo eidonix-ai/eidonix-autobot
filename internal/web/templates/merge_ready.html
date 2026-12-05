@@ -1,103 +1,359 @@
+{{template "layout" .}}
 {{define "content"}}
-<div class="wf-top">
-  {{if .WS}}
-  <p class="crumbs"><a href="/">Workspaces</a> / <a href="{{.WS.Path}}">{{.WS.Name}}</a> /</p>
-  <a href="{{.WS.Path}}/items/pr">Pull requests</a>
-  <a href="{{.WS.Path}}/workflow-runs">Runs</a>
-  {{else}}
-  <p class="crumbs"><a href="/">Workspaces</a> /</p>
+{{with .WS}}
+<p class="crumbs"><a href="/">Workspaces</a> / <a href="{{.Path}}">{{.Name}}</a> / Merge ready</p>
+{{end}}
+<div class="mr-head">
+  <h1>{{if .WS}}Merge ready · {{.WS.Name}}{{else}}Merge ready{{end}}</h1>
+  {{if or .FilterWS .FilterLabel}}
+  <a class="mr-chip" href="{{.ClearFiltersURL}}">× Clear filters</a>
   {{end}}
 </div>
 
-<h1>Merge ready{{if .WS}} · {{.WS.Name}}{{end}}</h1>
-<p class="status">
-  <span class="dot {{if gt .FreshReadyCount 0}}on{{else}}off{{end}}"></span>
-  <strong>{{.FreshReadyCount}}</strong> fresh ready to merge
-  {{if gt .ReadyCount .FreshReadyCount}} · <span class="muted">{{sub .ReadyCount .FreshReadyCount}} with newer commits</span>{{end}}
-  {{if gt .ChangesCount 0}} · <span class="muted">{{.ChangesCount}} changes requested</span>{{end}}
-</p>
+<nav class="mr-tabs" aria-label="Review queue filter">
+  <a class="mr-tab{{if eq .Show "ready"}} active{{end}}" href="{{.ReadyTabURL}}">
+    <span class="dot on"></span>Ready to merge <span class="count">({{.FreshReadyCount}})</span>
+  </a>
+  <a class="mr-tab{{if eq .Show "stale"}} active{{end}}" href="{{.StaleTabURL}}">
+    <span class="dot busy"></span>Stale / new commits <span class="count">({{.StaleReadyCount}})</span>
+  </a>
+  <a class="mr-tab{{if eq .Show "changes"}} active{{end}}" href="{{.ChangesTabURL}}">
+    <span class="dot off"></span>Changes requested <span class="count">({{.ChangesCount}})</span>
+  </a>
+  <a class="mr-tab{{if eq .Show "all"}} active{{end}}" href="{{.AllTabURL}}">
+    All reviewed <span class="count">({{.AllCount}})</span>
+  </a>
+</nav>
 
-<form method="get" action="{{.BasePath}}" class="row search items-filter">
-  {{if not .WS}}
-  <select name="ws" aria-label="Workspace">
-    <option value="">All workspaces</option>
-    {{range .Workspaces}}<option value="{{.Name}}"{{if eq .Name $.FilterWS}} selected{{end}}>{{.Name}}</option>{{end}}
-  </select>
+{{if or .RepoChips .TagChips}}
+<section class="mr-filters" aria-label="Quick filters">
+  {{if .RepoChips}}
+  <div class="mr-filter-row">
+    <span class="mr-filter-lbl">Repos</span>
+    <a class="mr-chip{{if eq .FilterWS ""}} active{{end}}" href="{{.AllReposURL}}">All repos</a>
+    {{range .RepoChips}}
+    <a class="mr-chip{{if .Active}} active{{end}}" href="{{.URL}}">{{.Label}} <span class="cnt">{{.Count}}</span></a>
+    {{end}}
+  </div>
   {{end}}
-  <select name="show" aria-label="Verdict filter">
-    <option value="ready"{{if eq .Show "ready"}} selected{{end}}>Ready to merge ({{.ReadyCount}})</option>
-    <option value="changes"{{if eq .Show "changes"}} selected{{end}}>Changes requested ({{.ChangesCount}})</option>
-    <option value="all"{{if eq .Show "all"}} selected{{end}}>All reviewed open PRs</option>
-  </select>
-  <label class="check"><input type="checkbox" name="fresh" value="1"{{if .FreshOnly}} checked{{end}}> Fresh reviews only</label>
-  <button class="secondary">Filter</button>
-</form>
+  {{if .TagChips}}
+  <div class="mr-filter-row">
+    <span class="mr-filter-lbl">Focus</span>
+    {{range .TagChips}}
+    <a class="gh-label {{.Tone}}{{if .Active}} active{{end}}" href="{{.URL}}" title="Filter by {{.Label}}">{{.Label}} <span class="cnt">{{.Count}}</span></a>
+    {{end}}
+  </div>
+  {{end}}
+</section>
+{{end}}
+
+{{if not .Cards}}
+<section class="panel">
+  <p class="muted">
+    {{if eq .Show "ready"}}No open pull requests are currently fresh and ready to merge{{if .FilterLabel}} with label <strong>{{.FilterLabel}}</strong>{{end}}{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}.
+    {{else if eq .Show "stale"}}No previously ready pull requests have newer commits waiting for re-review.
+    {{else}}No matching open reviewed pull requests.{{end}}
+  </p>
+</section>
+{{end}}
+
+{{if gt (len .Cards) 1}}
+<div class="mr-overview-wrap">
+  <table class="mr-overview" aria-label="Pull request queue overview">
+    <thead>
+      <tr>
+        {{if not .WS}}<th>Repo</th>{{end}}
+        <th>PR &amp; Touches</th>
+        <th>Priority</th>
+        <th>Risk</th>
+        <th>Reviewed by</th>
+        <th>Open</th>
+        <th>Diff</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Cards}}
+      <tr>
+        {{if not $.WS}}<td class="nowrap"><a class="sc-repo" href="{{.RepoFilterURL}}">{{.RepoShort}}</a></td>{{end}}
+        <td class="pr-cell">
+          <a class="jump" href="#pr-{{.Number}}">#{{.Number}} {{.Title}}</a>
+          {{if .Touches}}
+          <div style="margin-top:0.22rem;display:flex;flex-wrap:wrap;gap:0.25rem">
+            {{range .Touches}}<span class="sc-touch">{{.}}</span>{{end}}
+          </div>
+          {{end}}
+        </td>
+        <td class="nowrap">{{if .Priority}}<a class="gh-label {{.PriorityTone}}" href="{{.PriorityFilterURL}}">{{.Priority}}</a>{{else}}<span class="muted">—</span>{{end}}</td>
+        <td class="nowrap">
+          {{if .MergeRiskLabel}}
+          <span class="sc-pill {{.MergeRiskTone}}"><span class="sc-risk-dot {{.MergeRiskTone}}"></span>{{.MergeRiskLabel}}</span>
+          {{else}}<span class="muted">—</span>{{end}}
+        </td>
+        <td class="nowrap">{{if .FinalModel}}<code>{{.FinalModel}}</code>{{else}}<span class="muted">—</span>{{end}}</td>
+        <td class="nowrap">
+          {{if gt .BlockersCount 0}}<span class="sc-stat bad">{{.BlockersCount}}B</span>{{end}}
+          {{if gt .ShouldFixCount 0}}<span class="sc-stat warn">{{.ShouldFixCount}}SF</span>{{end}}
+          {{if and (eq .BlockersCount 0) (eq .ShouldFixCount 0)}}<span class="sc-stat ok">0B · 0SF</span>{{end}}
+        </td>
+        <td class="nowrap"><span class="sc-pill diff"><span class="add">+{{.Additions}}</span>/<span class="del">−{{.Deletions}}</span></span></td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{end}}
 
 {{range .Cards}}
-<section class="panel" id="pr-{{.Number}}">
-  <div class="titlebar">
-    <h2>
-      <span class="dot {{if and (eq .Verdict "ready") (not .Stale)}}on{{else if .Stale}}busy{{else}}off{{end}}"></span>
-      {{if not $.WS}}<span class="muted">[{{.RepoShort}}]</span> {{end}}
-      <a href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">#{{.Number}} {{.Title}}</a>
-    </h2>
-    <div class="row">
+<article class="scorecard" id="pr-{{.Number}}">
+  <header class="sc-head">
+    <div class="sc-head-top">
+      <div class="sc-title">
+        <span class="dot {{if and (eq .Verdict "ready") (not .Stale)}}on{{else if .Stale}}busy{{else}}off{{end}}"></span>
+        {{if not $.WS}}
+        <a class="sc-repo" href="{{.RepoFilterURL}}" title="Filter by {{.WorkspaceName}}">{{.RepoShort}}</a>
+        {{end}}
+        {{if .Priority}}
+        <a class="gh-label {{.PriorityTone}}" href="{{.PriorityFilterURL}}" title="Filter by {{.PriorityLabel}}">{{.Priority}}</a>
+        {{end}}
+        <a class="pr-link" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">#{{.Number}} {{.Title}} ↗</a>
+      </div>
+      <div class="sc-badges">
+        <span class="sc-pill diff"><span class="add">+{{.Additions}}</span> / <span class="del">−{{.Deletions}}</span></span>
+        {{if .ShortSHA}}
+        <span class="sc-pill diff" title="Current PR head SHA">{{.ShortSHA}}</span>
+        {{end}}
+      </div>
+    </div>
+    {{if .LabelChips}}
+    <div class="sc-tags-row" aria-label="Pull request labels">
+      {{range .LabelChips}}
+      <a class="gh-label {{.Tone}}{{if .Active}} active{{end}}" href="{{.URL}}" title="Click to filter by {{.Name}}">{{.Name}}</a>
+      {{end}}
+    </div>
+    {{end}}
+  </header>
+
+  <table class="sc-table">
+    <tbody>
+      {{if .Touches}}
+      <tr>
+        <th scope="row">Touches</th>
+        <td>
+          <div class="sc-inline-drawers">
+            {{range .Touches}}<span class="sc-touch">{{.}}</span>{{end}}
+            {{if gt .FileCount 0}}
+            <details class="sc-inline-drawer">
+              <summary>{{.FileCount}} {{if eq .FileCount 1}}file{{else}}files{{end}}</summary>
+              <div class="sc-drawer-body">
+                <ul class="sc-filelist">
+                  {{range .Files}}
+                  <li><span>{{.Path}}</span><span class="nowrap"><span class="add">+{{.Additions}}</span> / <span class="del">−{{.Deletions}}</span></span></li>
+                  {{end}}
+                </ul>
+              </div>
+            </details>
+            {{end}}
+          </div>
+        </td>
+      </tr>
+      {{end}}
+
+      <tr>
+        <th scope="row">Author</th>
+        <td>
+          <div class="sc-meta-line" style="margin-bottom:0">
+            <strong>{{.Author}}</strong>
+            {{with .AuthorStanding}}<span class="sc-standing">{{.}}</span>{{end}}
+            {{with .AuthorHistory}}<span class="muted">| {{.}}</span>{{end}}
+            {{if not .CreatedAt.IsZero}}<span class="muted">· Opened {{shortTime .CreatedAt}}</span>{{end}}
+            {{if gt .RunCount 0}}<span class="muted">· {{.RunCount}} {{if eq .RunCount 1}}run{{else}}runs{{end}}</span>{{end}}
+            {{if not .UpdatedAt.IsZero}}<span class="muted">· Updated {{shortTime .UpdatedAt}}</span>{{end}}
+          </div>
+        </td>
+      </tr>
+
+      <tr>
+        <th scope="row">Merge Risk</th>
+        <td>
+          <div class="sc-status-row">
+            {{if .MergeRiskLabel}}
+            <span class="sc-pill {{.MergeRiskTone}}">
+              <span class="sc-risk-dot {{.MergeRiskTone}}"></span>{{.MergeRiskLabel}}
+            </span>
+            {{with .MergeRiskNote}}<span class="muted">{{.}}</span>{{end}}
+            {{else}}
+            <span class="muted">Not assessed</span>
+            {{end}}
+          </div>
+        </td>
+      </tr>
+
+      <tr>
+        <th scope="row">Purpose of PR</th>
+        <td>
+          {{if .PurposePlain}}
+          <p class="sc-prose" style="margin:0">{{.PurposePlain}}</p>
+          {{else}}
+          <p class="muted" style="margin:0">{{.Title}}</p>
+          {{end}}
+        </td>
+      </tr>
+
+      <tr>
+        <th scope="row">Autobot Assessment</th>
+        <td>
+          <div class="sc-status-grid">
+            <div class="sc-status-row">
+              {{if .Stale}}
+              <span class="sc-pill stale">New commits since review</span>
+              {{else if eq .Verdict "ready"}}
+              <span class="sc-pill ready">Ready to merge</span>
+              {{else if eq .Verdict "changes_requested"}}
+              <span class="sc-pill changes">Changes requested</span>
+              {{else}}
+              <span class="sc-pill">{{.VerdictLabel}}</span>
+              {{end}}
+              <strong>{{.AssessmentLine}}</strong>
+            </div>
+            {{if .ModelChips}}
+            <div class="sc-status-row">
+              {{range .ModelChips}}
+              <span class="sc-model{{if .IsSuper}} super{{end}}">
+                <strong>{{.Model}}</strong>{{with .Role}} <span class="role">· {{.}}</span>{{end}}
+              </span>
+              {{end}}
+            </div>
+            {{end}}
+            <div class="sc-links">
+              <a href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">GitHub PR ↗</a>
+              {{if .ValuePropURL}}<a href="{{.ValuePropURL}}" target="_blank" rel="noopener noreferrer">Value Proposition ↗</a>{{end}}
+              <a href="{{.CaseURL}}">Case File</a>
+              {{if .RunURL}}<a href="{{.RunURL}}">Run #{{.LatestRunID}}</a>{{end}}
+            </div>
+            {{if or .FullSummaryHTML .HasValueProp}}
+            <div class="sc-inline-drawers">
+              {{if .FullSummaryHTML}}
+              <details class="sc-inline-drawer">
+                <summary>Full Review Summary</summary>
+                <div class="sc-drawer-body markdown">{{.FullSummaryHTML}}</div>
+              </details>
+              {{end}}
+              {{if .HasValueProp}}
+              <details class="sc-inline-drawer">
+                <summary>Value Proposition</summary>
+                <div class="sc-drawer-body markdown">{{.ValuePropHTML}}</div>
+              </details>
+              {{end}}
+            </div>
+            {{end}}
+          </div>
+        </td>
+      </tr>
+
+      {{if .HasTests}}
+      <tr>
+        <th scope="row">Test Results</th>
+        <td>
+          <div class="sc-inline-drawers">
+            <details class="sc-inline-drawer">
+              <summary>
+                <span class="sc-stat {{.TestStateTone}}">{{.TestState}}</span>
+                Test results{{if gt .TestRunID 0}} (Run #{{.TestRunID}}){{end}}
+              </summary>
+              <div class="sc-drawer-body markdown">
+                {{if .TestRunURL}}<p><a href="{{.TestRunURL}}">Open full test run #{{.TestRunID}} →</a></p>{{end}}
+                {{if .TestHTML}}{{.TestHTML}}{{else}}<p class="muted">No detailed test summary recorded.</p>{{end}}
+              </div>
+            </details>
+          </div>
+        </td>
+      </tr>
+      {{end}}
+
+      <tr>
+        <th scope="row">Remaining Open Items</th>
+        <td>
+          <div class="sc-inline-drawers">
+            <span class="sc-stat {{if eq .BlockersCount 0}}ok{{else}}bad{{end}}">Blockers: {{.BlockersCount}}</span>
+            {{if .ShouldFixHTML}}
+            <details class="sc-inline-drawer">
+              <summary><span class="sc-stat {{if eq .ShouldFixCount 0}}ok{{else}}warn{{end}}">Should-fix: {{.ShouldFixCount}}</span> View items</summary>
+              <div class="sc-drawer-body markdown">{{.ShouldFixHTML}}</div>
+            </details>
+            {{else}}
+            <span class="sc-stat {{if eq .ShouldFixCount 0}}ok{{else}}warn{{end}}">Should-fix: {{.ShouldFixCount}}</span>
+            {{end}}
+            {{if .SimplifyHTML}}
+            <details class="sc-inline-drawer">
+              <summary><span class="sc-stat">Simplify: {{.SimplifyCount}}</span> View items</summary>
+              <div class="sc-drawer-body markdown">{{.SimplifyHTML}}</div>
+            </details>
+            {{else if gt .SimplifyCount 0}}
+            <span class="sc-stat">Simplify: {{.SimplifyCount}}</span>
+            {{end}}
+            {{if .NitsHTML}}
+            <details class="sc-inline-drawer">
+              <summary><span class="sc-stat">Nits: {{.NitsCount}}</span> View items</summary>
+              <div class="sc-drawer-body markdown">{{.NitsHTML}}</div>
+            </details>
+            {{else}}
+            <span class="sc-stat">Nits: {{.NitsCount}}</span>
+            {{end}}
+          </div>
+        </td>
+      </tr>
+    </tbody>
+  </table>
+
+  <footer class="sc-actions">
+    <div class="sc-action-group">
+      <details class="sc-rework">
+        <summary>Request Re-Work</summary>
+        <form class="sc-rework-pop" method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/rework">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="from" value="{{$.BasePath}}">
+          <input type="text" name="note" placeholder="Optional note for the author…">
+          <button class="secondary">Post to PR</button>
+        </form>
+      </details>
+
       {{if .CanSuperReview}}
-      <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/super-review">
+      <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/super-review" style="margin:0">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
-        <input type="hidden" name="from" value="{{$.BasePath}}{{if $.FilterWS}}?ws={{$.FilterWS}}{{end}}">
-        <button class="secondary" title="Re-adjudicate existing findings with {{.SuperModelLabel}}">{{if .AlreadySuper}}Re-run {{.SuperModelLabel}}{{else}}Deep {{.SuperModelLabel}} Review{{end}}</button>
+        <input type="hidden" name="from" value="{{$.BasePath}}">
+        <button class="secondary" title="Run Frontier Review using {{.SuperModelLabel}}">Frontier Review{{if .SuperModelLabel}} ({{.SuperModelLabel}}){{end}}</button>
       </form>
       {{end}}
+
+      <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/test" style="margin:0">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="from" value="{{$.BasePath}}">
+        <button class="secondary"{{if not .CanSendToTest}} disabled title="No Test Engineer step configured on this workspace's PR workflow"{{else}} title="Dispatch this PR to the Test Engineer workflow step"{{end}}>Send to Testing</button>
+      </form>
+    </div>
+
+    <div class="sc-action-group">
       {{if eq .Verdict "ready"}}
-      <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/merge" class="row" data-confirm="Merge {{.WorkspaceName}} #{{.Number}} ({{.Title}}) at commit {{.ShortSHA}}?">
+      <form class="sc-merge-form" method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/merge" onsubmit="return confirm('Merge {{.WorkspaceName}} #{{.Number}} ({{.ShortSHA}})?');">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="sha" value="{{.HeadSHA}}">
-        <input type="hidden" name="from" value="{{$.BasePath}}{{if $.FilterWS}}?ws={{$.FilterWS}}{{end}}">
+        <input type="hidden" name="from" value="{{$.BasePath}}">
         <select name="method" aria-label="Merge method">
-          <option value="squash" selected>Squash</option>
+          <option value="squash">Squash</option>
           <option value="merge">Merge</option>
           <option value="rebase">Rebase</option>
         </select>
-        <button{{if .Stale}} class="secondary" title="New commits pushed after last review — GitHub will still verify head SHA"{{end}}>Merge PR</button>
+        <button class="{{if .Stale}}secondary{{else}}merge-primary{{end}}"{{if .Stale}} title="New commits pushed after last review — GitHub will still verify head SHA"{{end}}>Merge</button>
       </form>
       {{end}}
+
+      <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/close" style="margin:0" onsubmit="return confirm('Close {{.WorkspaceName}} #{{.Number}} without merging?');">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="from" value="{{$.BasePath}}">
+        <button class="close-danger">Close</button>
+      </form>
     </div>
-  </div>
-
-  <p class="status">
-    <strong>{{.VerdictLabel}}</strong>
-    {{if .Stale}} · <span class="error">New commits since last review</span>{{else if .ShortSHA}} · <span class="muted">reviewed at <code>{{.ShortSHA}}</code></span>{{end}}
-    {{if .MergeRisk}} · Merge risk: <strong>{{.MergeRisk}}</strong>{{if .MergeRiskConfidence}} ({{.MergeRiskConfidence}}){{end}}{{end}}
-    · <code>+{{.Additions}} / -{{.Deletions}}</code>
-    · by <strong>{{.Author}}</strong>{{with .AuthorStanding}} <span class="muted">({{.}})</span>{{end}}
-    {{if not .UpdatedAt.IsZero}} · updated {{tsShort .UpdatedAt}}{{end}}
-  </p>
-
-  <p class="muted">
-    <strong>Reviewed by:</strong> {{if .ModelsSummary}}{{.ModelsSummary}}{{else}}unknown{{end}}
-    {{if .Labels}} · <strong>Labels:</strong> {{join .Labels ", "}}{{end}}
-  </p>
-
-  {{if .Bullets}}
-  <ul>
-    {{range .Bullets}}<li>{{.}}</li>{{end}}
-  </ul>
-  {{end}}
-
-  <p class="row">
-    <a href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">GitHub PR</a>
-    · <a href="{{.CaseURL}}">Case file</a>
-    {{if .RunURL}}· <a href="{{.RunURL}}">Latest run #{{.LatestRunID}}</a>{{end}}
-  </p>
-
-  {{if .FullSummary}}
-  <details><summary>Full review summary</summary><pre>{{.FullSummary}}</pre></details>
-  {{end}}
-</section>
-{{else}}
-<section class="panel">
-  <p class="muted">No open pull requests match this filter.</p>
-</section>
+  </footer>
+</article>
 {{end}}
 {{end}}

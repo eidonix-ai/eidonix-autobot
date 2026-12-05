@@ -120,6 +120,10 @@ func (fakeGitHub) MergePullRequest(_ context.Context, _, _ string, _ int, sha, _
 	return "mergedsha1234", nil
 }
 
+func (fakeGitHub) ClosePullRequest(_ context.Context, _, _ string, _ int) error {
+	return nil
+}
+
 func (fakeGitHub) RepoLabels(context.Context, string, string) ([]github.RepoLabel, error) {
 	return []github.RepoLabel{
 		{Name: "bug", Description: "Something is broken"},

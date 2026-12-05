@@ -30,8 +30,9 @@ type mergeCall struct {
 
 type recordingMergeGH struct {
 	fakeGitHub
-	mu    sync.Mutex
-	calls []mergeCall
+	mu     sync.Mutex
+	calls  []mergeCall
+	closed []int
 }
 
 func (g *recordingMergeGH) MergePullRequest(_ context.Context, _, name string, number int, sha, method string) (string, error) {
@@ -44,11 +45,26 @@ func (g *recordingMergeGH) MergePullRequest(_ context.Context, _, name string, n
 	return "mergedsha9999", nil
 }
 
+func (g *recordingMergeGH) ClosePullRequest(_ context.Context, _, _ string, number int) error {
+	g.mu.Lock()
+	g.closed = append(g.closed, number)
+	g.mu.Unlock()
+	return nil
+}
+
 func (g *recordingMergeGH) snapshot() []mergeCall {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	out := make([]mergeCall, len(g.calls))
 	copy(out, g.calls)
+	return out
+}
+
+func (g *recordingMergeGH) closedSnapshot() []int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]int, len(g.closed))
+	copy(out, g.closed)
 	return out
 }
 
@@ -61,6 +77,8 @@ func seedPRReview(t *testing.T, e *env, ws *store.Workspace, num int, opts struc
 	headSHA     string
 	reviewedSHA string
 	draft       bool
+	labels      []string
+	explore     string
 	summary     string
 	risk        string
 	riskConf    string
@@ -71,6 +89,10 @@ func seedPRReview(t *testing.T, e *env, ws *store.Workspace, num int, opts struc
 }) (*store.Case, int64, workflow.Graph) {
 	t.Helper()
 	now := time.Now().UTC().Truncate(time.Second)
+	lbls := opts.labels
+	if len(lbls) == 0 {
+		lbls = []string{"triage:ready"}
+	}
 	err := e.st.SaveItem(ws.ID, store.Item{
 		Number:      num,
 		Kind:        "pr",
@@ -79,7 +101,7 @@ func seedPRReview(t *testing.T, e *env, ws *store.Workspace, num int, opts struc
 		Draft:       opts.draft,
 		Author:      opts.author,
 		Association: opts.association,
-		Labels:      []string{"triage:ready"},
+		Labels:      lbls,
 		Created:     now.Add(-2 * time.Hour),
 		Updated:     now,
 	}, nil)
@@ -101,6 +123,9 @@ func seedPRReview(t *testing.T, e *env, ws *store.Workspace, num int, opts struc
 	c, _, err := e.st.OpenCase(ws, num, "pr", opts.title, "PR opened")
 	if err != nil {
 		t.Fatalf("OpenCase #%d: %v", num, err)
+	}
+	if opts.explore != "" {
+		_ = e.st.SetCaseValue(c.UUID, "explore.summary", opts.explore, "explore")
 	}
 	if opts.summary != "" {
 		_ = e.st.SetCaseValue(c.UUID, "post_summary", opts.summary, "review")
@@ -269,40 +294,46 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// PR #11: Ready to Merge, fresh, first-time contributor.
-	c11, _, _ := seedPRReview(t, e, ws, 11, struct {
+	// PR #11: Ready to Merge, fresh, first-time contributor, priority:P1, bug, with explore motivation & <details> in summary.
+	type prSeed = struct {
 		title, author, association, headSHA, reviewedSHA string
 		draft                                            bool
-		summary, risk, riskConf, valueProp               string
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
 		finalModel, lensModel, superModel                string
-	}{
+	}
+	c11, _, _ := seedPRReview(t, e, ws, 11, prSeed{
 		title:       "Fix FP8 KV cache alignment",
 		author:      "newdev",
 		association: "FIRST_TIME_CONTRIBUTOR",
 		headSHA:     "aaaa111122223333444455556666777788889999",
 		reviewedSHA: "aaaa111122223333444455556666777788889999",
-		summary:     "### Recommendation: Ready To Merge\n\n- **Blockers:** 0 | **Should Fix:** 0 | **Nits:** 1\n\nAligns FP8 KV cache buffers to 128-byte boundaries cleanly with unit tests.\n",
-		risk:        "low",
+		labels:      []string{"priority:P1", "bug", "area:kernels"},
+		explore:     "**Author:** newdev (charter contributor; 3 merged PRs)\n**Motivation:** Fixes misalignment in `fp8_kv` decode buffers on Blackwell.\n",
+		summary:     "### Recommendation: Ready To Merge\n\nAligns FP8 KV cache buffers to 128-byte boundaries cleanly with unit tests.\n\n- **Blockers:** 0 · **Should fix:** 0 · **Subtract/Simplify:** 2 · **Nits:** 1\n\n<details>\n<summary><strong>Walkthrough</strong></summary>\n\n- `kv.cu:42`: rounds stride up to 128 bytes.\n\n</details>\n\n<details>\n<summary><strong>Merge Risk:</strong> Low · up to <code>aaaa111</code></summary>\n\n- Confined to experimental FP8 path.\n\n</details>\n",
+		risk:        "medium_high",
 		riskConf:    "95%",
-		valueProp:   "Prevents silent corruption on Blackwell FP8 decoding.",
+		valueProp:   "## Value Proposition\n\nPrevents silent corruption on Blackwell FP8 decoding.",
 		finalModel:  "deepseek-4.1-flash-1017",
 		lensModel:   "deepseek-4.1-flash-1017",
 		superModel:  "gemini-4-neon",
 	})
 	_ = e.st.SetCaseValue(c11.UUID, "merge_ready:forum_post", "th-mr-1:msg-mr-1", "merge_ready")
+	_ = e.st.SetCaseValue(c11.UUID, "final_review.report", "### Recommendation: Ready To Merge\n\n## Should Fix\nNone.\n\n## Nits\n- Rename `align_fp8` helper for clarity.\n", "review")
+	_ = e.st.SetCaseValue(c11.UUID, "test_engineer.report", "All 14 FP8 unit tests passed on B200.", "test")
+	_ = e.st.SaveFiles(ws.ID, 11, []store.ItemFile{
+		{Path: "helios/src/fp8_cache.rs", Status: "modified", Additions: 30, Deletions: 5},
+		{Path: "tests/test_fp8_cache.py", Status: "added", Additions: 12, Deletions: 2},
+	})
 
-	// PR #12: Ready to Merge, stale (new commits pushed since review).
-	seedPRReview(t, e, ws, 12, struct {
-		title, author, association, headSHA, reviewedSHA string
-		draft                                            bool
-		summary, risk, riskConf, valueProp               string
-		finalModel, lensModel, superModel                string
-	}{
+	// PR #12: Ready to Merge, stale (new commits pushed since review) — MUST NOT appear in default Ready tab!
+	seedPRReview(t, e, ws, 12, prSeed{
 		title:       "Update Triton kernel launch",
 		author:      "coredev",
 		association: "MEMBER",
 		headSHA:     "bbbb999900001111222233334444555566667777",
 		reviewedSHA: "bbbb111100001111222233334444555566667777",
+		labels:      []string{"enhancement", "performance"},
 		summary:     "### Recommendation: Ready To Merge\n\n- **Blockers:** 0 | **Should Fix:** 0 | **Nits:** 0\n\nReduces launch overhead by 8%.\n",
 		risk:        "medium_high",
 		riskConf:    "78%",
@@ -311,17 +342,13 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 	})
 
 	// PR #13: Changes Requested (hidden under default show=ready, visible under show=changes).
-	seedPRReview(t, e, ws, 13, struct {
-		title, author, association, headSHA, reviewedSHA string
-		draft                                            bool
-		summary, risk, riskConf, valueProp               string
-		finalModel, lensModel, superModel                string
-	}{
+	seedPRReview(t, e, ws, 13, prSeed{
 		title:       "Experimental scheduler",
 		author:      "bob",
 		association: "CONTRIBUTOR",
 		headSHA:     "cccc111122223333444455556666777788889999",
 		reviewedSHA: "cccc111122223333444455556666777788889999",
+		labels:      []string{"enhancement"},
 		summary:     "### Recommendation: Changes Requested\n\n- **Blockers:** 2 | **Should Fix:** 1 | **Nits:** 0\n\nRace condition on queue shutdown.\n",
 		risk:        "medium_high",
 		finalModel:  "deepseek-4.1-flash-1017",
@@ -329,12 +356,7 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 	})
 
 	// PR #14: Draft PR (must never appear on /merge-ready).
-	seedPRReview(t, e, ws, 14, struct {
-		title, author, association, headSHA, reviewedSHA string
-		draft                                            bool
-		summary, risk, riskConf, valueProp               string
-		finalModel, lensModel, superModel                string
-	}{
+	seedPRReview(t, e, ws, 14, prSeed{
 		title:       "WIP draft experiment",
 		author:      "bob",
 		association: "CONTRIBUTOR",
@@ -354,19 +376,40 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 	for _, want := range []string{
 		"Fix FP8 KV cache alignment",
 		"First-time contributor",
-		"deepseek-4.1-flash-1017",
-		"low",
-		"95%",
-		"Blockers: 0 | Should Fix: 0 | Nits: 1",
-		"Aligns FP8 KV cache buffers to 128-byte boundaries cleanly with unit tests.",
-		"Deep gemini-4-neon Review",
-		"Update Triton kernel launch",
-		"Org member",
-		"New commits since last review",
+		"charter contributor; 3 merged PRs",
+		"Fixes misalignment in fp8_kv decode buffers on Blackwell.",
+		"deepseek-4.1-flash-1017 reviewed, ready to merge",
+		"Low",
+		"P1",
+		"bug",
+		"area:kernels",
+		"helios",
+		"tests",
+		"2 files",
+		"Blockers: 0",
+		"Should-fix: 0",
+		"Simplify: 2",
+		"Nits: 1",
+		"Rename <code>align_fp8</code> helper for clarity.",
+		"All 14 FP8 unit tests passed on B200.",
+		"Frontier Review (gemini-4-neon)",
+		"Request Re-Work",
+		"Send to Testing",
+		"/w/o/r/cases/11/value-proposition",
+		"Walkthrough",
+		"<code>kv.cu:42</code>",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("GET /merge-ready missing %q", want)
 		}
+	}
+	// Raw HTML <details> or raw markdown headings must NOT leak into rendered scorecard!
+	if strings.Contains(body, "&lt;details&gt;") || strings.Contains(body, "### Recommendation:") {
+		t.Errorf("GET /merge-ready leaked raw markdown or <details> tag")
+	}
+	// Stale PR #12 MUST NOT appear in default Ready to merge view!
+	if strings.Contains(body, "Update Triton kernel launch") {
+		t.Errorf("default show=ready must exclude stale PR #12 with newer commits")
 	}
 	if strings.Contains(body, "Experimental scheduler") {
 		t.Errorf("default show=ready should not include Changes Requested PR #13")
@@ -375,10 +418,26 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 		t.Errorf("/merge-ready should never include Draft PR #14")
 	}
 
-	// fresh=1 filters out stale PR #12.
-	_, freshBody := c.get("/merge-ready?fresh=1")
-	if !strings.Contains(freshBody, "Fix FP8 KV cache alignment") || strings.Contains(freshBody, "Update Triton kernel launch") {
-		t.Errorf("fresh=1 filter mismatch")
+	// Dedicated Value Proposition page renders cleanly as HTML.
+	vpCode, vpBody := c.get("/w/o/r/cases/11/value-proposition")
+	if vpCode != http.StatusOK || !strings.Contains(vpBody, "Prevents silent corruption on Blackwell FP8 decoding.") {
+		t.Fatalf("GET value-proposition page: status=%d", vpCode)
+	}
+
+	// show=stale shows stale PR #12 only.
+	_, staleBody := c.get("/merge-ready?show=stale")
+	if !strings.Contains(staleBody, "Update Triton kernel launch") || strings.Contains(staleBody, "Fix FP8 KV cache alignment") {
+		t.Errorf("show=stale filter mismatch")
+	}
+
+	// Click-to-filter by label works (bug matches #11, enhancement does not).
+	_, bugBody := c.get("/merge-ready?label=bug")
+	if !strings.Contains(bugBody, "Fix FP8 KV cache alignment") {
+		t.Errorf("label=bug should include PR #11")
+	}
+	_, enhBody := c.get("/merge-ready?label=enhancement")
+	if strings.Contains(enhBody, "Fix FP8 KV cache alignment") {
+		t.Errorf("label=enhancement should exclude PR #11")
 	}
 
 	// show=changes shows PR #13 only.
@@ -394,6 +453,36 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 	})
 	if code != http.StatusSeeOther || !strings.HasPrefix(loc, "/w/o/r/workflow-runs/") {
 		t.Fatalf("POST super-review: status=%d loc=%q", code, loc)
+	}
+
+	// Request Re-Work posts a GitHub comment cleanly.
+	fakeComments = nil
+	code, loc, _ = c.post("/w/o/r/merge-ready/11/rework", url.Values{
+		"csrf": {c.csrf()},
+		"note": {"Please add a Blackwell regression test."},
+		"from": {"/merge-ready"},
+	})
+	if code != http.StatusSeeOther || !strings.Contains(loc, "notice=Posted+re-work") {
+		t.Fatalf("POST rework: status=%d loc=%q", code, loc)
+	}
+	if len(fakeComments) != 1 || !strings.Contains(fakeComments[0], "Please add a Blackwell regression test.") {
+		t.Fatalf("unexpected rework comments: %+v", fakeComments)
+	}
+
+	// Close PR #12 without merging removes it from stale queue.
+	code, loc, _ = c.post("/w/o/r/merge-ready/12/close", url.Values{
+		"csrf": {c.csrf()},
+		"from": {"/merge-ready?show=stale"},
+	})
+	if code != http.StatusSeeOther || !strings.Contains(loc, "notice=Closed") {
+		t.Fatalf("POST close: status=%d loc=%q", code, loc)
+	}
+	if closed := gh.closedSnapshot(); len(closed) != 1 || closed[0] != 12 {
+		t.Fatalf("expected ClosePullRequest(12), got %+v", closed)
+	}
+	_, afterClose := c.get("/merge-ready?show=stale")
+	if strings.Contains(afterClose, "Update Triton kernel launch") {
+		t.Errorf("closed PR #12 still appeared in stale view")
 	}
 
 	// Merge PR #11 from dashboard (SHA-pinned squash).
@@ -486,12 +575,14 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 	_ = e.st.SetDiscordMergeChannel(ws2, "f-merge", "ready-to-merge", "999888", derek)
 
 	// Seed PR #21 (Ready To Merge, medium_high risk, fast model) on ws1.
-	c21, runID1, _ := seedPRReview(t, e, ws1, 21, struct {
+	type prSeed2 = struct {
 		title, author, association, headSHA, reviewedSHA string
 		draft                                            bool
-		summary, risk, riskConf, valueProp               string
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
 		finalModel, lensModel, superModel                string
-	}{
+	}
+	c21, runID1, _ := seedPRReview(t, e, ws1, 21, prSeed2{
 		title:       "Add speculative decode fast path",
 		author:      "alice",
 		association: "FIRST_TIME_CONTRIBUTOR",
@@ -545,7 +636,7 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 	for _, want := range []string{
 		"First-time contributor",
 		"deepseek-4.1-flash-1017",
-		"medium_high (82%)",
+		"Medium-High (82%)",
 		`Squash \u0026 Merge`,
 		"Deep gemini-4-neon Review",
 		"Merge Dashboard",
@@ -574,12 +665,7 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 
 	// Now simulate a Deep Super Review (gemini-4-neon) completing Ready on PR #21:
 	// it must EDIT the existing starter message in place (and flip accent to Green 0x22c55e, hiding Deep Review button).
-	_, runID2, _ := seedPRReview(t, e, ws1, 21, struct {
-		title, author, association, headSHA, reviewedSHA string
-		draft                                            bool
-		summary, risk, riskConf, valueProp               string
-		finalModel, lensModel, superModel                string
-	}{
+	_, runID2, _ := seedPRReview(t, e, ws1, 21, prSeed2{
 		title:       "Add speculative decode fast path",
 		author:      "alice",
 		association: "FIRST_TIME_CONTRIBUTOR",
@@ -610,12 +696,7 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 	}
 
 	// Non-ready PR (#22 Changes Requested) must never open a forum post.
-	_, runID22, _ := seedPRReview(t, e, ws1, 22, struct {
-		title, author, association, headSHA, reviewedSHA string
-		draft                                            bool
-		summary, risk, riskConf, valueProp               string
-		finalModel, lensModel, superModel                string
-	}{
+	_, runID22, _ := seedPRReview(t, e, ws1, 22, prSeed2{
 		title:       "Broken change",
 		author:      "eve",
 		association: "NONE",
@@ -679,12 +760,7 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 	}
 
 	// 4. Cross-repo Squash & Merge click for ws2 PR #30 delivered to ws1's shared-bot Interactions URL!
-	seedPRReview(t, e, ws2, 30, struct {
-		title, author, association, headSHA, reviewedSHA string
-		draft                                            bool
-		summary, risk, riskConf, valueProp               string
-		finalModel, lensModel, superModel                string
-	}{
+	seedPRReview(t, e, ws2, 30, prSeed2{
 		title:       "Cross-repo shared bot PR",
 		author:      "carol",
 		association: "CONTRIBUTOR",

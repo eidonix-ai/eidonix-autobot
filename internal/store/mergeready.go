@@ -25,19 +25,28 @@ type MergeReadyItem struct {
 	BaseRef             string
 	Additions           int
 	Deletions           int
+	CreatedAt           time.Time
 	UpdatedAt           time.Time
 	Labels              []string
+	Files               []ItemFile
 	CaseUUID            string
+	ExploreSummary      string // case_values['explore.summary'] (author context + motivation)
 	ReviewReport        string // re_review.report else final_review.report
 	ReviewSummary       string // re_review_summary else post_summary
-	ValueProp           string // value_proposition.summary else value_proposition.report
+	ValueProp           string // value_proposition.report else value_proposition.summary else value_proposition
+	ValuePropPageUUID   string // published.uuid for value_proposition.report, if published
 	MergeRisk           string // case_values['merge_risk']
 	MergeRiskConfidence string // case_values['merge_risk.confidence']
 	FinalModel          string // re_review.model else final_review.model
 	ReviewedSHA         string // head_sha of the latest completed non-dry PR workflow run
 	LatestRunID         int64
+	RunCount            int // total completed non-dry PR workflow runs on this PR
 	ReviewedAt          time.Time
 	Models              []ReviewedModel
+	TestEngineerReport  string // case_values['test_engineer.report'] else test_engineer.summary
+	TestRunID           int64  // latest test_runs.id matching this PR's head_sha, if any
+	TestRunState        string // passed, failed, running, queued, error
+	TestRunSummary      string
 }
 
 // MarkItemMerged updates the local index row for a PR right after Autobot merges it on GitHub so
@@ -46,6 +55,14 @@ func (s *Store) MarkItemMerged(workspaceID int64, number int) error {
 	ts := now()
 	_, err := s.db.Exec(`UPDATE items SET state = 'closed', merged = 1, closed_at = ?, merged_at = ?, updated_at = ?
 		WHERE workspace_id = ? AND number = ? AND kind = 'pr'`, ts, ts, ts, workspaceID, number)
+	return err
+}
+
+// MarkItemClosed updates the local index row for a PR right after Autobot closes it on GitHub.
+func (s *Store) MarkItemClosed(workspaceID int64, number int) error {
+	ts := now()
+	_, err := s.db.Exec(`UPDATE items SET state = 'closed', merged = 0, closed_at = ?, updated_at = ?
+		WHERE workspace_id = ? AND number = ? AND kind = 'pr'`, ts, ts, workspaceID, number)
 	return err
 }
 
@@ -62,7 +79,7 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 		args[i] = id
 	}
 	rows, err := s.db.Query(`SELECT i.workspace_id, w.name, i.number, i.title, i.author, i.association, i.head_sha, i.base_ref,
-		i.additions, i.deletions, i.updated_at, c.uuid
+		i.additions, i.deletions, i.created_at, i.updated_at, c.uuid
 		FROM items i
 		JOIN workspaces w ON w.id = i.workspace_id
 		JOIN cases c ON c.workspace_id = i.workspace_id AND c.number = i.number AND c.dry_run_of = 0
@@ -75,10 +92,13 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 	var items []MergeReadyItem
 	for rows.Next() {
 		var it MergeReadyItem
-		var updated int64
+		var created, updated int64
 		if err := rows.Scan(&it.WorkspaceID, &it.WorkspaceName, &it.Number, &it.Title, &it.Author, &it.Association,
-			&it.HeadSHA, &it.BaseRef, &it.Additions, &it.Deletions, &updated, &it.CaseUUID); err != nil {
+			&it.HeadSHA, &it.BaseRef, &it.Additions, &it.Deletions, &created, &updated, &it.CaseUUID); err != nil {
 			return nil, err
+		}
+		if created != 0 {
+			it.CreatedAt = time.Unix(created, 0)
 		}
 		if updated != 0 {
 			it.UpdatedAt = time.Unix(updated, 0)
@@ -99,17 +119,20 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 // MergeReadyPR loads one open PR's merge-ready record by (workspaceID, number), or ErrNotFound.
 func (s *Store) MergeReadyPR(workspaceID int64, number int) (*MergeReadyItem, error) {
 	var it MergeReadyItem
-	var updated int64
+	var created, updated int64
 	err := s.db.QueryRow(`SELECT i.workspace_id, w.name, i.number, i.title, i.author, i.association, i.head_sha, i.base_ref,
-		i.additions, i.deletions, i.updated_at, c.uuid
+		i.additions, i.deletions, i.created_at, i.updated_at, c.uuid
 		FROM items i
 		JOIN workspaces w ON w.id = i.workspace_id
 		JOIN cases c ON c.workspace_id = i.workspace_id AND c.number = i.number AND c.dry_run_of = 0
 		WHERE i.workspace_id = ? AND i.number = ? AND i.kind = 'pr'`, workspaceID, number).
 		Scan(&it.WorkspaceID, &it.WorkspaceName, &it.Number, &it.Title, &it.Author, &it.Association,
-			&it.HeadSHA, &it.BaseRef, &it.Additions, &it.Deletions, &updated, &it.CaseUUID)
+			&it.HeadSHA, &it.BaseRef, &it.Additions, &it.Deletions, &created, &updated, &it.CaseUUID)
 	if err != nil {
 		return nil, err
+	}
+	if created != 0 {
+		it.CreatedAt = time.Unix(created, 0)
 	}
 	if updated != 0 {
 		it.UpdatedAt = time.Unix(updated, 0)
@@ -133,18 +156,46 @@ func (s *Store) enrichMergeReadyItem(it *MergeReadyItem) error {
 		lrows.Close()
 	}
 
-	// 2. Case values (review reports, summaries, merge risk, value proposition, model).
+	// 1b. Touched files (from local item_files index, ordered by largest diff first).
+	frows, err := s.db.Query(`SELECT path, status, additions, deletions FROM item_files
+		WHERE workspace_id = ? AND number = ? ORDER BY (additions + deletions) DESC, path ASC`, it.WorkspaceID, it.Number)
+	if err == nil {
+		for frows.Next() {
+			var f ItemFile
+			if frows.Scan(&f.Path, &f.Status, &f.Additions, &f.Deletions) == nil {
+				it.Files = append(it.Files, f)
+			}
+		}
+		frows.Close()
+	}
+
+	// 2. Case values (explore summary, review reports, summaries, merge risk, value proposition, model).
 	vals, err := s.CaseValues(it.CaseUUID)
 	if err == nil {
+		it.ExploreSummary = firstNonEmpty(vals["explore.summary"], vals["explore.report"], vals["explore"])
 		it.ReviewReport = firstNonEmpty(vals["re_review.report"], vals["final_review.report"], vals["re_review"], vals["final_review"])
 		it.ReviewSummary = firstNonEmpty(vals["re_review_summary"], vals["post_summary"], vals["re_review.summary"], vals["final_review.summary"])
-		it.ValueProp = firstNonEmpty(vals["value_proposition.summary"], vals["value_proposition.report"], vals["value_proposition"])
+		it.ValueProp = firstNonEmpty(vals["value_proposition.report"], vals["value_proposition.summary"], vals["value_proposition"])
 		it.MergeRisk = strings.TrimSpace(vals["merge_risk"])
 		it.MergeRiskConfidence = strings.TrimSpace(vals["merge_risk.confidence"])
 		it.FinalModel = firstNonEmpty(vals["re_review.model"], vals["final_review.model"])
+		it.TestEngineerReport = firstNonEmpty(vals["test_engineer.report"], vals["test_engineer.summary"], vals["test_engineer"])
 	}
+	if it.HeadSHA != "" {
+		_ = s.db.QueryRow(`SELECT id, state, summary FROM test_runs
+			WHERE workspace_id = ? AND (commit_sha = ? OR ref = ?)
+			ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.HeadSHA, it.HeadSHA).
+			Scan(&it.TestRunID, &it.TestRunState, &it.TestRunSummary)
+	}
+	// Published Value Proposition page UUID, if present.
+	_ = s.db.QueryRow(`SELECT uuid FROM published
+		WHERE case_uuid = ? AND tag IN ('value_proposition.report', 'value_proposition.summary', 'value_proposition')
+		ORDER BY created_at DESC LIMIT 1`, it.CaseUUID).Scan(&it.ValuePropPageUUID)
 
-	// 3. Latest completed non-dry PR workflow run that actually ran an agent review (or any completed non-dry PR run).
+	// 3. Latest completed non-dry PR workflow run that actually ran an agent review (or any completed non-dry PR run), plus total completed runs.
+	_ = s.db.QueryRow(`SELECT count(*) FROM workflow_runs
+		WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done'`,
+		it.WorkspaceID, it.Number).Scan(&it.RunCount)
 	var fin int64
 	_ = s.db.QueryRow(`SELECT id, head_sha, finished_at FROM workflow_runs
 		WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done'

@@ -734,3 +734,8 @@ func (c *Client) MergePullRequest(ctx context.Context, token, name string, numbe
 	}
 	return out.SHA, nil
 }
+
+// ClosePullRequest closes pull request number on owner/repo without merging.
+func (c *Client) ClosePullRequest(ctx context.Context, token, name string, number int) error {
+	return c.send(ctx, http.MethodPatch, token, fmt.Sprintf("/repos/%s/pulls/%d", name, number), map[string]any{"state": "closed"}, nil)
+}

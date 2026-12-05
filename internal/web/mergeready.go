@@ -1,10 +1,12 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"log"
 	"net/http"
 	"net/url"
@@ -19,46 +21,544 @@ import (
 	"github.com/eidonix-ai/autobot/internal/workflow"
 )
 
-// mergeCard is one pull request card on the Merge Ready dashboard (and feeds low-noise Discord alerts).
+// labelChip is one GitHub-style clickable label pill on a PR scorecard or filter bar.
+type labelChip struct {
+	Name   string
+	Tone   string // CSS tone class: prio-p1, prio-p2, prio-p3, bug, feat, perf, docs, exp, area, model, triage, neutral
+	Active bool
+	URL    string
+}
+
+// findingStat is one parsed finding counter (Blockers, Should fix, Subtract/Simplify, Nits).
+type findingStat struct {
+	Label string
+	Count int
+	Tone  string // "ok", "bad", "warn", "muted"
+}
+
+// modelChip is one clean reviewer model badge (adjudication model first).
+type modelChip struct {
+	Model   string
+	Role    string
+	IsSuper bool
+}
+
+// filterChip is one clickable filter pill in the top toolbar (repo or tag).
+type filterChip struct {
+	Label  string
+	Value  string
+	Count  int
+	Tone   string
+	Active bool
+	URL    string
+}
+
+// mergeCard is one pull request scorecard on the Merge Ready dashboard (and feeds low-noise Discord alerts).
 type mergeCard struct {
 	WorkspaceID         int64
 	WorkspaceName       string
 	WorkspacePath       string
 	RepoShort           string
+	RepoFilterURL       string
 	Number              int
 	Title               string
 	Author              string
 	AuthorStanding      string // e.g. "First-time contributor", "Contributor", "Org member"
+	AuthorHistory       string // concise author context from explore.summary, if present
 	PRURL               string
 	CaseURL             string
+	ValuePropURL        string
 	RunURL              string
 	LatestRunID         int64
+	RunCount            int
 	HeadSHA             string
 	ShortSHA            string
 	ReviewedSHA         string
 	Stale               bool // true when PR head_sha moved past the last completed review SHA
 	Additions           int
 	Deletions           int
+	FileCount           int
+	Files               []store.ItemFile
+	Touches             []string // concise subsystems touched, e.g. ["helios", "selene", "tests"]
 	Labels              []string
+	LabelChips          []labelChip
+	Priority            string // "P0", "P1", "P2", "P3", ""
+	PriorityRank        int    // 0..3 for P0..P3, 99 for none
+	PriorityTone        string
+	PriorityLabel       string
+	PriorityFilterURL   string
 	Verdict             string // "ready", "changes_requested", "do_not_merge", "other"
 	VerdictLabel        string
-	MergeRisk           string // "low", "medium_high", etc.
+	MergeRisk           string // raw risk key ("low", "medium_high", etc.)
+	MergeRiskLabel      string // formatted human label ("Low", "Medium-High", "High")
+	MergeRiskTone       string // "risk-low", "risk-med", "risk-high"
 	MergeRiskConfidence string
+	MergeRiskNote       string
 	FinalModel          string
 	ModelsSummary       string
-	SuperModelLabel     string // workflow's configured Super Agent model (for the Deep Review button)
+	ModelChips          []modelChip
+	SuperModelLabel     string // workflow's configured Super Agent model (for the Frontier Review button)
 	CanSuperReview      bool
 	AlreadySuper        bool
+	CanSendToTest       bool
+	PurposePlain        string // 2-line plain-English purpose of the PR
+	AssessmentLine      string // e.g. "gemini-4-neon reviewed, ready to merge"
+	HasTests            bool
+	TestRunID           int64
+	TestRunURL          string
+	TestState           string
+	TestStateTone       string // "ok", "bad", "warn", "muted"
+	TestHTML            template.HTML
+	Findings            []findingStat
+	BlockersCount       int
+	ShouldFixCount      int
+	ShouldFixHTML       template.HTML
+	SimplifyCount       int
+	SimplifyHTML        template.HTML
+	NitsCount           int
+	NitsHTML            template.HTML
 	Bullets             []string
+	BackgroundHTML      template.HTML
+	RecommendationHTML  template.HTML
 	FullSummary         string
+	FullSummaryHTML     template.HTML
+	ValuePropHTML       template.HTML
+	HasValueProp        bool
+	CreatedAt           time.Time
 	UpdatedAt           time.Time
 	ReviewedAt          time.Time
 }
 
 var (
-	mdBoldRE = regexp.MustCompile(`\*\*([^*]+)\*\*`)
-	mdLinkRE = regexp.MustCompile(`\[([^\]]+)\]\([^)]+\)`)
+	mdBoldRE       = regexp.MustCompile(`\*\*([^*]+)\*\*`)
+	mdLinkRE       = regexp.MustCompile(`\[([^\]]+)\]\([^)]+\)`)
+	htmlTagRE      = regexp.MustCompile(`<[^>]+>`)
+	detailsSummary = regexp.MustCompile(`(?is)<details[^>]*>\s*<summary[^>]*>(.*?)</summary>`)
+	detailsClose   = regexp.MustCompile(`(?i)</details>`)
+	postRiskRE     = regexp.MustCompile(`(?i)Merge\s+Risk\s*:?\s*(Low|Medium[- ]High|Medium|High)\b`)
+	findingPairRE  = regexp.MustCompile(`(?i)(Blockers|Should\s*fix|Subtract\s*/?\s*Simplify|Nits)\s*:\s*(\d+)`)
 )
+
+// labelTone classifies a GitHub label into a semantic GitHub-like pill color class.
+func labelTone(name string) string {
+	low := strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case low == "priority:p0" || low == "priority:p1" || low == "p0" || low == "p1":
+		return "prio-p1"
+	case low == "priority:p2" || low == "p2":
+		return "prio-p2"
+	case low == "priority:p3" || low == "p3":
+		return "prio-p3"
+	case low == "bug" || strings.HasPrefix(low, "bug:") || low == "regression":
+		return "bug"
+	case low == "enhancement" || low == "feature":
+		return "feat"
+	case low == "performance" || low == "perf":
+		return "perf"
+	case low == "documentation" || low == "docs":
+		return "docs"
+	case low == "experimental":
+		return "exp"
+	case strings.HasPrefix(low, "area:"):
+		return "area"
+	case strings.HasPrefix(low, "model:"):
+		return "model"
+	case strings.HasPrefix(low, "triage:"):
+		return "triage"
+	default:
+		return "neutral"
+	}
+}
+
+func extractPriority(labels []string) (badge string, rank int, tone, exactLabel string) {
+	rank = 99
+	for _, l := range labels {
+		low := strings.ToLower(strings.TrimSpace(l))
+		switch low {
+		case "priority:p0", "p0":
+			return "P0", 0, "prio-p1", l
+		case "priority:p1", "p1":
+			if 1 < rank {
+				badge, rank, tone, exactLabel = "P1", 1, "prio-p1", l
+			}
+		case "priority:p2", "p2":
+			if 2 < rank {
+				badge, rank, tone, exactLabel = "P2", 2, "prio-p2", l
+			}
+		case "priority:p3", "p3":
+			if 3 < rank {
+				badge, rank, tone, exactLabel = "P3", 3, "prio-p3", l
+			}
+		}
+	}
+	return badge, rank, tone, exactLabel
+}
+
+func formatMergeRisk(raw string) (label, tone string) {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case low == "":
+		return "", ""
+	case low == "low":
+		return "Low", "risk-low"
+	case low == "medium":
+		return "Medium", "risk-med"
+	case low == "medium_high" || low == "medium-high" || low == "medium high":
+		return "Medium-High", "risk-high"
+	case low == "high" || low == "critical":
+		return "High", "risk-high"
+	default:
+		return strings.ReplaceAll(strings.TrimSpace(raw), "_", "-"), "risk-med"
+	}
+}
+
+// parsePostReviewRisk extracts an explicit post-review "Merge Risk: Low|Medium|High" heading if present.
+func parsePostReviewRisk(summary string) string {
+	clean := htmlTagRE.ReplaceAllString(summary, "")
+	if m := postRiskRE.FindStringSubmatch(clean); len(m) >= 2 {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
+
+// parseFindings extracts structured Blockers / Should fix / Subtract/Simplify / Nits counts.
+func parseFindings(texts ...string) []findingStat {
+	for _, raw := range texts {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		for _, line := range strings.Split(raw, "\n") {
+			low := strings.ToLower(line)
+			if !strings.Contains(low, "blockers:") {
+				continue
+			}
+			clean := strings.ReplaceAll(line, "**", "")
+			matches := findingPairRE.FindAllStringSubmatch(clean, -1)
+			if len(matches) == 0 {
+				continue
+			}
+			var stats []findingStat
+			for _, m := range matches {
+				lbl := strings.TrimSpace(m[1])
+				cnt, _ := strconv.Atoi(m[2])
+				lowLbl := strings.ToLower(lbl)
+				tone := "muted"
+				switch {
+				case strings.HasPrefix(lowLbl, "blocker"):
+					lbl = "Blockers"
+					if cnt == 0 {
+						tone = "ok"
+					} else {
+						tone = "bad"
+					}
+				case strings.HasPrefix(lowLbl, "should"):
+					lbl = "Should fix"
+					if cnt == 0 {
+						tone = "ok"
+					} else {
+						tone = "warn"
+					}
+				case strings.HasPrefix(lowLbl, "subtract"):
+					lbl = "Simplify"
+				case strings.HasPrefix(lowLbl, "nit"):
+					lbl = "Nits"
+				}
+				stats = append(stats, findingStat{Label: lbl, Count: cnt, Tone: tone})
+			}
+			return stats
+		}
+	}
+	return nil
+}
+
+// parseExploreBackground extracts concise Author context and Motivation prose from explore.summary.
+func parseExploreBackground(explore string) (authorNote, motivationMD string) {
+	if strings.TrimSpace(explore) == "" {
+		return "", ""
+	}
+	var motLines []string
+	inMotivation := false
+	for _, raw := range strings.Split(explore, "\n") {
+		l := strings.TrimSpace(raw)
+		if l == "" {
+			if inMotivation && len(motLines) > 0 {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(l, "#") {
+			if inMotivation {
+				break
+			}
+			continue
+		}
+		clean := strings.ReplaceAll(l, "**", "")
+		low := strings.ToLower(clean)
+		if strings.HasPrefix(low, "author:") && authorNote == "" {
+			rest := strings.TrimSpace(clean[len("author:"):])
+			if i := strings.Index(rest, "("); i >= 0 {
+				if j := strings.LastIndex(rest, ")"); j > i {
+					note := strings.TrimSpace(rest[i+1 : j])
+					if len(note) > 140 {
+						note = strings.TrimSpace(note[:137]) + "…"
+					}
+					authorNote = note
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(low, "motivation:") {
+			inMotivation = true
+			// Preserve inline markdown (like `code`) after stripping **Motivation:** prefix.
+			idx := strings.Index(l, ":")
+			after := ""
+			if idx >= 0 {
+				after = strings.TrimSpace(strings.TrimPrefix(l[idx+1:], "**"))
+			}
+			if after != "" {
+				motLines = append(motLines, after)
+			}
+			continue
+		}
+		if inMotivation {
+			if strings.HasPrefix(l, "**") && strings.Contains(l, ":") {
+				break
+			}
+			motLines = append(motLines, l)
+		}
+	}
+	return authorNote, strings.Join(motLines, "\n")
+}
+
+// extractRecommendationMD returns the clean opening verdict rationale paragraphs from the review
+// summary (stopping cleanly before any <details> block and skipping the findings line / heading).
+func extractRecommendationMD(summary, report string) string {
+	src := strings.TrimSpace(summary)
+	if src == "" {
+		src = strings.TrimSpace(report)
+	}
+	if src == "" {
+		return ""
+	}
+	var paras []string
+	var cur []string
+	flush := func() {
+		if len(cur) > 0 {
+			paras = append(paras, strings.Join(cur, " "))
+			cur = nil
+		}
+	}
+	for _, raw := range strings.Split(src, "\n") {
+		l := strings.TrimSpace(raw)
+		low := strings.ToLower(l)
+		if strings.HasPrefix(low, "<details") || strings.HasPrefix(low, "<summary") || strings.HasPrefix(low, "</details") {
+			break
+		}
+		if l == "" {
+			flush()
+			if len(paras) >= 2 {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(l, "#") || strings.HasPrefix(l, "---") {
+			flush()
+			if len(paras) > 0 {
+				break
+			}
+			continue
+		}
+		if strings.Contains(low, "blockers:") && (strings.Contains(low, "should fix:") || strings.Contains(low, "nits:")) {
+			flush()
+			continue
+		}
+		if strings.HasPrefix(low, "to opt out") || strings.HasPrefix(low, "have your agent") || strings.HasPrefix(low, "_final review") || strings.HasPrefix(low, "_re-review") {
+			continue
+		}
+		cur = append(cur, l)
+	}
+	flush()
+	return strings.Join(paras, "\n\n")
+}
+
+// extractSectionMD extracts the markdown body under one of headings (e.g. "Should Fix", "Nits")
+// from a review report, stopping at the next heading of same or higher level. Returns "" when the
+// section is absent or only says "None".
+func extractSectionMD(report string, headings ...string) string {
+	if strings.TrimSpace(report) == "" {
+		return ""
+	}
+	var out []string
+	capturing := false
+	capLevel := 0
+	for _, raw := range strings.Split(report, "\n") {
+		t := strings.TrimSpace(raw)
+		if strings.HasPrefix(t, "#") {
+			lvl := 0
+			for lvl < len(t) && t[lvl] == '#' {
+				lvl++
+			}
+			title := strings.TrimSpace(t[lvl:])
+			if capturing && lvl <= capLevel {
+				break
+			}
+			if !capturing {
+				for _, h := range headings {
+					if strings.EqualFold(title, h) || strings.HasPrefix(strings.ToLower(title), strings.ToLower(h)+" ") || strings.HasPrefix(strings.ToLower(title), strings.ToLower(h)+"(") || strings.HasPrefix(strings.ToLower(title), strings.ToLower(h)+":") {
+						capturing = true
+						capLevel = lvl
+						break
+					}
+				}
+			}
+			continue
+		}
+		if capturing {
+			out = append(out, raw)
+		}
+	}
+	body := strings.TrimSpace(strings.Join(out, "\n"))
+	low := strings.ToLower(strings.Trim(body, ".*-_ "))
+	if low == "" || low == "none" || low == "none found" || low == "no items" || low == "n/a" {
+		return ""
+	}
+	return body
+}
+
+// plainPurpose distills motivation or review summary prose into a crisp ~2-line plain-English
+// description of what the PR does and why, ending cleanly on a sentence boundary.
+func plainPurpose(motivationMD, recMD string) string {
+	src := strings.TrimSpace(motivationMD)
+	if src == "" {
+		src = strings.TrimSpace(recMD)
+	}
+	if src == "" {
+		return ""
+	}
+	// Flatten to clean plain English without markdown noise.
+	s := mdLinkRE.ReplaceAllString(src, "$1")
+	s = htmlTagRE.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, "**", "")
+	s = strings.ReplaceAll(s, "`", "")
+	s = strings.Join(strings.Fields(s), " ")
+	// Keep at most 2 crisp sentences within ~280 chars.
+	sentences := 0
+	end := len(s)
+	for i := 0; i < len(s); i++ {
+		if (s[i] == '.' || s[i] == '!' || s[i] == '?') && (i+1 == len(s) || s[i+1] == ' ') {
+			sentences++
+			if sentences == 2 || (sentences == 1 && i >= 160) {
+				end = i + 1
+				break
+			}
+		}
+	}
+	s = strings.TrimSpace(s[:end])
+	if r := []rune(s); len(r) > 300 {
+		// Trim cleanly on word boundary.
+		cut := string(r[:297])
+		if sp := strings.LastIndex(cut, " "); sp > 180 {
+			cut = cut[:sp]
+		}
+		s = strings.TrimRight(cut, ",;: ") + "…"
+	}
+	return s
+}
+
+// summarizeTouches derives concise subsystem / area names (e.g. "helios", "selene", "ignition",
+// "b12x/moe", "tests", "docs") from the PR's changed file paths so reviewers see what a PR touches
+// at a glance without reading full paths.
+func summarizeTouches(files []store.ItemFile) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	for _, f := range files {
+		p := strings.TrimPrefix(strings.TrimSpace(f.Path), "/")
+		parts := strings.Split(p, "/")
+		if len(parts) == 0 || parts[0] == "" {
+			continue
+		}
+		top := parts[0]
+		switch {
+		case len(parts) == 1:
+			add(top)
+		case top == "flashinfer" && len(parts) >= 4 && parts[1] == "experimental":
+			add(parts[2] + "/" + parts[3])
+		case top == "flashinfer" && len(parts) >= 3 && parts[1] == "experimental":
+			add(parts[2])
+		case (top == "flashinfer" || top == "src" || top == "crates" || top == "packages" || top == "python" || top == "internal") && len(parts) >= 2:
+			add(parts[1])
+		case top == "tests" || top == "test":
+			add("tests")
+		case top == "docs" || top == "doc":
+			add("docs")
+		case top == ".github":
+			add("ci/github")
+		default:
+			add(top)
+		}
+		if len(out) >= 6 {
+			break
+		}
+	}
+	return out
+}
+
+// workspaceTestNode returns the workflow's Test Engineer (or test) node ID if configured on ws.
+func (s *Server) workspaceTestNode(ws *store.Workspace) (string, workflow.Graph) {
+	_, g, err := s.loadWorkflow(ws, workflow.PR)
+	if err != nil {
+		return "", workflow.Graph{}
+	}
+	for _, n := range g.Nodes {
+		low := strings.ToLower(workflow.DisplayName(n))
+		if n.Type == workflow.Agent && strings.Contains(low, "test engineer") {
+			return n.ID, g
+		}
+	}
+	for _, n := range g.Nodes {
+		if n.Type == workflow.TestRun {
+			return n.ID, g
+		}
+	}
+	return "", g
+}
+
+// renderMarkdownSafe converts Markdown (including GitHub-style <details><summary> blocks used in
+// review summaries) into safe HTML via Goldmark without enabling raw HTML passthrough.
+func (s *Server) renderMarkdownSafe(raw string) template.HTML {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	cleaned := detailsSummary.ReplaceAllStringFunc(raw, func(m string) string {
+		sub := detailsSummary.FindStringSubmatch(m)
+		if len(sub) < 2 {
+			return ""
+		}
+		heading := strings.TrimSpace(htmlTagRE.ReplaceAllString(sub[1], ""))
+		if heading == "" {
+			return ""
+		}
+		return "\n\n#### " + heading + "\n\n"
+	})
+	cleaned = detailsClose.ReplaceAllString(cleaned, "\n")
+	var buf bytes.Buffer
+	if err := s.md.Convert([]byte(cleaned), &buf); err != nil {
+		return template.HTML("<p>" + template.HTMLEscapeString(raw) + "</p>")
+	}
+	return template.HTML(buf.String())
+}
 
 // parseReviewVerdict extracts the normalized verdict ("ready", "changes_requested", "do_not_merge",
 // "other") from the opening lines of a review report or summary.
@@ -93,7 +593,7 @@ func parseReviewVerdict(texts ...string) (verdict, label string) {
 }
 
 // extractMergeBullets distills a PR's review summary and value proposition into 2-3 scannable
-// high-signal bullets (findings counts + crisp summary + value takeaway).
+// high-signal bullets for Discord cards (stopping cleanly before <details> HTML blocks).
 func extractMergeBullets(summary, report, valueProp string) []string {
 	var bullets []string
 	add := func(s string) {
@@ -105,13 +605,14 @@ func extractMergeBullets(summary, report, valueProp string) []string {
 			}
 		}
 		s = mdLinkRE.ReplaceAllString(s, "$1")
+		s = htmlTagRE.ReplaceAllString(s, "")
 		s = strings.ReplaceAll(s, "**", "")
 		s = strings.Join(strings.Fields(s), " ")
 		if s == "" {
 			return
 		}
-		if r := []rune(s); len(r) > 240 {
-			s = strings.TrimSpace(string(r[:237])) + "…"
+		if r := []rune(s); len(r) > 260 {
+			s = strings.TrimSpace(string(r[:257])) + "…"
 		}
 		for _, existing := range bullets {
 			if strings.EqualFold(existing, s) {
@@ -130,11 +631,14 @@ func extractMergeBullets(summary, report, valueProp string) []string {
 		var proseLines []string
 		for _, raw := range strings.Split(src, "\n") {
 			l := strings.TrimSpace(raw)
+			low := strings.ToLower(l)
+			if strings.HasPrefix(low, "<details") || strings.HasPrefix(low, "<summary") || strings.HasPrefix(low, "</details") {
+				break
+			}
 			if l == "" || strings.HasPrefix(l, "#") || strings.HasPrefix(l, "---") || strings.HasPrefix(l, ">") {
 				continue
 			}
-			low := strings.ToLower(l)
-			if strings.Contains(low, "blockers:") && strings.Contains(low, "should fix:") {
+			if strings.Contains(low, "blockers:") && (strings.Contains(low, "should fix:") || strings.Contains(low, "nits:")) {
 				if findingsLine == "" {
 					findingsLine = strings.ReplaceAll(l, "**", "")
 				}
@@ -159,33 +663,76 @@ func extractMergeBullets(summary, report, valueProp string) []string {
 	if len(bullets) < 3 && strings.TrimSpace(valueProp) != "" {
 		for _, raw := range strings.Split(valueProp, "\n") {
 			l := strings.TrimSpace(raw)
-			if l == "" || strings.HasPrefix(l, "#") || strings.HasPrefix(l, "---") {
+			low := strings.ToLower(l)
+			if l == "" || strings.HasPrefix(l, "#") || strings.HasPrefix(l, "---") || strings.HasPrefix(low, "*(no attempts") {
 				continue
 			}
-			add("Value: " + mdBoldRE.ReplaceAllString(l, "$1"))
+			add("Value: " + strings.ReplaceAll(l, "**", ""))
 			break
 		}
 	}
 	return bullets
 }
 
-func formatReviewedModels(models []store.ReviewedModel, fallback string) string {
+func buildModelChips(models []store.ReviewedModel, finalModel, superModel string) ([]modelChip, string) {
 	if len(models) == 0 {
-		return fallback
+		if finalModel == "" {
+			return nil, ""
+		}
+		chip := modelChip{Model: finalModel, Role: "Final review", IsSuper: superModel != "" && strings.EqualFold(finalModel, superModel)}
+		return []modelChip{chip}, finalModel
 	}
+	// Put the adjudication / final review model first so the primary decision maker leads.
+	ordered := append([]store.ReviewedModel(nil), models...)
+	slices.SortStableFunc(ordered, func(a, b store.ReviewedModel) int {
+		score := func(m store.ReviewedModel) int {
+			if finalModel != "" && strings.EqualFold(m.Model, finalModel) {
+				return 0
+			}
+			for _, r := range m.Roles {
+				low := strings.ToLower(r)
+				if strings.Contains(low, "re-review") || strings.Contains(low, "final review") {
+					return 1
+				}
+			}
+			return 2
+		}
+		return score(a) - score(b)
+	})
+	var chips []modelChip
 	var parts []string
-	for _, m := range models {
-		if len(m.Roles) == 0 {
+	for _, m := range ordered {
+		var keyRoles []string
+		for _, r := range m.Roles {
+			low := strings.ToLower(r)
+			if strings.Contains(low, "re-review") || strings.Contains(low, "final review") {
+				keyRoles = append(keyRoles, r)
+			}
+		}
+		roleText := ""
+		switch {
+		case len(keyRoles) > 0:
+			roleText = strings.Join(keyRoles, ", ")
+			if extra := len(m.Roles) - len(keyRoles); extra > 0 {
+				roleText += fmt.Sprintf(" +%d steps", extra)
+			}
+		case len(m.Roles) == 1:
+			roleText = m.Roles[0]
+		case len(m.Roles) > 1:
+			roleText = fmt.Sprintf("%d review steps", len(m.Roles))
+		}
+		chips = append(chips, modelChip{
+			Model:   m.Model,
+			Role:    roleText,
+			IsSuper: superModel != "" && strings.EqualFold(m.Model, superModel),
+		})
+		if roleText != "" {
+			parts = append(parts, fmt.Sprintf("%s (%s)", m.Model, roleText))
+		} else {
 			parts = append(parts, m.Model)
-			continue
 		}
-		roles := m.Roles
-		if len(roles) > 2 {
-			roles = append(append([]string(nil), roles[:2]...), fmt.Sprintf("+%d more", len(roles)-2))
-		}
-		parts = append(parts, fmt.Sprintf("%s (%s)", m.Model, strings.Join(roles, ", ")))
 	}
-	return strings.Join(parts, " · ")
+	return chips, strings.Join(parts, " · ")
 }
 
 // workspaceSuperModel returns the workflow's effective Super Agent model for PR reviews, if configured.
@@ -228,6 +775,23 @@ func formatAuthorStanding(assoc string) string {
 	}
 }
 
+func mergeFilterURL(basePath, show, ws, label string) string {
+	v := url.Values{}
+	if show != "" && show != "ready" {
+		v.Set("show", show)
+	}
+	if ws != "" {
+		v.Set("ws", ws)
+	}
+	if label != "" {
+		v.Set("label", label)
+	}
+	if enc := v.Encode(); enc != "" {
+		return basePath + "?" + enc
+	}
+	return basePath
+}
+
 func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, superRef workflow.ModelRef) mergeCard {
 	verdict, vlabel := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
 	stale := false
@@ -242,6 +806,97 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 	if len(shortSHA) > 7 {
 		shortSHA = shortSHA[:7]
 	}
+	prio, prioRank, prioTone, prioLabel := extractPriority(it.Labels)
+
+	// Prefer post-review Merge Risk from the summary if present, falling back to pre-review routing risk.
+	rawRisk := it.MergeRisk
+	riskLabel, riskTone := formatMergeRisk(it.MergeRisk)
+	riskNote := ""
+	if it.MergeRiskConfidence != "" {
+		riskNote = it.MergeRiskConfidence
+	}
+	if postRisk := parsePostReviewRisk(it.ReviewSummary); postRisk != "" {
+		pLabel, pTone := formatMergeRisk(postRisk)
+		if riskLabel != "" && !strings.EqualFold(riskLabel, pLabel) {
+			if riskNote != "" {
+				riskNote = fmt.Sprintf("pre-review routing: %s (%s)", riskLabel, riskNote)
+			} else {
+				riskNote = fmt.Sprintf("pre-review routing: %s", riskLabel)
+			}
+		} else {
+			riskNote = ""
+		}
+		rawRisk, riskLabel, riskTone = strings.ToLower(strings.ReplaceAll(pLabel, "-", "_")), pLabel, pTone
+	}
+
+	authorHistory, motivationMD := parseExploreBackground(it.ExploreSummary)
+	recMD := extractRecommendationMD(it.ReviewSummary, it.ReviewReport)
+	modelChips, modelsSummary := buildModelChips(it.Models, it.FinalModel, superRef.Model)
+	findings := parseFindings(it.ReviewSummary, it.ReviewReport)
+
+	var blockersCnt, shouldFixCnt, simplifyCnt, nitsCnt int
+	for _, f := range findings {
+		switch f.Label {
+		case "Blockers":
+			blockersCnt = f.Count
+		case "Should fix":
+			shouldFixCnt = f.Count
+		case "Simplify":
+			simplifyCnt = f.Count
+		case "Nits":
+			nitsCnt = f.Count
+		}
+	}
+	shouldFixMD := extractSectionMD(it.ReviewReport, "Should Fix", "Should-Fix")
+	simplifyMD := extractSectionMD(it.ReviewReport, "Subtract / Simplify", "Subtract/Simplify", "Simplification")
+	nitsMD := extractSectionMD(it.ReviewReport, "Nits", "Minor / Nits")
+
+	leadModel := it.FinalModel
+	if leadModel == "" && len(modelChips) > 0 {
+		leadModel = modelChips[0].Model
+	}
+	verdictPhrase := strings.ToLower(vlabel)
+	if stale {
+		verdictPhrase = "stale — new commits pushed since review"
+	}
+	assessment := vlabel
+	if leadModel != "" {
+		assessment = fmt.Sprintf("%s reviewed, %s", leadModel, verdictPhrase)
+	}
+
+	hasTests := it.TestRunID > 0 || strings.TrimSpace(it.TestEngineerReport) != ""
+	testState := ""
+	testTone := "muted"
+	testRunURL := ""
+	if it.TestRunID > 0 {
+		testRunURL = fmt.Sprintf("%s/test-runs/%d", ws.Path(), it.TestRunID)
+		switch strings.ToLower(it.TestRunState) {
+		case "passed":
+			testState, testTone = "Passed", "ok"
+		case "failed", "error":
+			testState, testTone = "Failed", "bad"
+		case "running", "queued":
+			testState, testTone = "Running", "warn"
+		default:
+			testState = it.TestRunState
+		}
+	} else if strings.TrimSpace(it.TestEngineerReport) != "" {
+		testState, testTone = "Tested", "ok"
+	}
+	testMD := strings.TrimSpace(it.TestEngineerReport)
+	if testMD == "" && strings.TrimSpace(it.TestRunSummary) != "" {
+		testMD = strings.TrimSpace(it.TestRunSummary)
+	}
+
+	valURL := ""
+	if it.ValuePropPageUUID != "" {
+		valURL = "/p/" + it.ValuePropPageUUID
+	} else if strings.TrimSpace(it.ValueProp) != "" {
+		valURL = fmt.Sprintf("%s/cases/%d/value-proposition", ws.Path(), it.Number)
+	}
+
+	testNodeID, _ := s.workspaceTestNode(ws)
+
 	card := mergeCard{
 		WorkspaceID:         it.WorkspaceID,
 		WorkspaceName:       it.WorkspaceName,
@@ -251,24 +906,61 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		Title:               it.Title,
 		Author:              it.Author,
 		AuthorStanding:      formatAuthorStanding(it.Association),
+		AuthorHistory:       authorHistory,
 		PRURL:               fmt.Sprintf("https://github.com/%s/pull/%d", it.WorkspaceName, it.Number),
 		CaseURL:             fmt.Sprintf("%s/cases/%d", ws.Path(), it.Number),
+		ValuePropURL:        valURL,
 		LatestRunID:         it.LatestRunID,
+		RunCount:            it.RunCount,
 		HeadSHA:             it.HeadSHA,
 		ShortSHA:            shortSHA,
 		ReviewedSHA:         it.ReviewedSHA,
 		Stale:               stale,
 		Additions:           it.Additions,
 		Deletions:           it.Deletions,
+		FileCount:           len(it.Files),
+		Files:               it.Files,
+		Touches:             summarizeTouches(it.Files),
 		Labels:              it.Labels,
+		Priority:            prio,
+		PriorityRank:        prioRank,
+		PriorityTone:        prioTone,
+		PriorityLabel:       prioLabel,
 		Verdict:             verdict,
 		VerdictLabel:        vlabel,
-		MergeRisk:           it.MergeRisk,
+		MergeRisk:           rawRisk,
+		MergeRiskLabel:      riskLabel,
+		MergeRiskTone:       riskTone,
 		MergeRiskConfidence: it.MergeRiskConfidence,
+		MergeRiskNote:       riskNote,
 		FinalModel:          it.FinalModel,
-		ModelsSummary:       formatReviewedModels(it.Models, it.FinalModel),
+		ModelsSummary:       modelsSummary,
+		ModelChips:          modelChips,
+		CanSendToTest:       testNodeID != "" && it.LatestRunID > 0,
+		PurposePlain:        plainPurpose(motivationMD, recMD),
+		AssessmentLine:      assessment,
+		HasTests:            hasTests,
+		TestRunID:           it.TestRunID,
+		TestRunURL:          testRunURL,
+		TestState:           testState,
+		TestStateTone:       testTone,
+		TestHTML:            s.renderMarkdownSafe(testMD),
+		Findings:            findings,
+		BlockersCount:       blockersCnt,
+		ShouldFixCount:      shouldFixCnt,
+		ShouldFixHTML:       s.renderMarkdownSafe(shouldFixMD),
+		SimplifyCount:       simplifyCnt,
+		SimplifyHTML:        s.renderMarkdownSafe(simplifyMD),
+		NitsCount:           nitsCnt,
+		NitsHTML:            s.renderMarkdownSafe(nitsMD),
 		Bullets:             extractMergeBullets(it.ReviewSummary, it.ReviewReport, it.ValueProp),
+		BackgroundHTML:      s.renderMarkdownSafe(motivationMD),
+		RecommendationHTML:  s.renderMarkdownSafe(recMD),
 		FullSummary:         strings.TrimSpace(it.ReviewSummary),
+		FullSummaryHTML:     s.renderMarkdownSafe(it.ReviewSummary),
+		ValuePropHTML:       s.renderMarkdownSafe(it.ValueProp),
+		HasValueProp:        strings.TrimSpace(it.ValueProp) != "",
+		CreatedAt:           it.CreatedAt,
 		UpdatedAt:           it.UpdatedAt,
 		ReviewedAt:          it.ReviewedAt,
 	}
@@ -283,6 +975,26 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		}
 	}
 	return card
+}
+
+// caseValuePropPage serves GET /w/{owner}/{repo}/cases/{number}/value-proposition as a cleanly
+// rendered Markdown page for PRs that have a value_proposition case value without a /p/ link.
+func (s *Server) caseValuePropPage(w http.ResponseWriter, r *http.Request) {
+	ws, ok := s.openWorkspace(w, r)
+	if !ok {
+		return
+	}
+	num, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil || num <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	it, err := s.st.MergeReadyPR(ws.ID, num)
+	if err != nil || strings.TrimSpace(it.ValueProp) == "" {
+		http.NotFound(w, r)
+		return
+	}
+	s.publicPage(w, r, fmt.Sprintf("Value Proposition — %s #%d", ws.Name, num), it.ValueProp, fmt.Sprintf("Back to Merge ready: %s%s/merge-ready#pr-%d", s.addressOf(r), ws.Path(), num))
 }
 
 // mergeReadyAll serves GET /merge-ready across all workspaces the signed-in user can access.
@@ -307,66 +1019,140 @@ func (s *Server) mergeReadyWorkspace(w http.ResponseWriter, r *http.Request) {
 func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single *store.Workspace, allWSS []store.Workspace) {
 	q := r.URL.Query()
 	filterWS := strings.TrimSpace(q.Get("ws"))
+	filterLabel := strings.TrimSpace(q.Get("label"))
 	show := strings.TrimSpace(q.Get("show"))
-	if show != "all" && show != "changes" {
+	if show != "all" && show != "changes" && show != "stale" {
 		show = "ready"
 	}
-	freshOnly := q.Get("fresh") == "1"
+
+	title := "Merge ready"
+	basePath := "/merge-ready"
+	if single != nil {
+		title = "Merge ready · " + single.Name
+		basePath = single.Path() + "/merge-ready"
+		filterWS = ""
+	}
 
 	wsByID := map[int64]*store.Workspace{}
 	superByWS := map[int64]workflow.ModelRef{}
-	var ids []int64
+	var allIDs []int64
 	for i := range allWSS {
 		ws := &allWSS[i]
 		wsByID[ws.ID] = ws
-		if filterWS != "" && !strings.EqualFold(ws.Name, filterWS) {
-			continue
-		}
-		ids = append(ids, ws.ID)
+		allIDs = append(allIDs, ws.ID)
 		ref, _ := s.workspaceSuperModel(ws)
 		superByWS[ws.ID] = ref
 	}
 
-	rawItems, err := s.st.MergeReadyPRs(ids)
+	rawItems, err := s.st.MergeReadyPRs(allIDs)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 
-	var readyCount, freshReadyCount, changesCount int
-	var cards []mergeCard
+	// Build cards once so we can compute exact counts for status tabs, repo chips, and tag chips.
+	var built []mergeCard
 	for _, it := range rawItems {
 		ws := wsByID[it.WorkspaceID]
 		if ws == nil {
 			continue
 		}
-		card := s.buildMergeCard(ws, it, superByWS[ws.ID])
-		if card.Verdict == "ready" {
-			readyCount++
-			if !card.Stale {
-				freshReadyCount++
-			}
-		} else if card.Verdict == "changes_requested" {
-			changesCount++
-		}
-		switch show {
+		built = append(built, s.buildMergeCard(ws, it, superByWS[ws.ID]))
+	}
+
+	matchesStatus := func(c mergeCard, mode string) bool {
+		switch mode {
 		case "ready":
-			if card.Verdict != "ready" {
-				continue
-			}
+			return c.Verdict == "ready" && !c.Stale
+		case "stale":
+			return c.Verdict == "ready" && c.Stale
 		case "changes":
-			if card.Verdict != "changes_requested" {
-				continue
+			return c.Verdict == "changes_requested"
+		default:
+			return true
+		}
+	}
+	hasLabel := func(c mergeCard, want string) bool {
+		if want == "" {
+			return true
+		}
+		for _, l := range c.Labels {
+			if strings.EqualFold(l, want) {
+				return true
 			}
 		}
-		if freshOnly && card.Stale {
+		return false
+	}
+
+	var freshReadyCount, staleReadyCount, changesCount, allCount int
+	repoCounts := map[string]int{}
+	labelCounts := map[string]int{}
+	var cards []mergeCard
+
+	for _, card := range built {
+		// Repo counts for the currently selected status + label.
+		if matchesStatus(card, show) && hasLabel(card, filterLabel) {
+			repoCounts[card.WorkspaceName]++
+		}
+		// Apply workspace filter for tab counts, label facets, and cards.
+		if filterWS != "" && !strings.EqualFold(card.WorkspaceName, filterWS) {
 			continue
+		}
+		if hasLabel(card, filterLabel) {
+			allCount++
+			if card.Verdict == "ready" && !card.Stale {
+				freshReadyCount++
+			} else if card.Verdict == "ready" && card.Stale {
+				staleReadyCount++
+			} else if card.Verdict == "changes_requested" {
+				changesCount++
+			}
+		}
+		if !matchesStatus(card, show) {
+			continue
+		}
+		for _, l := range card.Labels {
+			labelCounts[l]++
+		}
+		if !hasLabel(card, filterLabel) {
+			continue
+		}
+		// Wire clickable filter URLs on each card's repo, priority, and label chips.
+		if single == nil {
+			nextWS := card.WorkspaceName
+			if strings.EqualFold(filterWS, card.WorkspaceName) {
+				nextWS = ""
+			}
+			card.RepoFilterURL = mergeFilterURL(basePath, show, nextWS, filterLabel)
+		}
+		if card.PriorityLabel != "" {
+			nextLbl := card.PriorityLabel
+			if strings.EqualFold(filterLabel, card.PriorityLabel) {
+				nextLbl = ""
+			}
+			card.PriorityFilterURL = mergeFilterURL(basePath, show, filterWS, nextLbl)
+		}
+		for _, l := range card.Labels {
+			active := strings.EqualFold(filterLabel, l)
+			nextLbl := l
+			if active {
+				nextLbl = ""
+			}
+			card.LabelChips = append(card.LabelChips, labelChip{
+				Name:   l,
+				Tone:   labelTone(l),
+				Active: active,
+				URL:    mergeFilterURL(basePath, show, filterWS, nextLbl),
+			})
 		}
 		cards = append(cards, card)
 	}
 
-	// Sort: fresh cards first, then ready before changes_requested, then newest updated.
+	// Sort: Priority (P0->P3->none), then fresh before stale, then verdict, then newest updated.
 	slices.SortStableFunc(cards, func(a, b mergeCard) int {
+		if a.PriorityRank != b.PriorityRank {
+			return a.PriorityRank - b.PriorityRank
+		}
 		if a.Stale != b.Stale {
 			if !a.Stale {
 				return -1
@@ -389,24 +1175,110 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		return b.UpdatedAt.Compare(a.UpdatedAt)
 	})
 
-	title := "Merge ready"
-	basePath := "/merge-ready"
-	if single != nil {
-		title = "Merge ready · " + single.Name
-		basePath = single.Path() + "/merge-ready"
+	// Build clickable repo filter chips (cross-repo view only).
+	var repoChips []filterChip
+	if single == nil && len(allWSS) > 1 {
+		for _, ws := range allWSS {
+			active := strings.EqualFold(filterWS, ws.Name)
+			nextWS := ws.Name
+			if active {
+				nextWS = ""
+			}
+			repoChips = append(repoChips, filterChip{
+				Label:  discordRepoPrefix(ws.Name),
+				Value:  ws.Name,
+				Count:  repoCounts[ws.Name],
+				Active: active,
+				URL:    mergeFilterURL(basePath, show, nextWS, filterLabel),
+			})
+		}
 	}
+
+	// Build clickable tag/priority/type filter chips ordered by Priority -> Type -> Area/Other by frequency.
+	var tagChips []filterChip
+	for lbl, cnt := range labelCounts {
+		if strings.HasPrefix(strings.ToLower(lbl), "triage:") {
+			continue // keep toolbar focused on priority, type (bug/enhancement/performance), and area/model tags
+		}
+		active := strings.EqualFold(filterLabel, lbl)
+		nextLbl := lbl
+		if active {
+			nextLbl = ""
+		}
+		tagChips = append(tagChips, filterChip{
+			Label:  lbl,
+			Value:  lbl,
+			Count:  cnt,
+			Tone:   labelTone(lbl),
+			Active: active,
+			URL:    mergeFilterURL(basePath, show, filterWS, nextLbl),
+		})
+	}
+	slices.SortStableFunc(tagChips, func(a, b filterChip) int {
+		group := func(t string) int {
+			switch t {
+			case "prio-p1", "prio-p2", "prio-p3":
+				return 0
+			case "bug", "feat", "perf", "docs", "exp":
+				return 1
+			case "area":
+				return 2
+			default:
+				return 3
+			}
+		}
+		if ga, gb := group(a.Tone), group(b.Tone); ga != gb {
+			return ga - gb
+		}
+		if a.Count != b.Count {
+			return b.Count - a.Count
+		}
+		return strings.Compare(strings.ToLower(a.Label), strings.ToLower(b.Label))
+	})
+	if len(tagChips) > 14 {
+		// Always keep the currently active label chip visible even if outside top 14.
+		kept := tagChips[:14]
+		if filterLabel != "" {
+			found := false
+			for _, tc := range kept {
+				if tc.Active {
+					found = true
+					break
+				}
+			}
+			if !found {
+				for _, tc := range tagChips[14:] {
+					if tc.Active {
+						kept = append(kept, tc)
+						break
+					}
+				}
+			}
+		}
+		tagChips = kept
+	}
+
 	data := map[string]any{
 		"Title":           title,
 		"WS":              single,
 		"Workspaces":      allWSS,
 		"FilterWS":        filterWS,
+		"FilterLabel":     filterLabel,
 		"BasePath":        basePath,
 		"Show":            show,
-		"FreshOnly":       freshOnly,
 		"Cards":           cards,
-		"ReadyCount":      readyCount,
 		"FreshReadyCount": freshReadyCount,
+		"StaleReadyCount": staleReadyCount,
 		"ChangesCount":    changesCount,
+		"AllCount":        allCount,
+		"ReadyTabURL":     mergeFilterURL(basePath, "ready", filterWS, filterLabel),
+		"StaleTabURL":     mergeFilterURL(basePath, "stale", filterWS, filterLabel),
+		"ChangesTabURL":   mergeFilterURL(basePath, "changes", filterWS, filterLabel),
+		"AllTabURL":       mergeFilterURL(basePath, "all", filterWS, filterLabel),
+		"AllReposURL":     mergeFilterURL(basePath, show, "", filterLabel),
+		"ClearFiltersURL": mergeFilterURL(basePath, show, "", ""),
+		"RepoChips":       repoChips,
+		"TagChips":        tagChips,
 		"Notice":          q.Get("notice"),
 		"Error":           q.Get("error"),
 	}
@@ -467,6 +1339,189 @@ func (s *Server) mergePR(w http.ResponseWriter, r *http.Request) {
 		msg += " at " + short
 	}
 	redirectWith("notice", msg+".")
+}
+
+// closePR closes a pull request on GitHub without merging, removes it from the local merge-ready
+// queue immediately, and auto-archives any open Discord Merge Queue forum post.
+func (s *Server) closePR(w http.ResponseWriter, r *http.Request) {
+	ws, ok := s.openWorkspace(w, r)
+	if !ok {
+		return
+	}
+	num, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil || num <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	back := strings.TrimSpace(r.PostForm.Get("from"))
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = ws.Path() + "/merge-ready"
+	}
+	redirectWith := func(key, msg string) {
+		sep := "?"
+		if strings.Contains(back, "?") {
+			sep = "&"
+		}
+		http.Redirect(w, r, back+sep+key+"="+url.QueryEscape(msg), http.StatusSeeOther)
+	}
+	token, err := s.token(ws)
+	if err != nil || token == "" {
+		redirectWith("error", "This workspace has no GitHub token configured in Settings.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	if err := s.gh.ClosePullRequest(ctx, token, ws.Name, num); err != nil {
+		redirectWith("error", fmt.Sprintf("Could not close #%d: %v", num, err))
+		return
+	}
+	_ = s.st.MarkItemClosed(ws.ID, num)
+	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("closed pull request #%d", num))
+	go s.archiveMergeForumPostWithNote(context.Background(), ws, num, fmt.Sprintf("Closed by **%s** (Autobot)", me(r).Name()))
+	redirectWith("notice", fmt.Sprintf("Closed %s #%d.", ws.Name, num))
+}
+
+// requestReworkPR posts a maintainer rework request comment on the GitHub pull request.
+func (s *Server) requestReworkPR(w http.ResponseWriter, r *http.Request) {
+	ws, ok := s.openWorkspace(w, r)
+	if !ok {
+		return
+	}
+	num, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil || num <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	back := strings.TrimSpace(r.PostForm.Get("from"))
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = ws.Path() + "/merge-ready"
+	}
+	redirectWith := func(key, msg string) {
+		sep := "?"
+		if strings.Contains(back, "?") {
+			sep = "&"
+		}
+		http.Redirect(w, r, back+sep+key+"="+url.QueryEscape(msg), http.StatusSeeOther)
+	}
+	token, err := s.token(ws)
+	if err != nil || token == "" {
+		redirectWith("error", "This workspace has no GitHub token configured in Settings.")
+		return
+	}
+	note := strings.TrimSpace(r.PostForm.Get("note"))
+	body := fmt.Sprintf("**Re-work requested** by **%s** via Autobot.\n\n", me(r).Name())
+	if note != "" {
+		body += note
+	} else {
+		body += "Please address the open review items and push an update for re-review."
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	if _, _, err := s.gh.Comment(ctx, token, ws.Name, num, body); err != nil {
+		redirectWith("error", fmt.Sprintf("Could not post rework request on #%d: %v", num, err))
+		return
+	}
+	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("requested re-work on pull request #%d", num))
+	redirectWith("notice", fmt.Sprintf("Posted re-work request on %s #%d.", ws.Name, num))
+}
+
+// sendPRToTesting kicks off the workspace's Test Engineer (or test) workflow step on a PR,
+// preserving all completed upstream steps from its latest completed PR workflow run.
+func (s *Server) sendPRToTesting(w http.ResponseWriter, r *http.Request) {
+	ws, ok := s.openWorkspace(w, r)
+	if !ok {
+		return
+	}
+	num, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil || num <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	back := strings.TrimSpace(r.PostForm.Get("from"))
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = ws.Path() + "/merge-ready"
+	}
+	redirectErr := func(msg string) {
+		sep := "?"
+		if strings.Contains(back, "?") {
+			sep = "&"
+		}
+		http.Redirect(w, r, back+sep+"error="+url.QueryEscape(msg), http.StatusSeeOther)
+	}
+	testNodeID, curG := s.workspaceTestNode(ws)
+	if testNodeID == "" {
+		redirectErr("No Test Engineer step is configured on this workspace's PR workflow.")
+		return
+	}
+	it, err := s.st.MergeReadyPR(ws.ID, num)
+	if err != nil || it.LatestRunID == 0 {
+		redirectErr(fmt.Sprintf("No completed review run found for PR #%d to send to testing.", num))
+		return
+	}
+	src, err := s.st.WorkflowRun(it.LatestRunID)
+	if err != nil {
+		redirectErr(fmt.Sprintf("Could not load source run #%d: %v", it.LatestRunID, err))
+		return
+	}
+	srcSteps, err := s.st.WorkflowSteps(src.ID)
+	if err != nil {
+		redirectErr(err.Error())
+		return
+	}
+	rawGraph, err := json.Marshal(curG)
+	if err != nil {
+		redirectErr(err.Error())
+		return
+	}
+	downstream := curG.ReachableFrom(testNodeID)
+	steps := make(map[string]store.WorkflowStep, len(curG.Nodes))
+	for _, n := range curG.Nodes {
+		if downstream[n.ID] {
+			steps[n.ID] = store.WorkflowStep{NodeID: n.ID, Status: "pending"}
+			continue
+		}
+		if prev, ok := srcSteps[n.ID]; ok {
+			steps[n.ID] = prev
+		} else {
+			steps[n.ID] = store.WorkflowStep{NodeID: n.ID, Status: "skipped"}
+		}
+	}
+	p := slotPool{ws: ws.ID, discord: false}
+	k := &s.slots
+	k.mu.Lock()
+	ahead, qerr := s.st.QueuedRunsFor(p.ws, p.discord)
+	paused := s.st.MaintenanceMode(p.ws)
+	free := !paused && qerr == nil && len(ahead) == 0 && !k.waiting(p) && k.used(p) < s.poolLimit(p)
+	status := "running"
+	if !free {
+		status = "queued"
+	}
+	run := store.WorkflowRun{
+		WorkspaceID: ws.ID,
+		Kind:        workflow.PR,
+		EventNode:   src.EventNode,
+		Item:        num,
+		HeadSHA:     it.HeadSHA,
+		DryRun:      false,
+		Graph:       string(rawGraph),
+		Status:      status,
+		Note:        fmt.Sprintf("Sent to testing by %s from Merge Ready dashboard", me(r).Name()),
+	}
+	id, err := s.st.StartClonedWorkflowRun(run, steps)
+	if err != nil {
+		k.mu.Unlock()
+		redirectErr(err.Error())
+		return
+	}
+	if free {
+		k.take(id, p)
+	}
+	k.mu.Unlock()
+	if free {
+		go s.startQueued(id)
+	}
+	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("sent pull request #%d to testing (run #%d)", num, id))
+	http.Redirect(w, r, fmt.Sprintf("%s/workflow-runs/%d", ws.Path(), id), http.StatusSeeOther)
 }
 
 // triggerMergeReadySuperReview launches a 1-click Deep / Super Agent re-adjudication for a PR
@@ -769,9 +1824,12 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, m
 	if mergedNote != "" {
 		statusLine = "✅ " + mergedNote
 	}
-	if card.MergeRisk != "" {
-		risk := card.MergeRisk
-		if card.MergeRiskConfidence != "" {
+	if card.Priority != "" {
+		statusLine += " · **Priority:** `" + card.Priority + "`"
+	}
+	if card.MergeRiskLabel != "" {
+		risk := card.MergeRiskLabel
+		if card.MergeRiskConfidence != "" && card.MergeRiskNote == card.MergeRiskConfidence {
 			risk += " (" + card.MergeRiskConfidence + ")"
 		}
 		statusLine += " · **Merge risk:** `" + risk + "`"

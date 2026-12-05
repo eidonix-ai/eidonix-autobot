@@ -78,6 +78,7 @@ type GitHub interface {
 	Comment(ctx context.Context, token, name string, number int, body string) (int64, string, error)
 	CreatePullRequest(ctx context.Context, token, name, title, body, head, base string, draft bool) (int, string, error)
 	MergePullRequest(ctx context.Context, token, name string, number int, sha, method string) (string, error)
+	ClosePullRequest(ctx context.Context, token, name string, number int) error
 	RepoLabels(ctx context.Context, token, name string) ([]github.RepoLabel, error)
 	AddLabels(ctx context.Context, token, name string, number int, labels []string) error
 	RemoveLabel(ctx context.Context, token, name string, number int, label string) error
@@ -103,7 +104,8 @@ func New(st *store.Store, gh GitHub) (*Server, error) {
 		return nil, err
 	}
 	funcs := template.FuncMap{
-		"ts":   func(t time.Time) string { return t.In(eastern).Format("Jan 2, 2006 3:04 PM") + " ET" },
+		"ts":        func(t time.Time) string { return t.In(eastern).Format("Jan 2, 2006 3:04 PM") + " ET" },
+		"shortTime": func(t time.Time) string { return t.In(eastern).Format("Jan 2, 3:04 PM") },
 		"join": strings.Join,
 		// num shows a reading with the given number of decimals, or "–" when it is not reported.
 		"num": func(v *float64, digits int) string {
@@ -180,6 +182,9 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /w/{owner}/{repo}", s.auth(s.workspace))
 	s.mux.Handle("GET /w/{owner}/{repo}/merge-ready", s.auth(s.mergeReadyWorkspace))
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/merge", s.auth(s.mergePR))
+	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/close", s.auth(s.closePR))
+	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/rework", s.auth(s.requestReworkPR))
+	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/test", s.auth(s.sendPRToTesting))
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/super-review", s.auth(s.triggerMergeReadySuperReview))
 	s.mux.Handle("GET /w/{owner}/{repo}/charter", s.auth(s.charter))
 	s.mux.Handle("GET /w/{owner}/{repo}/charter/edit", s.auth(s.charterEdit))
@@ -248,6 +253,7 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /w/{owner}/{repo}/members/{username}", s.auth(s.memberPage))
 	s.mux.Handle("GET /w/{owner}/{repo}/cases", s.auth(s.casesPage))
 	s.mux.Handle("GET /w/{owner}/{repo}/cases/{number}", s.auth(s.casePage))
+	s.mux.Handle("GET /w/{owner}/{repo}/cases/{number}/value-proposition", s.auth(s.caseValuePropPage))
 	s.mux.Handle("GET /w/{owner}/{repo}/dry-cases/{run}", s.auth(s.dryCasePage))
 	s.mux.Handle("GET /w/{owner}/{repo}/cases/{number}/edit", s.auth(s.caseEdit))
 	s.mux.Handle("POST /w/{owner}/{repo}/cases/{number}", s.auth(s.caseSave))
