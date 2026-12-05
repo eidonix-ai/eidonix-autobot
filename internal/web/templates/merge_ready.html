@@ -1,4 +1,5 @@
 {{template "layout" .}}
+{{define "head"}}<script src="/static/mergeready.js" defer></script>{{end}}
 {{define "content"}}
 {{with .WS}}
 <p class="crumbs"><a href="/">Workspaces</a> / <a href="{{.Path}}">{{.Name}}</a> / Merge ready</p>
@@ -13,6 +14,12 @@
 <nav class="mr-tabs" aria-label="Review queue filter">
   <a class="mr-tab{{if eq .Show "ready"}} active{{end}}" href="{{.ReadyTabURL}}">
     <span class="dot on"></span>Ready to merge <span class="count">({{.FreshReadyCount}})</span>
+  </a>
+  <a class="mr-tab{{if eq .Show "awaiting_ci"}} active{{end}}" href="{{.AwaitingCITabURL}}" title="Autobot approved, waiting for a maintainer to approve GitHub Actions workflows">
+    <span class="dot busy"></span>Pending CI approval <span class="count">({{.AwaitingCICount}})</span>
+  </a>
+  <a class="mr-tab{{if eq .Show "blocked"}} active{{end}}" href="{{.BlockedTabURL}}" title="Autobot approved, but blocked on GitHub by merge conflicts or failing/running CI">
+    <span class="dot bad"></span>Blocked on GitHub <span class="count">({{.BlockedCount}})</span>
   </a>
   <a class="mr-tab{{if eq .Show "stale"}} active{{end}}" href="{{.StaleTabURL}}">
     <span class="dot busy"></span>Stale / new commits <span class="count">({{.StaleReadyCount}})</span>
@@ -50,7 +57,9 @@
 {{if not .Cards}}
 <section class="panel">
   <p class="muted">
-    {{if eq .Show "ready"}}No open pull requests are currently fresh and ready to merge{{if .FilterLabel}} with label <strong>{{.FilterLabel}}</strong>{{end}}{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}.
+    {{if eq .Show "ready"}}No open pull requests are currently fresh, CI-clean, and ready to merge{{if .FilterLabel}} with label <strong>{{.FilterLabel}}</strong>{{end}}{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}.
+    {{else if eq .Show "awaiting_ci"}}No Autobot-approved pull requests are currently waiting for GitHub Actions CI approval.
+    {{else if eq .Show "blocked"}}No Autobot-approved pull requests are currently blocked by GitHub conflicts or failing/running CI.
     {{else if eq .Show "stale"}}No previously ready pull requests have newer commits waiting for re-review.
     {{else}}No matching open reviewed pull requests.{{end}}
   </p>
@@ -139,19 +148,23 @@
       <tr>
         <th scope="row">Touches</th>
         <td>
-          <div class="sc-inline-drawers">
-            {{range .Touches}}<span class="sc-touch">{{.}}</span>{{end}}
+          <div class="sc-status-grid">
+            <div class="sc-status-row">
+              {{range .Touches}}<span class="sc-touch">{{.}}</span>{{end}}
+            </div>
             {{if gt .FileCount 0}}
-            <details class="sc-inline-drawer">
-              <summary>{{.FileCount}} {{if eq .FileCount 1}}file{{else}}files{{end}}</summary>
-              <div class="sc-drawer-body">
-                <ul class="sc-filelist">
-                  {{range .Files}}
-                  <li><span>{{.Path}}</span><span class="nowrap"><span class="add">+{{.Additions}}</span> / <span class="del">−{{.Deletions}}</span></span></li>
-                  {{end}}
-                </ul>
-              </div>
-            </details>
+            <div class="sc-drawer-stack">
+              <details class="sc-drawer-row">
+                <summary>{{.FileCount}} {{if eq .FileCount 1}}file touched{{else}}files touched{{end}}</summary>
+                <div class="sc-drawer-body">
+                  <ul class="sc-filelist">
+                    {{range .Files}}
+                    <li><span>{{.Path}}</span><span class="nowrap"><span class="add">+{{.Additions}}</span> / <span class="del">−{{.Deletions}}</span></span></li>
+                    {{end}}
+                  </ul>
+                </div>
+              </details>
+            </div>
             {{end}}
           </div>
         </td>
@@ -184,6 +197,9 @@
             {{else}}
             <span class="muted">Not assessed</span>
             {{end}}
+            {{range .GitHubGatePills}}
+            <span class="sc-stat {{.Tone}}">{{.Label}}</span>
+            {{end}}
           </div>
         </td>
       </tr>
@@ -206,12 +222,17 @@
             <div class="sc-status-row">
               {{if .Stale}}
               <span class="sc-pill stale">New commits since review</span>
+              {{else if .GitHubBlocked}}
+              <span class="sc-pill stale">Blocked on GitHub</span>
               {{else if eq .Verdict "ready"}}
               <span class="sc-pill ready">Ready to merge</span>
               {{else if eq .Verdict "changes_requested"}}
               <span class="sc-pill changes">Changes requested</span>
               {{else}}
               <span class="sc-pill">{{.VerdictLabel}}</span>
+              {{end}}
+              {{range .GitHubGatePills}}
+              <span class="sc-stat {{.Tone}}">{{.Label}}</span>
               {{end}}
               <strong>{{.AssessmentLine}}</strong>
             </div>
@@ -231,15 +252,15 @@
               {{if .RunURL}}<a href="{{.RunURL}}">Run #{{.LatestRunID}}</a>{{end}}
             </div>
             {{if or .FullSummaryHTML .HasValueProp}}
-            <div class="sc-inline-drawers">
+            <div class="sc-drawer-stack">
               {{if .FullSummaryHTML}}
-              <details class="sc-inline-drawer">
+              <details class="sc-drawer-row">
                 <summary>Full Review Summary</summary>
                 <div class="sc-drawer-body markdown">{{.FullSummaryHTML}}</div>
               </details>
               {{end}}
               {{if .HasValueProp}}
-              <details class="sc-inline-drawer">
+              <details class="sc-drawer-row">
                 <summary>Value Proposition</summary>
                 <div class="sc-drawer-body markdown">{{.ValuePropHTML}}</div>
               </details>
@@ -254,8 +275,8 @@
       <tr>
         <th scope="row">Test Results</th>
         <td>
-          <div class="sc-inline-drawers">
-            <details class="sc-inline-drawer">
+          <div class="sc-drawer-stack">
+            <details class="sc-drawer-row">
               <summary>
                 <span class="sc-stat {{.TestStateTone}}">{{.TestState}}</span>
                 Test results{{if gt .TestRunID 0}} (Run #{{.TestRunID}}){{end}}
@@ -273,31 +294,34 @@
       <tr>
         <th scope="row">Remaining Open Items</th>
         <td>
-          <div class="sc-inline-drawers">
-            <span class="sc-stat {{if eq .BlockersCount 0}}ok{{else}}bad{{end}}">Blockers: {{.BlockersCount}}</span>
-            {{if .ShouldFixHTML}}
-            <details class="sc-inline-drawer">
-              <summary><span class="sc-stat {{if eq .ShouldFixCount 0}}ok{{else}}warn{{end}}">Should-fix: {{.ShouldFixCount}}</span> View items</summary>
-              <div class="sc-drawer-body markdown">{{.ShouldFixHTML}}</div>
-            </details>
-            {{else}}
-            <span class="sc-stat {{if eq .ShouldFixCount 0}}ok{{else}}warn{{end}}">Should-fix: {{.ShouldFixCount}}</span>
-            {{end}}
-            {{if .SimplifyHTML}}
-            <details class="sc-inline-drawer">
-              <summary><span class="sc-stat">Simplify: {{.SimplifyCount}}</span> View items</summary>
-              <div class="sc-drawer-body markdown">{{.SimplifyHTML}}</div>
-            </details>
-            {{else if gt .SimplifyCount 0}}
-            <span class="sc-stat">Simplify: {{.SimplifyCount}}</span>
-            {{end}}
-            {{if .NitsHTML}}
-            <details class="sc-inline-drawer">
-              <summary><span class="sc-stat">Nits: {{.NitsCount}}</span> View items</summary>
-              <div class="sc-drawer-body markdown">{{.NitsHTML}}</div>
-            </details>
-            {{else}}
-            <span class="sc-stat">Nits: {{.NitsCount}}</span>
+          <div class="sc-status-grid">
+            <div class="sc-status-row">
+              <span class="sc-stat {{if eq .BlockersCount 0}}ok{{else}}bad{{end}}">Blockers: {{.BlockersCount}}</span>
+              <span class="sc-stat {{if eq .ShouldFixCount 0}}ok{{else}}warn{{end}}">Should-fix: {{.ShouldFixCount}}</span>
+              {{if gt .SimplifyCount 0}}<span class="sc-stat">Simplify: {{.SimplifyCount}}</span>{{end}}
+              <span class="sc-stat">Nits: {{.NitsCount}}</span>
+            </div>
+            {{if or .ShouldFixHTML .SimplifyHTML .NitsHTML}}
+            <div class="sc-drawer-stack">
+              {{if .ShouldFixHTML}}
+              <details class="sc-drawer-row">
+                <summary>Should-fix ({{.ShouldFixCount}})</summary>
+                <div class="sc-drawer-body markdown">{{.ShouldFixHTML}}</div>
+              </details>
+              {{end}}
+              {{if .SimplifyHTML}}
+              <details class="sc-drawer-row">
+                <summary>Simplify ({{.SimplifyCount}})</summary>
+                <div class="sc-drawer-body markdown">{{.SimplifyHTML}}</div>
+              </details>
+              {{end}}
+              {{if .NitsHTML}}
+              <details class="sc-drawer-row">
+                <summary>Nits ({{.NitsCount}})</summary>
+                <div class="sc-drawer-body markdown">{{.NitsHTML}}</div>
+              </details>
+              {{end}}
+            </div>
             {{end}}
           </div>
         </td>
@@ -308,7 +332,7 @@
   <footer class="sc-actions">
     <div class="sc-actions-bar">
       <div class="sc-action-group">
-        <button type="button" class="secondary sc-rework-btn" aria-expanded="false" aria-controls="rework-{{.WorkspaceID}}-{{.Number}}" onclick="var t=document.getElementById('rework-{{.WorkspaceID}}-{{.Number}}');var open=t.hasAttribute('hidden');t.toggleAttribute('hidden',!open);this.setAttribute('aria-expanded',open?'true':'false');if(open){var i=t.querySelector('input[name=note]');if(i)i.focus();}">Request Re-Work</button>
+        <button type="button" class="secondary" data-rework-open data-action="{{.WorkspacePath}}/merge-ready/{{.Number}}/rework" data-heading="Request Re-Work — [{{.RepoShort}}] #{{.Number}}" data-pr-title="{{.Title}}">Request Re-Work</button>
 
         {{if .CanSuperReview}}
         <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/super-review" style="margin:0">
@@ -328,28 +352,45 @@
       </div>
 
       <div class="sc-action-group">
+        {{if .CIAwaitingApproval}}
+        <a class="button secondary" href="{{.PRURL}}/checks" target="_blank" rel="noopener noreferrer" title="Approve waiting GitHub Actions workflows on this PR">Approve CI on GitHub ↗</a>
+        {{end}}
         {{if eq .Verdict "ready"}}
-        <a class="button {{if .Stale}}secondary{{else}}merge-primary{{end}}" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer"{{if .Stale}} title="New commits pushed after last review — review on GitHub before merging"{{else}} title="Open PR #{{.Number}} on GitHub to merge under your GitHub identity"{{end}}>Merge on GitHub ↗</a>
+        <a class="button {{if or .Stale .GitHubBlocked .CIFailed}}secondary{{else}}merge-primary{{end}}" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer"{{if .Stale}} title="New commits pushed after last review — review on GitHub before merging"{{else if .GitHubBlocked}} title="Blocked on GitHub (conflicts or pending CI) — open on GitHub to resolve or approve workflows"{{else if .CIFailed}} title="CI completed with failures — inspect checks on GitHub before merging"{{else}} title="Open PR #{{.Number}} on GitHub to merge under your GitHub identity"{{end}}>{{if .GitHubBlocked}}Open on GitHub ↗{{else if .CIFailed}}Review CI &amp; Merge ↗{{else}}Merge on GitHub ↗{{end}}</a>
         {{end}}
 
-        <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/close" style="margin:0" onsubmit="return confirm('Close {{.WorkspaceName}} #{{.Number}} without merging?');">
+        <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/close" style="margin:0" data-confirm="Close {{.WorkspaceName}} #{{.Number}} without merging?">
           <input type="hidden" name="csrf" value="{{$.CSRF}}">
           <input type="hidden" name="from" value="{{$.BasePath}}">
           <button class="close-danger">Close</button>
         </form>
       </div>
     </div>
-
-    <div class="sc-rework-tray" id="rework-{{.WorkspaceID}}-{{.Number}}" hidden>
-      <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/rework">
-        <input type="hidden" name="csrf" value="{{$.CSRF}}">
-        <input type="hidden" name="from" value="{{$.BasePath}}">
-        <input type="text" name="note" placeholder="Optional note for the author…">
-        <button>Post to PR</button>
-        <button type="button" class="secondary" onclick="var t=document.getElementById('rework-{{.WorkspaceID}}-{{.Number}}');t.setAttribute('hidden','');var b=document.querySelector('[aria-controls=rework-{{.WorkspaceID}}-{{.Number}}]');if(b)b.setAttribute('aria-expanded','false');">Cancel</button>
-      </form>
-    </div>
   </footer>
 </article>
 {{end}}
+
+<dialog id="rework-dialog" class="mr-modal" aria-labelledby="rework-dialog-title">
+  <form method="post" action="">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="from" value="{{.BasePath}}">
+    <header class="mr-modal-head">
+      <h2 id="rework-dialog-title" data-rework-title>Request Re-Work</h2>
+      <p data-rework-sub></p>
+    </header>
+    <div class="mr-modal-body">
+      <p class="hint">Give Autobot a brief instruction on what should be reworked. Autobot will combine your instruction with its review findings and post a clear, actionable re-work comment directly on the GitHub PR under its own name.</p>
+      <div class="mr-modal-presets" aria-label="Quick instructions">
+        <button type="button" data-rework-preset="Fix the nits.">Fix the nits</button>
+        <button type="button" data-rework-preset="Address the simplify items.">Address simplify items</button>
+        <button type="button" data-rework-preset="Address all should-fix items.">Fix should-fix items</button>
+      </div>
+      <textarea name="note" required placeholder="e.g. Fix the nits and add a unit test for the empty-batch case…"></textarea>
+    </div>
+    <footer class="mr-modal-foot">
+      <button type="button" class="secondary" data-rework-cancel>Cancel</button>
+      <button type="submit">Send to Autobot</button>
+    </footer>
+  </form>
+</dialog>
 {{end}}

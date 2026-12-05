@@ -14,9 +14,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/eidonix-ai/autobot/internal/agent"
 	"github.com/eidonix-ai/autobot/internal/discord"
+	"github.com/eidonix-ai/autobot/internal/github"
 	"github.com/eidonix-ai/autobot/internal/store"
 	"github.com/eidonix-ai/autobot/internal/workflow"
 )
@@ -51,6 +54,160 @@ type filterChip struct {
 	Tone   string
 	Active bool
 	URL    string
+}
+
+// gatePill is one GitHub mergeability or CI status badge shown on a PR scorecard.
+type gatePill struct {
+	Label string
+	Tone  string // "ok", "warn", "bad", "muted"
+}
+
+type prGateEntry struct {
+	gate *github.PRGate
+	at   time.Time
+}
+
+type prGateCache struct {
+	mu      sync.Mutex
+	entries map[string]prGateEntry
+}
+
+const prGateTTL = 2 * time.Minute
+
+func (c *prGateCache) get(key string) (*github.PRGate, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return nil, false
+	}
+	e, ok := c.entries[key]
+	if !ok || time.Since(e.at) > prGateTTL {
+		return nil, false
+	}
+	return e.gate, true
+}
+
+func (c *prGateCache) set(key string, g *github.PRGate) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = map[string]prGateEntry{}
+	}
+	c.entries[key] = prGateEntry{gate: g, at: time.Now()}
+}
+
+func evaluatePRGate(g *github.PRGate) (blocked, awaitingCI, ciFailed bool, pills []gatePill) {
+	if g == nil {
+		return false, false, false, nil
+	}
+	hasConflict := g.MergeableState == "dirty" || (g.Mergeable != nil && !*g.Mergeable && g.MergeableState != "blocked" && g.MergeableState != "unstable")
+	if hasConflict {
+		blocked = true
+		pills = append(pills, gatePill{Label: "✗ Merge conflicts", Tone: "bad"})
+	} else if g.MergeableState == "clean" || (g.Mergeable != nil && *g.Mergeable) {
+		pills = append(pills, gatePill{Label: "✓ Clean merge", Tone: "ok"})
+	}
+	switch g.CIState {
+	case "passed":
+		pills = append(pills, gatePill{Label: "✓ CI Done", Tone: "ok"})
+	case "failed":
+		// CI completed with failures: keep visible in Ready to Merge (unless conflicted) so broken/flaky
+		// CI is elevated clearly in the status row rather than silently buried.
+		ciFailed = true
+		lbl := "✗ CI Failed"
+		if g.FailedRuns > 1 {
+			lbl = fmt.Sprintf("✗ %d CI checks failed", g.FailedRuns)
+		}
+		pills = append(pills, gatePill{Label: lbl, Tone: "bad"})
+	case "awaiting_approval":
+		blocked = true
+		awaitingCI = true
+		lbl := "✗ CI awaiting approval"
+		if g.AwaitingApproval > 1 {
+			lbl = fmt.Sprintf("✗ %d workflows awaiting approval", g.AwaitingApproval)
+		}
+		pills = append(pills, gatePill{Label: lbl, Tone: "warn"})
+	case "pending":
+		blocked = true
+		lbl := "✗ CI Running"
+		if g.PendingRuns > 1 {
+			lbl = fmt.Sprintf("✗ %d CI workflows running", g.PendingRuns)
+		}
+		pills = append(pills, gatePill{Label: lbl, Tone: "warn"})
+	case "none":
+		if g.MergeableState == "unstable" {
+			ciFailed = true
+			pills = append(pills, gatePill{Label: "✗ CI Failed", Tone: "bad"})
+		} else if g.MergeableState == "blocked" {
+			blocked = true
+			pills = append(pills, gatePill{Label: "✗ Blocked by branch checks", Tone: "warn"})
+		} else {
+			pills = append(pills, gatePill{Label: "CI: none", Tone: "muted"})
+		}
+	}
+	return blocked, awaitingCI, ciFailed, pills
+}
+
+// fetchPRGates checks live GitHub CI & merge-conflict status concurrently for a small set of
+// candidate Ready-to-Merge PRs, backed by a 2-minute in-memory cache so filter clicks stay instant.
+func (s *Server) fetchPRGates(ctx context.Context, wsByID map[int64]*store.Workspace, items []store.MergeReadyItem) map[string]*github.PRGate {
+	out := make(map[string]*github.PRGate, len(items))
+	type job struct {
+		key   string
+		ws    *store.Workspace
+		token string
+		num   int
+		sha   string
+	}
+	tokCache := map[int64]string{}
+	var jobs []job
+	for _, it := range items {
+		ws := wsByID[it.WorkspaceID]
+		if ws == nil {
+			continue
+		}
+		key := fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)
+		if g, ok := s.mergeGates.get(key); ok {
+			out[key] = g
+			continue
+		}
+		tok, ok := tokCache[ws.ID]
+		if !ok {
+			tok, _ = s.token(ws)
+			tokCache[ws.ID] = tok
+		}
+		jobs = append(jobs, job{key: key, ws: ws, token: tok, num: it.Number, sha: it.HeadSHA})
+	}
+	if len(jobs) == 0 {
+		return out
+	}
+	gctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var mu sync.Mutex
+	sem := make(chan struct{}, 6)
+	var wg sync.WaitGroup
+	for _, j := range jobs {
+		wg.Add(1)
+		go func(j job) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-gctx.Done():
+				return
+			}
+			g, err := s.gh.PRMergeGate(gctx, j.token, j.ws.Name, j.num, j.sha)
+			if err != nil || g == nil {
+				return
+			}
+			s.mergeGates.set(j.key, g)
+			mu.Lock()
+			out[j.key] = g
+			mu.Unlock()
+		}(j)
+	}
+	wg.Wait()
+	return out
 }
 
 // mergeCard is one pull request scorecard on the Merge Ready dashboard (and feeds low-noise Discord alerts).
@@ -102,6 +259,10 @@ type mergeCard struct {
 	AlreadySuper        bool
 	CanSendToTest       bool
 	TestHardwareHint    string
+	GitHubBlocked       bool
+	CIAwaitingApproval  bool
+	CIFailed            bool
+	GitHubGatePills     []gatePill
 	PurposePlain        string // 2-line plain-English purpose of the PR
 	AssessmentLine      string // e.g. "gemini-4-neon reviewed, ready to merge"
 	HasTests            bool
@@ -1065,7 +1226,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 	filterWS := strings.TrimSpace(q.Get("ws"))
 	filterLabel := strings.TrimSpace(q.Get("label"))
 	show := strings.TrimSpace(q.Get("show"))
-	if show != "all" && show != "changes" && show != "stale" {
+	if show != "all" && show != "changes" && show != "stale" && show != "blocked" && show != "awaiting_ci" {
 		show = "ready"
 	}
 
@@ -1100,10 +1261,28 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		return
 	}
 
-	matchesStatus := func(verdict string, stale bool, mode string) bool {
+	// Fetch live GitHub CI + merge-conflict status (2-min TTL cache, concurrent) ONLY for fresh
+	// Autobot-Ready PRs so we never waste maintainer clicks on PRs with conflicts or unrun/failed CI.
+	var readyCandidates []store.MergeReadyItem
+	for _, it := range rawItems {
+		if wsByID[it.WorkspaceID] == nil {
+			continue
+		}
+		verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
+		if verdict == "ready" && !prIsStale(it.HeadSHA, it.ReviewedSHA) {
+			readyCandidates = append(readyCandidates, it)
+		}
+	}
+	gatesByKey := s.fetchPRGates(r.Context(), wsByID, readyCandidates)
+
+	matchesStatus := func(verdict string, stale, ghBlocked, awaitingCI bool, mode string) bool {
 		switch mode {
 		case "ready":
-			return verdict == "ready" && !stale
+			return verdict == "ready" && !stale && !ghBlocked
+		case "awaiting_ci":
+			return verdict == "ready" && !stale && awaitingCI
+		case "blocked":
+			return verdict == "ready" && !stale && ghBlocked && !awaitingCI
 		case "stale":
 			return verdict == "ready" && stale
 		case "changes":
@@ -1126,10 +1305,17 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 
 	// Phase 1: compute tab counts, repo counts, and tag facets from the lightweight batch rows
 	// (zero scratchpad reads, zero Goldmark rendering on filtered-out PRs).
-	var freshReadyCount, staleReadyCount, changesCount, allCount int
+	var freshReadyCount, awaitingCICount, blockedCount, staleReadyCount, changesCount, allCount int
 	repoCounts := map[string]int{}
 	labelCounts := map[string]int{}
-	var matched []store.MergeReadyItem
+	type matchedItem struct {
+		it         store.MergeReadyItem
+		blocked    bool
+		awaitingCI bool
+		ciFailed   bool
+		pills      []gatePill
+	}
+	var matched []matchedItem
 
 	for _, it := range rawItems {
 		ws := wsByID[it.WorkspaceID]
@@ -1138,8 +1324,10 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		}
 		verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
 		stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
+		gateKey := fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)
+		ghBlocked, awaitingCI, ciFailed, ghPills := evaluatePRGate(gatesByKey[gateKey])
 
-		if matchesStatus(verdict, stale, show) && hasLabel(it.Labels, filterLabel) {
+		if matchesStatus(verdict, stale, ghBlocked, awaitingCI, show) && hasLabel(it.Labels, filterLabel) {
 			repoCounts[it.WorkspaceName]++
 		}
 		if filterWS != "" && !strings.EqualFold(it.WorkspaceName, filterWS) {
@@ -1147,15 +1335,19 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		}
 		if hasLabel(it.Labels, filterLabel) {
 			allCount++
-			if verdict == "ready" && !stale {
+			if verdict == "ready" && !stale && !ghBlocked {
 				freshReadyCount++
+			} else if verdict == "ready" && !stale && awaitingCI {
+				awaitingCICount++
+			} else if verdict == "ready" && !stale && ghBlocked {
+				blockedCount++
 			} else if verdict == "ready" && stale {
 				staleReadyCount++
 			} else if verdict == "changes_requested" {
 				changesCount++
 			}
 		}
-		if !matchesStatus(verdict, stale, show) {
+		if !matchesStatus(verdict, stale, ghBlocked, awaitingCI, show) {
 			continue
 		}
 		for _, l := range it.Labels {
@@ -1164,16 +1356,21 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		if !hasLabel(it.Labels, filterLabel) {
 			continue
 		}
-		matched = append(matched, it)
+		matched = append(matched, matchedItem{it: it, blocked: ghBlocked, awaitingCI: awaitingCI, ciFailed: ciFailed, pills: ghPills})
 	}
 
 	// Phase 2: enrich & render Markdown ONLY for the PRs actually displayed on this page.
 	cards := make([]mergeCard, 0, len(matched))
 	for i := range matched {
-		it := matched[i]
+		m := matched[i]
+		it := m.it
 		ws := wsByID[it.WorkspaceID]
 		_ = s.st.EnrichMergeReadyItem(&it)
 		card := s.buildMergeCard(ws, it, superByWS[ws.ID], testByWS[ws.ID])
+		card.GitHubBlocked = m.blocked
+		card.CIAwaitingApproval = m.awaitingCI
+		card.CIFailed = m.ciFailed
+		card.GitHubGatePills = m.pills
 		if single == nil {
 			nextWS := card.WorkspaceName
 			if strings.EqualFold(filterWS, card.WorkspaceName) {
@@ -1332,10 +1529,14 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		"Show":            show,
 		"Cards":           cards,
 		"FreshReadyCount": freshReadyCount,
+		"AwaitingCICount": awaitingCICount,
+		"BlockedCount":    blockedCount,
 		"StaleReadyCount": staleReadyCount,
 		"ChangesCount":    changesCount,
 		"AllCount":        allCount,
 		"ReadyTabURL":     mergeFilterURL(basePath, "ready", filterWS, filterLabel),
+		"AwaitingCITabURL": mergeFilterURL(basePath, "awaiting_ci", filterWS, filterLabel),
+		"BlockedTabURL":   mergeFilterURL(basePath, "blocked", filterWS, filterLabel),
 		"StaleTabURL":     mergeFilterURL(basePath, "stale", filterWS, filterLabel),
 		"ChangesTabURL":   mergeFilterURL(basePath, "changes", filterWS, filterLabel),
 		"AllTabURL":       mergeFilterURL(basePath, "all", filterWS, filterLabel),
@@ -1445,7 +1646,128 @@ func (s *Server) closePR(w http.ResponseWriter, r *http.Request) {
 	redirectWith("notice", fmt.Sprintf("Closed %s #%d.", ws.Name, num))
 }
 
-// requestReworkPR posts a maintainer rework request comment on the GitHub pull request.
+var thinkTagRE = regexp.MustCompile(`(?is)<think>.*?</think>`)
+
+// workspaceReworkModel picks the best available text model on ws for drafting a rework PR comment
+// (workflow default agent -> workflow super agent -> first available workspace text model).
+func (s *Server) workspaceReworkModel(ws *store.Workspace) (workflow.ModelRef, error) {
+	if _, g, err := s.loadWorkflow(ws, workflow.PR); err == nil {
+		if g.Defaults.Agent.Set() {
+			return g.Defaults.Agent, nil
+		}
+		if g.Defaults.Super.Set() {
+			return g.Defaults.Super, nil
+		}
+	}
+	avail, err := s.st.AvailableModels(ws.ID)
+	if err != nil {
+		return workflow.ModelRef{}, err
+	}
+	for _, m := range avail {
+		if m.Text && m.Model != "" {
+			return workflow.ModelRef{Provider: m.ProviderID, Model: m.Model}, nil
+		}
+	}
+	return workflow.ModelRef{}, errors.New("no text LLM model is configured on this workspace to draft the re-work comment")
+}
+
+// draftReworkComment asks Autobot's LLM to translate a maintainer's short instruction (e.g.
+// "Fix the nits") together with the PR's review report into a clear, concrete, actionable GitHub
+// PR comment written under Autobot's own name.
+func (s *Server) draftReworkComment(ctx context.Context, ws *store.Workspace, it *store.MergeReadyItem, directive string) (string, string, error) {
+	ref, err := s.workspaceReworkModel(ws)
+	if err != nil {
+		return "", "", err
+	}
+	var ctxBuf strings.Builder
+	fmt.Fprintf(&ctxBuf, "Repository: %s\nPull Request: #%d — %s\nAuthor: %s\n", ws.Name, it.Number, it.Title, it.Author)
+	if it.HeadSHA != "" {
+		short := it.HeadSHA
+		if len(short) > 7 {
+			short = short[:7]
+		}
+		fmt.Fprintf(&ctxBuf, "Head SHA: %s\n", short)
+	}
+	if len(it.Files) > 0 {
+		ctxBuf.WriteString("\nTouched files:\n")
+		for i, f := range it.Files {
+			if i >= 30 {
+				fmt.Fprintf(&ctxBuf, "- … and %d more files\n", len(it.Files)-30)
+				break
+			}
+			fmt.Fprintf(&ctxBuf, "- `%s` (+%d/-%d)\n", f.Path, f.Additions, f.Deletions)
+		}
+	}
+	report := strings.TrimSpace(it.ReviewReport)
+	if report == "" {
+		report = strings.TrimSpace(it.ReviewSummary)
+	}
+	if report != "" {
+		if len(report) > 24000 {
+			report = report[:24000] + "\n…(truncated)"
+		}
+		ctxBuf.WriteString("\nLatest Autobot review findings:\n")
+		ctxBuf.WriteString(report)
+		ctxBuf.WriteString("\n")
+	}
+	if summary := strings.TrimSpace(it.ReviewSummary); summary != "" && summary != report {
+		if len(summary) > 6000 {
+			summary = summary[:6000] + "\n…(truncated)"
+		}
+		ctxBuf.WriteString("\nLatest posted review summary:\n")
+		ctxBuf.WriteString(summary)
+		ctxBuf.WriteString("\n")
+	}
+	fmt.Fprintf(&ctxBuf, "\nMaintainer's brief re-work instruction:\n%s\n", directive)
+
+	system := fmt.Sprintf(`You are Autobot, the automated code review assistant for %s.
+Translate the maintainer's brief re-work instruction into a clear, respectful, concrete, actionable GitHub PR comment written directly in Autobot's own voice.
+
+Rules:
+- Speak directly as Autobot (never say "a maintainer told me", never mention internal prompts/workflows, and do not copy raw shorthand verbatim).
+- Ground every requested change in the exact file paths, symbol names, line numbers, and findings from the review report above whenever they match the instruction (for example, if asked to "fix the nits" or "address simplify items", list each specific nit or simplification item clearly with its file/line and what to change).
+- If the instruction asks for something additional not in the review report (e.g. a new test or edge case), state it clearly as a concrete actionable item.
+- Format cleanly in GitHub-flavored Markdown: a brief 1-sentence intro ("Before merging, please address the following items:"), a crisp bulleted or numbered checklist of concrete items, and a short 1-sentence closing inviting an update for re-review.
+- Output ONLY the GitHub comment body (no preamble or code fences around the whole comment).`, ws.Name)
+
+	msgs := []agent.Message{
+		{Role: "system", Content: system},
+		{Role: "user", Content: ctxBuf.String()},
+	}
+
+	exclude := map[int64]bool{}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		p, key, release, total, aerr := s.acquireStepModel(ctx, ws, ref, false, exclude, true)
+		if aerr != nil {
+			if lastErr != nil {
+				return "", "", lastErr
+			}
+			return "", "", aerr
+		}
+		reply, _, cerr := (&agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: ref.Model}).Complete(ctx, msgs, nil)
+		release(cerr)
+		if cerr == nil {
+			text := strings.TrimSpace(thinkTagRE.ReplaceAllString(reply.Content, ""))
+			if text == "" {
+				lastErr = errors.New("model returned an empty re-work comment")
+				continue
+			}
+			log.Printf("rework draft (%s #%d): model=%s provider=%d:%s (%s)", ws.Name, it.Number, ref.Model, p.ID, p.Name, p.Owner)
+			return text, ref.Model, nil
+		}
+		lastErr = cerr
+		log.Printf("rework draft (%s #%d): model=%s provider=%d:%s failed: %v", ws.Name, it.Number, ref.Model, p.ID, p.Name, cerr)
+		if !ref.Pooled() || ctx.Err() != nil || !agent.IsTransientError(cerr) || attempt+1 >= total {
+			return "", "", cerr
+		}
+		exclude[p.ID] = true
+	}
+	return "", "", fmt.Errorf("could not draft re-work comment: %w", lastErr)
+}
+
+// requestReworkPR translates a maintainer's brief re-work instruction via Autobot's LLM into a
+// concrete, actionable GitHub PR comment grounded in the review findings and posts it as Autobot.
 func (s *Server) requestReworkPR(w http.ResponseWriter, r *http.Request) {
 	ws, ok := s.openWorkspace(w, r)
 	if !ok {
@@ -1473,20 +1795,30 @@ func (s *Server) requestReworkPR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	note := strings.TrimSpace(r.PostForm.Get("note"))
-	body := fmt.Sprintf("**Re-work requested** by **%s** via Autobot.\n\n", me(r).Name())
-	if note != "" {
-		body += note
-	} else {
-		body += "Please address the open review items and push an update for re-review."
+	if note == "" {
+		redirectWith("error", "Enter a brief instruction telling Autobot what needs re-work (e.g. \"Fix the nits\").")
+		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	it, err := s.st.MergeReadyPR(ws.ID, num)
+	if err != nil {
+		redirectWith("error", fmt.Sprintf("Could not load PR #%d context: %v", num, err))
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 75*time.Second)
 	defer cancel()
+	body, modelUsed, err := s.draftReworkComment(ctx, ws, it, note)
+	if err != nil {
+		redirectWith("error", fmt.Sprintf("Autobot could not draft the re-work comment for #%d: %v", num, err))
+		return
+	}
 	if _, _, err := s.gh.Comment(ctx, token, ws.Name, num, body); err != nil {
 		redirectWith("error", fmt.Sprintf("Could not post rework request on #%d: %v", num, err))
 		return
 	}
-	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("requested re-work on pull request #%d", num))
-	redirectWith("notice", fmt.Sprintf("Posted re-work request on %s #%d.", ws.Name, num))
+	_ = s.st.SetCaseValue(it.CaseUUID, "rework_request", body, "rework")
+	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("requested re-work on pull request #%d (Autobot drafted via %s)", num, modelUsed))
+	redirectWith("notice", fmt.Sprintf("Autobot drafted and posted the re-work request on %s #%d.", ws.Name, num))
 }
 
 // sendPRToTesting kicks off the workspace's Test Engineer (or test) workflow step on a PR,

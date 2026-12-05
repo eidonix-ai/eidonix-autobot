@@ -250,6 +250,76 @@ func (c *Client) CIState(ctx context.Context, token, name, sha string) (string, 
 	return state, nil
 }
 
+// PRGate holds live GitHub mergeability & CI status for a pull request's head commit.
+type PRGate struct {
+	Mergeable        *bool
+	MergeableState   string // "clean", "dirty", "blocked", "unstable", "behind", "unknown"
+	CIState          string // "passed", "failed", "pending", "awaiting_approval", "none"
+	AwaitingApproval int    // count of GitHub Actions workflow runs awaiting maintainer approval
+	PendingRuns      int    // count of queued / in_progress workflow runs
+	FailedRuns       int    // count of failed workflow runs
+}
+
+// PRMergeGate checks GitHub for merge conflicts, check-runs, and Actions workflow runs (including
+// fork PR workflows awaiting maintainer approval) on pull request number at headSHA.
+func (c *Client) PRMergeGate(ctx context.Context, token, name string, number int, headSHA string) (*PRGate, error) {
+	pr, err := c.PullRequest(ctx, token, name, number)
+	if err != nil {
+		return nil, err
+	}
+	sha := headSHA
+	if sha == "" {
+		sha = pr.HeadSHA
+	}
+	g := &PRGate{
+		Mergeable:      pr.Mergeable,
+		MergeableState: strings.ToLower(strings.TrimSpace(pr.MergeableState)),
+		CIState:        "none",
+	}
+	if sha != "" && refRE.MatchString(sha) {
+		if ci, err := c.CIState(ctx, token, name, sha); err == nil && ci != "" {
+			g.CIState = ci
+		}
+		// Check Actions workflow runs for fork-PR "action_required" (awaiting approval) or running/failed workflows.
+		var ar struct {
+			WorkflowRuns []struct {
+				Status     string `json:"status"`
+				Conclusion string `json:"conclusion"`
+			} `json:"workflow_runs"`
+		}
+		if _, err := c.fetch(ctx, token, fmt.Sprintf("/repos/%s/actions/runs?head_sha=%s&per_page=30", name, sha), &ar, true); err == nil {
+			for _, run := range ar.WorkflowRuns {
+				switch run.Status {
+				case "action_required":
+					g.AwaitingApproval++
+				case "queued", "in_progress", "waiting", "pending", "requested":
+					g.PendingRuns++
+				case "completed":
+					switch run.Conclusion {
+					case "action_required":
+						g.AwaitingApproval++
+					case "failure", "timed_out", "startup_failure":
+						g.FailedRuns++
+					case "success":
+						if g.CIState == "none" {
+							g.CIState = "passed"
+						}
+					}
+				}
+			}
+			switch {
+			case g.FailedRuns > 0:
+				g.CIState = "failed"
+			case g.AwaitingApproval > 0 && g.CIState != "failed":
+				g.CIState = "awaiting_approval"
+			case g.PendingRuns > 0 && g.CIState != "failed":
+				g.CIState = "pending"
+			}
+		}
+	}
+	return g, nil
+}
+
 // Role is a user's role on a repository: admin, maintain, write, triage, read, or none for a user
 // with no access (or no such user).
 func (c *Client) Role(ctx context.Context, token, name, user string) (string, error) {

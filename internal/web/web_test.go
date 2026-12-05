@@ -124,6 +124,11 @@ func (fakeGitHub) ClosePullRequest(_ context.Context, _, _ string, _ int) error 
 	return nil
 }
 
+func (fakeGitHub) PRMergeGate(_ context.Context, _, _ string, _ int, _ string) (*github.PRGate, error) {
+	ok := true
+	return &github.PRGate{Mergeable: &ok, MergeableState: "clean", CIState: "passed"}, nil
+}
+
 func (fakeGitHub) RepoLabels(context.Context, string, string) ([]github.RepoLabel, error) {
 	return []github.RepoLabel{
 		{Name: "bug", Description: "Something is broken"},

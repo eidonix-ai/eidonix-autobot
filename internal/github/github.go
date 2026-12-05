@@ -375,7 +375,9 @@ type PullRequest struct {
 	HeadSHA     string
 	Base        string // the branch it merges into
 
-	Additions, Deletions int // changed lines
+	Additions, Deletions int    // changed lines
+	Mergeable            *bool  // nil while GitHub is still computing mergeability
+	MergeableState       string // "clean", "dirty" (conflicts), "blocked", "unstable", "behind", "unknown"
 }
 
 // PullRequest reads pull request number of owner/repo.
@@ -402,8 +404,10 @@ func (c *Client) PullRequest(ctx context.Context, token, name string, number int
 		Base struct {
 			Ref string `json:"ref"`
 		} `json:"base"`
-		Additions int `json:"additions"`
-		Deletions int `json:"deletions"`
+		Additions      int    `json:"additions"`
+		Deletions      int    `json:"deletions"`
+		Mergeable      *bool  `json:"mergeable"`
+		MergeableState string `json:"mergeable_state"`
 	}
 	if _, err := c.get(ctx, token, fmt.Sprintf("/repos/%s/pulls/%d", name, number), &pr); err != nil {
 		if errors.Is(err, ErrNoRepo) {
@@ -413,7 +417,7 @@ func (c *Client) PullRequest(ctx context.Context, token, name string, number int
 	}
 	return &PullRequest{Number: pr.Number, URL: pr.HTMLURL, Title: pr.Title, Body: pr.Body, Author: pr.User.Login,
 		Draft: pr.Draft, State: pr.State, Merged: pr.Merged || pr.MergedAt != nil, Association: pr.Association, Labels: names(pr.Labels), HeadSHA: pr.Head.SHA, Base: pr.Base.Ref,
-		Additions: pr.Additions, Deletions: pr.Deletions}, nil
+		Additions: pr.Additions, Deletions: pr.Deletions, Mergeable: pr.Mergeable, MergeableState: pr.MergeableState}, nil
 }
 
 func names(labels []struct {

@@ -63,6 +63,7 @@ type Server struct {
 	running      liveRuns      // the workflow runs and agent runs going on, to stop them (see stop.go)
 	slots        slots         // the runs that count against their workspace's limit (see queue.go)
 	pool         *providerPool // load-balancing & failover state across providers (see providerpool.go)
+	mergeGates   prGateCache   // 2-minute TTL cache of live GitHub CI & merge-conflict status per PR
 }
 
 // GitHub is what the web interface asks of GitHub. *github.Client is the real one; tests use a fake.
@@ -79,6 +80,7 @@ type GitHub interface {
 	CreatePullRequest(ctx context.Context, token, name, title, body, head, base string, draft bool) (int, string, error)
 	MergePullRequest(ctx context.Context, token, name string, number int, sha, method string) (string, error)
 	ClosePullRequest(ctx context.Context, token, name string, number int) error
+	PRMergeGate(ctx context.Context, token, name string, number int, headSHA string) (*github.PRGate, error)
 	RepoLabels(ctx context.Context, token, name string) ([]github.RepoLabel, error)
 	AddLabels(ctx context.Context, token, name string, number int, labels []string) error
 	RemoveLabel(ctx context.Context, token, name string, number int, label string) error

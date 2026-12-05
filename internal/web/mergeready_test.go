@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/eidonix-ai/autobot/internal/discord"
+	"github.com/eidonix-ai/autobot/internal/github"
 	"github.com/eidonix-ai/autobot/internal/store"
 	"github.com/eidonix-ai/autobot/internal/workflow"
 )
@@ -33,6 +34,7 @@ type recordingMergeGH struct {
 	mu     sync.Mutex
 	calls  []mergeCall
 	closed []int
+	gates  map[int]*github.PRGate
 }
 
 func (g *recordingMergeGH) MergePullRequest(_ context.Context, _, name string, number int, sha, method string) (string, error) {
@@ -50,6 +52,18 @@ func (g *recordingMergeGH) ClosePullRequest(_ context.Context, _, _ string, numb
 	g.closed = append(g.closed, number)
 	g.mu.Unlock()
 	return nil
+}
+
+func (g *recordingMergeGH) PRMergeGate(_ context.Context, _, _ string, number int, _ string) (*github.PRGate, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.gates != nil {
+		if gate, ok := g.gates[number]; ok {
+			return gate, nil
+		}
+	}
+	ok := true
+	return &github.PRGate{Mergeable: &ok, MergeableState: "clean", CIState: "passed"}, nil
 }
 
 func (g *recordingMergeGH) snapshot() []mergeCall {
@@ -368,6 +382,49 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 		superModel:  "gemini-4-neon",
 	})
 
+	// PR #15: Fresh Ready To Merge per Autobot, BUT blocked on GitHub by merge conflicts + 2 workflows awaiting approval!
+	conflict := false
+	gh.gates = map[int]*github.PRGate{
+		15: {
+			Mergeable:        &conflict,
+			MergeableState:   "dirty",
+			CIState:          "awaiting_approval",
+			AwaitingApproval: 2,
+		},
+	}
+	seedPRReview(t, e, ws, 15, prSeed{
+		title:       "Bound persisting L2 cache limit",
+		author:      "ray",
+		association: "CONTRIBUTOR",
+		headSHA:     "eeee111122223333444455556666777788889999",
+		reviewedSHA: "eeee111122223333444455556666777788889999",
+		labels:      []string{"priority:P2", "performance"},
+		summary:     "### Recommendation: Ready To Merge\n\n- **Blockers:** 0 | **Should Fix:** 0 | **Nits:** 0\n\nBounds L2 limit cleanly.\n",
+		risk:        "low",
+		finalModel:  "deepseek-4.1-flash-1017",
+		superModel:  "gemini-4-neon",
+	})
+
+	// Seed a fake OpenAI LLM provider so Request Re-Work tests full Autobot LLM drafting end-to-end.
+	var llmSeenPrompt string
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		llmSeenPrompt = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"Before merging, please address the following nit:\n\n- Rename `+"`align_fp8`"+` helper for clarity.\n\nPush an update once ready for re-review."}}]}`)
+	}))
+	t.Cleanup(llmSrv.Close)
+	prov, err := e.st.CreateProvider(store.ProviderEdit{Name: "LLM", Kind: store.KindOpenAI, Endpoint: llmSrv.URL + "/v1", Key: "k"}, derek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetProviderModels(prov.ID, []string{"deepseek-4.1-flash-1017", "gemini-4-neon"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.LendProvider(prov, []int64{ws.ID}, derek); err != nil {
+		t.Fatal(err)
+	}
+
 	c := e.signIn("derek")
 	code, body := c.get("/merge-ready")
 	if code != http.StatusOK {
@@ -379,13 +436,16 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 		"charter contributor; 3 merged PRs",
 		"Fixes misalignment in fp8_kv decode buffers on Blackwell.",
 		"deepseek-4.1-flash-1017 reviewed, ready to merge",
+		"✓ Clean merge",
+		"✓ CI Done",
 		"Low",
 		"P1",
 		"bug",
 		"area:kernels",
 		"helios",
 		"tests",
-		"2 files",
+		"2 files touched",
+		"sc-drawer-row",
 		"Blockers: 0",
 		"Should-fix: 0",
 		"Simplify: 2",
@@ -394,6 +454,8 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 		"All 14 FP8 unit tests passed on B200.",
 		"Frontier Review (gemini-4-neon)",
 		"Request Re-Work",
+		"/static/mergeready.js",
+		`id="rework-dialog"`,
 		"/w/o/r/cases/11/value-proposition",
 		"Walkthrough",
 		"<code>kv.cu:42</code>",
@@ -410,15 +472,29 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 	if strings.Contains(body, "&lt;details&gt;") || strings.Contains(body, "### Recommendation:") {
 		t.Errorf("GET /merge-ready leaked raw markdown or <details> tag")
 	}
-	// Stale PR #12 MUST NOT appear in default Ready to merge view!
+	// Stale PR #12 AND GitHub-blocked PR #15 MUST NOT appear in default Ready to merge view!
 	if strings.Contains(body, "Update Triton kernel launch") {
 		t.Errorf("default show=ready must exclude stale PR #12 with newer commits")
+	}
+	if strings.Contains(body, "Bound persisting L2 cache limit") {
+		t.Errorf("default show=ready must exclude GitHub-blocked PR #15 (conflicts / awaiting CI approval)")
 	}
 	if strings.Contains(body, "Experimental scheduler") {
 		t.Errorf("default show=ready should not include Changes Requested PR #13")
 	}
 	if strings.Contains(body, "WIP draft experiment") {
 		t.Errorf("/merge-ready should never include Draft PR #14")
+	}
+
+	// show=awaiting_ci displays PR #15 with exact conflict & CI approval reasons + Approve CI action!
+	_, blockedBody := c.get("/merge-ready?show=awaiting_ci")
+	for _, want := range []string{"Bound persisting L2 cache limit", "✗ Merge conflicts", "✗ 2 workflows awaiting approval", "Approve CI on GitHub", "Open on GitHub"} {
+		if !strings.Contains(blockedBody, want) {
+			t.Errorf("show=awaiting_ci missing %q", want)
+		}
+	}
+	if strings.Contains(blockedBody, "Fix FP8 KV cache alignment") {
+		t.Errorf("show=awaiting_ci should not include clean PR #11")
 	}
 
 	// Dedicated Value Proposition page renders cleanly as HTML.
@@ -458,17 +534,20 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 		t.Fatalf("POST super-review: status=%d loc=%q", code, loc)
 	}
 
-	// Request Re-Work posts a GitHub comment cleanly.
+	// Request Re-Work hits Autobot's LLM with the review report + short instruction and posts the drafted comment as Autobot!
 	fakeComments = nil
 	code, loc, _ = c.post("/w/o/r/merge-ready/11/rework", url.Values{
 		"csrf": {c.csrf()},
-		"note": {"Please add a Blackwell regression test."},
+		"note": {"Fix the nits"},
 		"from": {"/merge-ready"},
 	})
-	if code != http.StatusSeeOther || !strings.Contains(loc, "notice=Posted+re-work") {
+	if code != http.StatusSeeOther || !strings.Contains(loc, "notice=Autobot+drafted") {
 		t.Fatalf("POST rework: status=%d loc=%q", code, loc)
 	}
-	if len(fakeComments) != 1 || !strings.Contains(fakeComments[0], "Please add a Blackwell regression test.") {
+	if !strings.Contains(llmSeenPrompt, "Fix the nits") || !strings.Contains(llmSeenPrompt, "align_fp8") {
+		t.Fatalf("LLM prompt missing instruction or review nit context: %s", llmSeenPrompt)
+	}
+	if len(fakeComments) != 1 || !strings.Contains(fakeComments[0], "Rename `align_fp8` helper for clarity") {
 		t.Fatalf("unexpected rework comments: %+v", fakeComments)
 	}
 
