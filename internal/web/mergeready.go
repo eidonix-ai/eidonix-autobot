@@ -2791,19 +2791,19 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 
 	// Deduplicate by (head_sha | final_model | mode) while an active post exists so state transitions
 	// (e.g. Needs Rebase -> Needs CI -> Ready to Merge) update the card & thread title cleanly in place.
-	modeTag := "ready_ok_v12"
+	modeTag := "ready_ok_v13"
 	titlePrefix := "🟢 [Merge] "
 	switch {
 	case hasConflict:
-		modeTag = "needs_rebase_v12"
+		modeTag = "needs_rebase_v13"
 		titlePrefix = "🔴 [Rebase] "
 	case awaitingCI:
-		modeTag = "needs_ci_v12"
+		modeTag = "needs_ci_v13"
 		titlePrefix = "🟡 [Approve CI] "
 	case ciFailed:
-		modeTag = "ready_ci_fail_v12"
+		modeTag = "ready_ci_fail_v13"
 	case gate == nil:
-		modeTag = "ready_unknown_v12"
+		modeTag = "ready_unknown_v13"
 	}
 	dedupeKey := card.HeadSHA + "|" + card.FinalModel + "|" + modeTag
 	if dedupeKey == "||"+modeTag {
@@ -3220,11 +3220,11 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 		var sigParts []string
 		switch {
 		case card.HasConflicts:
-			sigParts = append(sigParts, "🔴 **Needs Rebase**")
+			sigParts = append(sigParts, "**Needs Rebase**")
 		case card.CIAwaitingApproval:
-			sigParts = append(sigParts, "🟡 **Needs CI approval**")
+			sigParts = append(sigParts, "**Needs CI approval**")
 		default:
-			sigParts = append(sigParts, "🟢 **Ready to Merge**")
+			sigParts = append(sigParts, "**Ready to Merge**")
 		}
 		if !card.CIAwaitingApproval && !card.HasConflicts {
 			if card.CIFailed {
@@ -3267,32 +3267,32 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 			case "risk-high":
 				riskDot = "🔴"
 			}
-			headerLines = append(headerLines, fmt.Sprintf("**Risk:** %s `%s`", riskDot, card.MergeRiskLabel))
+			headerLines = append(headerLines, fmt.Sprintf("%s **Merge Risk:** `%s`", riskDot, card.MergeRiskLabel))
 		}
-		if len(card.Touches) > 0 {
-			top := card.Touches
-			if len(top) > 5 {
-				top = top[:5]
+		// Single combined row of touched areas + GitHub tags (deduplicated, excluding triage:*).
+		var pills []string
+		seenPill := map[string]bool{}
+		addPill := func(raw string) {
+			v := strings.TrimSpace(raw)
+			low := strings.ToLower(v)
+			if v == "" || seenPill[low] || len(pills) >= 8 {
+				return
 			}
-			quoted := make([]string, 0, len(top))
-			for _, t := range top {
-				quoted = append(quoted, "`"+t+"`")
-			}
-			headerLines = append(headerLines, "**Touches:** "+strings.Join(quoted, " "))
+			seenPill[low] = true
+			pills = append(pills, "`"+v+"`")
 		}
-		var visibleTags []string
+		for _, t := range card.Touches {
+			addPill(t)
+		}
 		for _, l := range card.Labels {
 			low := strings.ToLower(strings.TrimSpace(l))
 			if low == "" || strings.HasPrefix(low, "triage:") {
 				continue
 			}
-			visibleTags = append(visibleTags, "`"+l+"`")
-			if len(visibleTags) >= 6 {
-				break
-			}
+			addPill(l)
 		}
-		if len(visibleTags) > 0 {
-			headerLines = append(headerLines, "**Tags:** "+strings.Join(visibleTags, " "))
+		if len(pills) > 0 {
+			headerLines = append(headerLines, strings.Join(pills, " "))
 		}
 	}
 
