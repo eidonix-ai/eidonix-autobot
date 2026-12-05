@@ -2678,19 +2678,19 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 
 	// Deduplicate by (head_sha | final_model | mode) while an active post exists so state transitions
 	// (e.g. Needs Rebase -> Needs CI -> Ready to Merge) update the card & thread title cleanly in place.
-	modeTag := "ready_ok"
-	titleDot := "🟢 "
+	modeTag := "ready_ok_v2"
+	titlePrefix := "🟢 [Merge] "
 	switch {
 	case hasConflict:
-		modeTag = "needs_rebase"
-		titleDot = "🔴 "
+		modeTag = "needs_rebase_v2"
+		titlePrefix = "🔴 [Rebase] "
 	case awaitingCI:
-		modeTag = "needs_ci"
-		titleDot = "🟡 "
+		modeTag = "needs_ci_v2"
+		titlePrefix = "🟡 [Approve CI] "
 	case ciFailed:
-		modeTag = "ready_ci_fail"
+		modeTag = "ready_ci_fail_v2"
 	case gate == nil:
-		modeTag = "ready_unknown"
+		modeTag = "ready_unknown_v2"
 	}
 	dedupeKey := card.HeadSHA + "|" + card.FinalModel + "|" + modeTag
 	if dedupeKey == "||"+modeTag {
@@ -2703,7 +2703,7 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 	tags := matchingMergeForumTags(ctx, b, forumID, ws.Name, "ready", card)
 	msg := s.mergeReadyDiscordMessage(ws, card, "")
 	msg.Tags = tags
-	title := titleDot + discordItemTitle(ws.Name, workflow.PR, card.Number, card.Title)
+	title := fmt.Sprintf("%s[%s] #%d: %s", titlePrefix, card.RepoShort, card.Number, strings.TrimSpace(card.Title))
 
 	if hasActivePost {
 		threadID, msgID, ok := strings.Cut(vals["merge_ready:forum_post"], ":")
