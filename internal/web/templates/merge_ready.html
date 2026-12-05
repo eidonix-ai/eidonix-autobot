@@ -356,14 +356,10 @@
         <a class="button secondary" href="{{.PRURL}}/checks" target="_blank" rel="noopener noreferrer" title="Approve waiting GitHub Actions workflows on this PR">Approve CI on GitHub ↗</a>
         {{end}}
         {{if eq .Verdict "ready"}}
-        <a class="button {{if or .Stale .GitHubBlocked .CIFailed}}secondary{{else}}merge-primary{{end}}" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer"{{if .Stale}} title="New commits pushed after last review — review on GitHub before merging"{{else if .GitHubBlocked}} title="Blocked on GitHub (conflicts or pending CI) — open on GitHub to resolve or approve workflows"{{else if .CIFailed}} title="CI completed with failures — inspect checks on GitHub before merging"{{else}} title="Open PR #{{.Number}} on GitHub to merge under your GitHub identity"{{end}}>{{if .GitHubBlocked}}Open on GitHub ↗{{else if .CIFailed}}Review CI &amp; Merge ↗{{else}}Merge on GitHub ↗{{end}}</a>
+        <a class="button {{if or .Stale .GitHubBlocked}}secondary{{else}}merge-primary{{end}}" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer"{{if .Stale}} title="New commits pushed after last review — review on GitHub before merging"{{else if .GitHubBlocked}} title="Blocked on GitHub (conflicts or pending CI) — open on GitHub to resolve or approve workflows"{{else}} title="Open PR #{{.Number}} on GitHub to merge under your GitHub identity"{{end}}>{{if .GitHubBlocked}}Open on GitHub ↗{{else}}Merge on GitHub ↗{{end}}</a>
+        {{else}}
+        <a class="button secondary" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">Open on GitHub ↗</a>
         {{end}}
-
-        <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/close" style="margin:0" data-confirm="Close {{.WorkspaceName}} #{{.Number}} without merging?">
-          <input type="hidden" name="csrf" value="{{$.CSRF}}">
-          <input type="hidden" name="from" value="{{$.BasePath}}">
-          <button class="close-danger">Close</button>
-        </form>
       </div>
     </div>
   </footer>
