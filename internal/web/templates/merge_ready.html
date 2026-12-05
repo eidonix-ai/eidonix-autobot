@@ -253,8 +253,8 @@
             {{end}}
             <div class="sc-links">
               {{if .ValuePropURL}}<a href="{{.ValuePropURL}}" target="_blank" rel="noopener noreferrer">Value Proposition ↗</a>{{end}}
-              <a href="{{.CaseURL}}">Case File</a>
-              {{if .RunURL}}<a href="{{.RunURL}}">Run #{{.LatestRunID}}</a>{{end}}
+              <a href="{{.CaseURL}}" target="_blank" rel="noopener noreferrer">Case File ↗</a>
+              {{if .RunURL}}<a href="{{.RunURL}}" target="_blank" rel="noopener noreferrer">Run #{{.LatestRunID}} ↗</a>{{end}}
             </div>
             {{if or .FullSummaryHTML .HasValueProp}}
             <div class="sc-drawer-stack">
@@ -287,7 +287,7 @@
                 Test results{{if gt .TestRunID 0}} (Run #{{.TestRunID}}){{end}}
               </summary>
               <div class="sc-drawer-body markdown">
-                {{if .TestRunURL}}<p><a href="{{.TestRunURL}}">Open full test run #{{.TestRunID}} →</a></p>{{end}}
+                {{if .TestRunURL}}<p><a href="{{.TestRunURL}}" target="_blank" rel="noopener noreferrer">Open full test run #{{.TestRunID}} ↗</a></p>{{end}}
                 {{if .TestHTML}}{{.TestHTML}}{{else}}<p class="muted">No detailed test summary recorded.</p>{{end}}
               </div>
             </details>

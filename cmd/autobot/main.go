@@ -144,7 +144,8 @@ func serve(args []string) error {
 	go ui.Poll(ctx)
 	go ui.RunDiscord(ctx)
 	go ui.Retain(ctx) // deletes run details that have outlived their keeping
-	go ui.Index(ctx)  // the local copy of each workspace's pull requests and issues
+	go ui.Index(ctx)          // the local copy of each workspace's pull requests and issues
+	go ui.WarmMergeGates(ctx) // pre-warms live GitHub CI & conflict status for instant /merge-ready clicks
 	ui.UseRepos(*db)  // a local copy of each workspace's repository, for the agents' code tools
 	go ui.SyncRepos(ctx)
 	done := make(chan error, 1)

@@ -79,32 +79,59 @@ type prGateEntry struct {
 }
 
 type prGateCache struct {
-	mu      sync.Mutex
-	entries map[string]prGateEntry
+	mu       sync.Mutex
+	entries  map[string]prGateEntry
+	inFlight map[string]bool
 }
 
-const prGateTTL = 2 * time.Minute
+const (
+	prGateFresh    = 3 * time.Minute  // serve immediately with no refresh
+	prGateMaxStale = 30 * time.Minute // serve stale immediately and refresh in background
+)
 
-func (c *prGateCache) get(key string) (*github.PRGate, bool) {
+func (c *prGateCache) lookup(key string) (gate *github.PRGate, found, needsRefresh bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
-		return nil, false
+		return nil, false, true
 	}
 	e, ok := c.entries[key]
-	if !ok || time.Since(e.at) > prGateTTL {
-		return nil, false
+	if !ok {
+		return nil, false, true
 	}
-	return e.gate, true
+	age := time.Since(e.at)
+	if age <= prGateFresh {
+		return e.gate, true, false
+	}
+	if age <= prGateMaxStale {
+		return e.gate, true, true
+	}
+	return nil, false, true
 }
 
-func (c *prGateCache) set(key string, g *github.PRGate) {
+func (c *prGateCache) claimRefresh(key string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.entries == nil {
-		c.entries = map[string]prGateEntry{}
+	if c.inFlight == nil {
+		c.inFlight = map[string]bool{}
 	}
-	c.entries[key] = prGateEntry{gate: g, at: time.Now()}
+	if c.inFlight[key] {
+		return false
+	}
+	c.inFlight[key] = true
+	return true
+}
+
+func (c *prGateCache) finishRefresh(key string, g *github.PRGate) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.inFlight, key)
+	if g != nil {
+		if c.entries == nil {
+			c.entries = map[string]prGateEntry{}
+		}
+		c.entries[key] = prGateEntry{gate: g, at: time.Now()}
+	}
 }
 
 func evaluatePRGate(g *github.PRGate, prURL string) (blocked, awaitingCI, ciFailed bool, ciURL string, pills []gatePill) {
@@ -168,8 +195,9 @@ func evaluatePRGate(g *github.PRGate, prURL string) (blocked, awaitingCI, ciFail
 	return blocked, awaitingCI, ciFailed, ciURL, pills
 }
 
-// fetchPRGates checks live GitHub CI & merge-conflict status concurrently for a small set of
-// candidate Ready-to-Merge PRs, backed by a 2-minute in-memory cache so filter clicks stay instant.
+// fetchPRGates returns live GitHub CI & merge-conflict status for candidate Ready-to-Merge PRs
+// using stale-while-revalidate caching: cached entries return in 0ms (refreshing asynchronously
+// in the background once past prGateFresh), while only cold misses fetch concurrently.
 func (s *Server) fetchPRGates(ctx context.Context, wsByID map[int64]*store.Workspace, items []store.MergeReadyItem) map[string]*github.PRGate {
 	out := make(map[string]*github.PRGate, len(items))
 	type job struct {
@@ -180,33 +208,70 @@ func (s *Server) fetchPRGates(ctx context.Context, wsByID map[int64]*store.Works
 		sha   string
 	}
 	tokCache := map[int64]string{}
-	var jobs []job
+	getTok := func(ws *store.Workspace) string {
+		if t, ok := tokCache[ws.ID]; ok {
+			return t
+		}
+		t, _ := s.token(ws)
+		tokCache[ws.ID] = t
+		return t
+	}
+	var coldJobs, bgJobs []job
 	for _, it := range items {
 		ws := wsByID[it.WorkspaceID]
 		if ws == nil {
 			continue
 		}
 		key := fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)
-		if g, ok := s.mergeGates.get(key); ok {
+		g, found, needsRefresh := s.mergeGates.lookup(key)
+		if found {
 			out[key] = g
+			if needsRefresh && s.mergeGates.claimRefresh(key) {
+				bgJobs = append(bgJobs, job{key: key, ws: ws, token: getTok(ws), num: it.Number, sha: it.HeadSHA})
+			}
 			continue
 		}
-		tok, ok := tokCache[ws.ID]
-		if !ok {
-			tok, _ = s.token(ws)
-			tokCache[ws.ID] = tok
+		if s.mergeGates.claimRefresh(key) {
+			coldJobs = append(coldJobs, job{key: key, ws: ws, token: getTok(ws), num: it.Number, sha: it.HeadSHA})
 		}
-		jobs = append(jobs, job{key: key, ws: ws, token: tok, num: it.Number, sha: it.HeadSHA})
 	}
-	if len(jobs) == 0 {
+	// Refresh stale entries strictly in the background so user clicks never wait on GitHub.
+	if len(bgJobs) > 0 {
+		go func(jobs []job) {
+			bctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			sem := make(chan struct{}, 6)
+			var wg sync.WaitGroup
+			for _, j := range jobs {
+				wg.Add(1)
+				go func(j job) {
+					defer wg.Done()
+					select {
+					case sem <- struct{}{}:
+						defer func() { <-sem }()
+					case <-bctx.Done():
+						s.mergeGates.finishRefresh(j.key, nil)
+						return
+					}
+					g, err := s.gh.PRMergeGate(bctx, j.token, j.ws.Name, j.num, j.sha)
+					if err != nil {
+						g = nil
+					}
+					s.mergeGates.finishRefresh(j.key, g)
+				}(j)
+			}
+			wg.Wait()
+		}(bgJobs)
+	}
+	if len(coldJobs) == 0 {
 		return out
 	}
-	gctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	gctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	var mu sync.Mutex
-	sem := make(chan struct{}, 6)
+	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
-	for _, j := range jobs {
+	for _, j := range coldJobs {
 		wg.Add(1)
 		go func(j job) {
 			defer wg.Done()
@@ -214,20 +279,70 @@ func (s *Server) fetchPRGates(ctx context.Context, wsByID map[int64]*store.Works
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-gctx.Done():
+				s.mergeGates.finishRefresh(j.key, nil)
 				return
 			}
 			g, err := s.gh.PRMergeGate(gctx, j.token, j.ws.Name, j.num, j.sha)
-			if err != nil || g == nil {
+			if err != nil {
+				s.mergeGates.finishRefresh(j.key, nil)
 				return
 			}
-			s.mergeGates.set(j.key, g)
-			mu.Lock()
-			out[j.key] = g
-			mu.Unlock()
+			s.mergeGates.finishRefresh(j.key, g)
+			if g != nil {
+				mu.Lock()
+				out[j.key] = g
+				mu.Unlock()
+			}
 		}(j)
 	}
 	wg.Wait()
 	return out
+}
+
+// WarmMergeGates pre-populates and periodically refreshes the in-memory GitHub CI & conflict gate
+// cache in the background so every click on /merge-ready is served straight from RAM + local SQLite.
+func (s *Server) WarmMergeGates(ctx context.Context) {
+	warm := func() {
+		defer survive("merge gate warmer", nil)
+		wss, err := s.st.AllWorkspaces()
+		if err != nil || len(wss) == 0 {
+			return
+		}
+		wsByID := map[int64]*store.Workspace{}
+		ids := make([]int64, 0, len(wss))
+		for i := range wss {
+			wsByID[wss[i].ID] = &wss[i]
+			ids = append(ids, wss[i].ID)
+		}
+		rawItems, err := s.st.MergeReadyPRs(ids)
+		if err != nil || len(rawItems) == 0 {
+			return
+		}
+		var ready []store.MergeReadyItem
+		for _, it := range rawItems {
+			verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
+			if verdict == "ready" && !prIsStale(it.HeadSHA, it.ReviewedSHA) {
+				ready = append(ready, it)
+			}
+		}
+		if len(ready) == 0 {
+			return
+		}
+		wctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+		s.fetchPRGates(wctx, wsByID, ready)
+	}
+	warm()
+	t := time.NewTicker(2 * time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			warm()
+		}
+	}
 }
 
 // mergeCard is one pull request scorecard on the Merge Ready dashboard (and feeds low-noise Discord alerts).
