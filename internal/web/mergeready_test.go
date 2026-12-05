@@ -923,7 +923,7 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 				strings.Contains(r.Raw, `"accent_color":16096779`) && // 0xf59e0b yellow
 				strings.Contains(r.Raw, "Approve CI on GitHub") &&
 				strings.Contains(r.Raw, "/w/o/r/merge-ready?show=awaiting_ci#pr-23") &&
-				strings.Contains(r.Raw, "https://github.com/o/r/actions/runs/9001") {
+				strings.Contains(r.Raw, "https://github.com/o/r/pull/23#partial-pull-merging") {
 				foundYellowCI = true
 			}
 		}

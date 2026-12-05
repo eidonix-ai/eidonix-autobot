@@ -213,12 +213,14 @@ func evaluatePRGate(g *github.PRGate, prURL string) (blocked, awaitingCI, ciFail
 	case "awaiting_approval":
 		blocked = true
 		awaitingCI = true
+		// GitHub's "Approve and run" banner for fork PR workflows lives in the PR's merge box,
+		// not the individual Actions run page.
+		ciURL = mergeURL
 		lbl := "✗ CI awaiting approval"
 		if g.AwaitingApproval > 1 {
 			lbl = fmt.Sprintf("✗ %d workflows awaiting approval", g.AwaitingApproval)
-			ciURL = checksURL
 		}
-		pills = append(pills, gatePill{Label: lbl, Tone: "warn", URL: ciURL})
+		pills = append(pills, gatePill{Label: lbl, Tone: "warn", URL: mergeURL})
 	case "pending":
 		blocked = true
 		lbl := "✗ CI Running"
@@ -2716,19 +2718,19 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 
 	// Deduplicate by (head_sha | final_model | mode) while an active post exists so state transitions
 	// (e.g. Needs Rebase -> Needs CI -> Ready to Merge) update the card & thread title cleanly in place.
-	modeTag := "ready_ok_v9"
+	modeTag := "ready_ok_v10"
 	titlePrefix := "🟢 [Merge] "
 	switch {
 	case hasConflict:
-		modeTag = "needs_rebase_v9"
+		modeTag = "needs_rebase_v10"
 		titlePrefix = "🔴 [Rebase] "
 	case awaitingCI:
-		modeTag = "needs_ci_v9"
+		modeTag = "needs_ci_v10"
 		titlePrefix = "🟡 [Approve CI] "
 	case ciFailed:
-		modeTag = "ready_ci_fail_v9"
+		modeTag = "ready_ci_fail_v10"
 	case gate == nil:
-		modeTag = "ready_unknown_v9"
+		modeTag = "ready_unknown_v10"
 	}
 	dedupeKey := card.HeadSHA + "|" + card.FinalModel + "|" + modeTag
 	if dedupeKey == "||"+modeTag {
@@ -3275,12 +3277,8 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 				"type": 2, "style": 5, "label": "View on GitHub", "url": card.PRURL + "#partial-pull-merging",
 			})
 		case card.CIAwaitingApproval:
-			ciLink := card.CIURL
-			if ciLink == "" {
-				ciLink = card.PRURL + "/checks"
-			}
 			actionButtons = append(actionButtons, map[string]any{
-				"type": 2, "style": 5, "label": "Approve CI on GitHub", "url": ciLink,
+				"type": 2, "style": 5, "label": "Approve CI on GitHub", "url": card.PRURL + "#partial-pull-merging",
 			})
 		default:
 			actionButtons = append(actionButtons, map[string]any{
