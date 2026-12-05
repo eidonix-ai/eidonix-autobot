@@ -1,0 +1,56 @@
+{{define "content"}}
+<p class="crumbs"><a href="/discord">Discord</a> /</p>
+<h1>{{.B.Name}}</h1>
+{{if not .IsOwner}}<p class="notice">This Discord bot belongs to {{.B.Owner}}. You can see it as an admin; only {{.B.Owner}} can change or lend it.</p>{{end}}
+
+<section class="panel">
+<h2>Connection</h2>
+{{if .BotName}}<p class="status"><span class="dot on"></span> Signed in to Discord as <strong>{{.BotName}}</strong></p>{{end}}
+{{with .BotErr}}<p class="error">{{.}}</p>{{end}}
+{{if not .IsOwner}}
+<ul class="plain">
+  <li>Public key: <code>{{.B.PublicKey}}</code></li>
+  <li>Token: {{if .B.HasToken}}set{{else}}not set{{end}}</li>
+</ul>
+{{else}}
+<form method="post" action="/discord/{{.B.ID}}" class="stack">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>Name <input name="name" value="{{or (.Form.Get "name") .B.Name}}" required autocomplete="off"></label>
+  <label>Bot token <input type="password" name="token" autocomplete="off" placeholder="A token is saved. Leave blank to keep it."></label>
+  <label>Application public key <input name="public_key" value="{{or (.Form.Get "public_key") .B.PublicKey}}" required autocomplete="off" spellcheck="false" class="code"></label>
+  <button>Save</button>
+</form>
+{{end}}
+<p class="spaced">Interactions endpoint URL, for the application's General Information page: <code>{{.Interactions}}</code></p>
+<p class="hint">Owned by {{.B.Owner}}; last changed {{ts .B.UpdatedAt}}. One Interactions endpoint URL handles button clicks for every workspace this bot is lent to. For @mention workflows, enable <strong>Message Content Intent</strong> on the Bot page. The token is encrypted and never shown again.</p>
+</section>
+
+<section class="panel">
+<h2>Workspaces it is lent to</h2>
+{{if .IsOwner}}
+<form method="post" action="/discord/{{.B.ID}}/lend" class="stack">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <fieldset>
+    <legend>Workspaces that may use this Discord bot</legend>
+    {{range .Workspaces}}<label class="check"><input type="checkbox" name="workspace" value="{{.ID}}"{{if index $.Loans .ID}} checked{{end}}> {{.Name}}{{if index $.Loans .ID}} <span class="muted">— <a href="{{.Path}}/settings#discord">channel settings</a></span>{{end}}</label>
+    {{else}}<p class="muted">You are not assigned to any workspace yet.</p>{{end}}
+  </fieldset>
+  <button>Save</button>
+</form>
+<p class="hint">Only you can lend it. Workspaces see the bot's channels and your name, never the token. Configure each workspace's Merge Queue channel and Maintainer role in that workspace's Settings.</p>
+{{else}}
+{{if .Loans}}<ul class="plain">{{range .Workspaces}}{{if index $.Loans .ID}}<li>{{.Name}}</li>{{end}}{{end}}</ul>{{else}}<p class="muted">Lent to no workspace.</p>{{end}}
+{{end}}
+</section>
+
+{{if .IsOwner}}
+<section class="panel danger">
+<h2>Delete this Discord bot</h2>
+<form method="post" action="/discord/{{.B.ID}}/delete" class="row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <button class="secondary">Delete {{.B.Name}}</button>
+  <span class="hint">Unlinks every workspace using this bot and deletes its saved token.</span>
+</form>
+</section>
+{{end}}
+{{end}}

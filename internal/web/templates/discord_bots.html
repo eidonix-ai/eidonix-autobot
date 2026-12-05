@@ -1,0 +1,47 @@
+{{define "content"}}
+<h1>Your Discord bots</h1>
+<p class="muted">Discord bots you own. Set a bot up once here and lend it to any workspaces you have access to.</p>
+{{if .Bots}}
+<div class="scroll">
+<table class="list">
+<thead><tr><th>Name</th><th>Workspaces</th><th>Token</th><th>Updated</th></tr></thead>
+<tbody>
+{{range .Bots}}
+<tr>
+  <td><a href="/discord/{{.ID}}">{{.Name}}</a></td>
+  <td>{{if .LoanCount}}{{.LoanCount}}{{else}}<span class="muted">none</span>{{end}}</td>
+  <td>{{if .HasToken}}set{{else}}<span class="muted">not set</span>{{end}}</td>
+  <td>{{ts .UpdatedAt}}</td>
+</tr>
+{{end}}
+</tbody>
+</table>
+</div>
+{{else}}
+<p class="muted">You have no Discord bots yet. Add the first one below.</p>
+{{end}}
+
+{{if .Others}}
+<section class="panel">
+<h2>Other users' Discord bots</h2>
+<div class="scroll"><table class="list">
+<thead><tr><th>Owner</th><th>Name</th><th>Workspaces</th></tr></thead>
+<tbody>{{range .Others}}<tr><td>{{.Owner}}</td><td><a href="/discord/{{.ID}}">{{.Name}}</a></td>
+<td>{{if .LoanCount}}{{.LoanCount}}{{else}}<span class="muted">none</span>{{end}}</td></tr>{{end}}</tbody>
+</table></div>
+<p class="hint">As an admin you can see these, but only their owners can change or lend them.</p>
+</section>
+{{end}}
+
+<section class="panel">
+<h2>Add a Discord bot</h2>
+<form method="post" action="/discord" class="stack">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>Name <input name="name" value="{{.Form.Get "name"}}" placeholder="Leave blank to use the bot's Discord username" autocomplete="off"></label>
+  <label>Bot token <input type="password" name="token" required autocomplete="off" placeholder="From the Discord Developer Portal → Bot"></label>
+  <label>Application public key <input name="public_key" value="{{.Form.Get "public_key"}}" required autocomplete="off" spellcheck="false" class="code" placeholder="64 hexadecimal characters from General Information"></label>
+  <button>Add Discord bot</button>
+</form>
+<p class="hint">After adding the bot, lend it to any of your workspaces and pick each workspace's channel in its Settings. The token is encrypted and never shown again, not even to admins.</p>
+</section>
+{{end}}

@@ -103,6 +103,11 @@ func serve(args []string) error {
 	if err := st.UseKey(key); err != nil {
 		return err
 	}
+	if n, err := st.MigrateLegacyDiscordBots(); err != nil {
+		log.Printf("migrating legacy Discord bots: %v", err)
+	} else if n > 0 {
+		log.Printf("migrated %d legacy workspace Discord bot(s) to shared Discord bots", n)
+	}
 	if err := st.StopOrphanRuns(); err != nil { // their goroutines died with the last process
 		return err
 	}

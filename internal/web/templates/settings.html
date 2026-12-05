@@ -90,8 +90,24 @@
 <h2>Discord</h2>
 {{with .DiscordError}}<p class="error">{{.}}</p>{{end}}
 {{with .DiscordNotice}}<p class="notice">{{.}}</p>{{end}}
+{{if .SharedBot}}
+<p class="status"><span class="dot {{if .BotName}}on{{else}}off{{end}}"></span> Using shared bot <a href="/discord/{{.SharedBot.ID}}"><strong>{{.SharedBot.Name}}</strong></a>{{if .BotName}} (signed in as <strong>{{.BotName}}</strong>){{end}} · owned by {{.SharedBot.Owner}} · <a href="/discord">Manage bots</a></p>
+{{else}}
 {{if .Bot}}{{with .BotName}}<p class="status"><span class="dot on"></span> The bot is signed in as <strong>{{.}}</strong></p>{{end}}{{end}}
-<form method="post" action="{{.WS.Path}}/settings/discord/bot" class="stack">
+{{if .MyDiscordBots}}
+<form method="post" action="{{.WS.Path}}/settings/discord/attach" class="row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <select name="bot_id" aria-label="Use one of your Discord bots">
+    <option value="">Choose one of your Discord bots…</option>
+    {{range .MyDiscordBots}}<option value="{{.ID}}">{{.Name}}</option>{{end}}
+  </select>
+  <button>Attach bot</button>
+  <a href="/discord" class="muted">Manage bots</a>
+</form>
+{{else}}
+<p class="hint">Tip: you can configure a bot once under <a href="/discord">Discord</a> and lend it to multiple workspaces, or enter a workspace-only bot below.</p>
+{{end}}
+<form method="post" action="{{.WS.Path}}/settings/discord/bot" class="stack spaced">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <div class="row">
     <label>Bot token <input type="password" name="token" autocomplete="off"{{if .Bot}} placeholder="A token is saved. Leave blank to keep it."{{else}} required{{end}}></label>
@@ -99,6 +115,7 @@
   </div>
   <div class="row"><button>{{if .Bot}}Save{{else}}Set up the bot{{end}}</button></div>
 </form>
+{{end}}
 <p>Interactions endpoint URL, for the application's General Information page: <code>{{.Interactions}}</code></p>
 <p class="hint">For the Discord @mention workflow, also enable <strong>Message Content Intent</strong> on the application's Bot page (Privileged Gateway Intents).</p>
 {{if .BotName}}
@@ -143,7 +160,7 @@
 {{if .Bot}}
 <form method="post" action="{{.WS.Path}}/settings/discord/bot" class="row spaced">
   <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="remove" value="on">
-  <button class="secondary">Remove the bot</button>
+  <button class="secondary">{{if .SharedBot}}Unlink bot from this workspace{{else}}Remove the bot{{end}}</button>
 </form>
 {{end}}
 </section>

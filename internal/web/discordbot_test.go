@@ -126,6 +126,96 @@ func TestDiscordBotSetup(t *testing.T) {
 	}
 }
 
+func TestSharedDiscordBotsAndLending(t *testing.T) {
+	fakeDiscord(t)
+
+	e := newEnv(t)
+	admin := e.user("derek", true)
+	member := e.user("luke", false)
+	ws1, err := e.st.CreateWorkspace("o/r1", admin, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := e.st.CreateWorkspace("o/r2", admin, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = e.st.SetMembers(ws1.ID, []int64{member.ID}, admin)
+	_ = e.st.SetMembers(ws2.ID, []int64{member.ID}, admin)
+
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	keyHex := hex.EncodeToString(pub)
+
+	// Any regular member can add a shared Discord bot on /discord and lend it to their workspaces.
+	m := e.signIn("luke")
+	code, loc, _ := m.post("/discord", url.Values{
+		"csrf": {m.csrf()}, "name": {""}, "token": {"good-token"}, "public_key": {keyHex},
+	})
+	if code != http.StatusSeeOther || loc != "/discord/1?saved=1" {
+		t.Fatalf("member creating shared Discord bot: status=%d loc=%q", code, loc)
+	}
+	if _, body := m.get("/discord/1"); !strings.Contains(body, "flare-autobot") || !strings.Contains(body, "/discord/interactions/bot/1") {
+		t.Fatalf("shared bot page missing bot name or canonical interactions URL: %s", body)
+	}
+
+	// Admin can see another user's shared bot read-only, but cannot edit or lend it.
+	a := e.signIn("derek")
+	if code, body := a.get("/discord"); code != http.StatusOK || !strings.Contains(body, "Other users' Discord bots") || !strings.Contains(body, "flare-autobot") {
+		t.Fatalf("admin should see member's bot read-only: %d %s", code, body)
+	}
+	if code, _, _ := a.post("/discord/1/lend", url.Values{"csrf": {a.csrf()}, "workspace": {"1"}}); code != http.StatusNotFound {
+		t.Fatalf("non-owner admin must not lend another user's bot: %d", code)
+	}
+
+	// Member lends the bot to both ws1 and ws2 in one save!
+	if code, _, _ := m.post("/discord/1/lend", url.Values{
+		"csrf": {m.csrf()}, "workspace": {"1", "2"},
+	}); code != http.StatusSeeOther {
+		t.Fatalf("lending bot to ws1+ws2: %d", code)
+	}
+	for _, path := range []string{"/w/o/r1/settings", "/w/o/r2/settings"} {
+		if code, body := m.get(path); code != http.StatusOK || !strings.Contains(body, "Using shared bot") || !strings.Contains(body, "flare-autobot") {
+			t.Fatalf("%s did not show shared bot: %d %s", path, code, body)
+		}
+	}
+
+	// Canonical /discord/interactions/bot/1 verifies signature and answers PING!
+	ping := `{"type":1}`
+	sig := hex.EncodeToString(ed25519.Sign(priv, []byte("200"+ping)))
+	req, _ := http.NewRequest("POST", e.srv.URL+"/discord/interactions/bot/1", bytes.NewReader([]byte(ping)))
+	req.Header.Set("X-Signature-Ed25519", sig)
+	req.Header.Set("X-Signature-Timestamp", "200")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /discord/interactions/bot/1 PING, got %d", resp.StatusCode)
+	}
+
+	// Legacy workspace bot migrates automatically into a shared bot on startup!
+	ws3, err := e.st.CreateWorkspace("o/legacy", admin, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub2, _, _ := ed25519.GenerateKey(nil)
+	if err := e.st.SetDiscordBot(ws3, "good-token", hex.EncodeToString(pub2), admin); err != nil {
+		t.Fatal(err)
+	}
+	n, err := e.st.MigrateLegacyDiscordBots()
+	if err != nil || n != 1 {
+		t.Fatalf("MigrateLegacyDiscordBots: n=%d err=%v", n, err)
+	}
+	sb, err := e.st.WorkspaceDiscordBotRecord(ws3.ID)
+	if err != nil || sb == nil || sb.OwnerID != admin.ID {
+		t.Fatalf("expected migrated shared bot owned by admin, got %+v (err=%v)", sb, err)
+	}
+	if tok, _, err := e.st.DiscordBot(ws3.ID); err != nil || tok != "good-token" {
+		t.Fatalf("migrated bot token unreadable: %q %v", tok, err)
+	}
+}
+
 func mustUserByName(t *testing.T, e *env, name string) *store.User {
 	t.Helper()
 	u, err := e.st.UserByUsername(name)

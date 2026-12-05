@@ -63,6 +63,7 @@ type discordGatewayStatus struct {
 
 type discordWorker struct {
 	token  string
+	wsIDs  []int64 // all live-Discord workspaces sharing this bot token (1 Gateway WebSocket per bot!)
 	cancel context.CancelFunc
 }
 
@@ -71,13 +72,13 @@ type cachedChannel struct {
 	at   time.Time
 }
 
-// discordHub manages one Gateway goroutine per workspace that has both a Discord bot configured
-// and its Discord workflow switched Live.
+// discordHub manages one Gateway goroutine per unique Discord bot token across all workspaces that
+// have a live Discord workflow, so lending one shared bot to N workspaces keeps 1 WebSocket.
 type discordHub struct {
 	mu       sync.Mutex
-	workers  map[int64]*discordWorker
+	workers  map[string]*discordWorker // keyed by bot token
 	status   map[int64]discordGatewayStatus
-	seen     map[string]time.Time // messageID -> seen time (dedup across reconnects)
+	seen     map[string]time.Time // "wsID:messageID" -> seen time (dedup across reconnects)
 	cooldown map[string]time.Time // "ws:node:channel" -> last trigger time
 	channels map[string]cachedChannel
 	poke     chan struct{}
@@ -85,7 +86,7 @@ type discordHub struct {
 
 func newDiscordHub() *discordHub {
 	return &discordHub{
-		workers:  map[int64]*discordWorker{},
+		workers:  map[string]*discordWorker{},
 		status:   map[int64]discordGatewayStatus{},
 		seen:     map[string]time.Time{},
 		cooldown: map[string]time.Time{},
@@ -214,7 +215,8 @@ func (s *Server) reconcileDiscord(ctx context.Context) {
 		log.Printf("discord gateway: %v", err)
 		return
 	}
-	want := map[int64]string{}
+	wantByTok := map[string][]int64{}
+	wantWS := map[int64]bool{}
 	for _, w := range live {
 		if w.Kind != workflow.Discord {
 			continue
@@ -224,60 +226,77 @@ func (s *Server) reconcileDiscord(ctx context.Context) {
 			s.discordHub.setStatus(w.WorkspaceID, discordGatewayStatus{Problem: "No Discord bot is configured in workspace Settings."})
 			continue
 		}
-		want[w.WorkspaceID] = tok
+		wantByTok[tok] = append(wantByTok[tok], w.WorkspaceID)
+		wantWS[w.WorkspaceID] = true
 	}
 
 	h := s.discordHub
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for wsID, w := range h.workers {
-		if tok, ok := want[wsID]; !ok || tok != w.token {
-			w.cancel()
-			delete(h.workers, wsID)
-			if !ok {
-				delete(h.status, wsID)
-			}
+	for wsID := range h.status {
+		if !wantWS[wsID] {
+			delete(h.status, wsID)
 		}
 	}
-	for wsID, tok := range want {
-		if _, running := h.workers[wsID]; running {
+	for tok, w := range h.workers {
+		if wsIDs, ok := wantByTok[tok]; !ok {
+			w.cancel()
+			delete(h.workers, tok)
+		} else {
+			w.wsIDs = wsIDs
+		}
+	}
+	for tok, wsIDs := range wantByTok {
+		if _, running := h.workers[tok]; running {
 			continue
 		}
 		wctx, cancel := context.WithCancel(ctx)
-		h.workers[wsID] = &discordWorker{token: tok, cancel: cancel}
-		go s.runWorkspaceGateway(wctx, wsID, tok)
+		h.workers[tok] = &discordWorker{token: tok, wsIDs: wsIDs, cancel: cancel}
+		go s.runTokenGateway(wctx, tok)
 	}
 }
 
-func (s *Server) runWorkspaceGateway(ctx context.Context, wsID int64, token string) {
-	defer survive(fmt.Sprintf("discord gateway for workspace %d", wsID), nil)
+func (s *Server) runTokenGateway(ctx context.Context, token string) {
+	defer survive("discord gateway", nil)
 	defer func() {
-		// Remove ourselves from active workers if we exit (e.g. fatal close 4014) so a future
-		// reconcile can retry automatically once the user fixes the Discord setting.
 		h := s.discordHub
 		h.mu.Lock()
-		if w, ok := h.workers[wsID]; ok && w.token == token {
-			delete(h.workers, wsID)
+		if w, ok := h.workers[token]; ok && w.token == token {
+			delete(h.workers, token)
 		}
 		h.mu.Unlock()
 	}()
+	activeWorkspaces := func() []int64 {
+		h := s.discordHub
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if w, ok := h.workers[token]; ok {
+			return append([]int64(nil), w.wsIDs...)
+		}
+		return nil
+	}
 	for {
 		err := discord.RunGateway(ctx, discord.GatewayConfig{
 			Token: token,
 			OnStatus: func(connected bool, botName, problem string) {
-				s.discordHub.setStatus(wsID, discordGatewayStatus{Connected: connected, BotName: botName, Problem: problem})
+				st := discordGatewayStatus{Connected: connected, BotName: botName, Problem: problem}
+				for _, wsID := range activeWorkspaces() {
+					s.discordHub.setStatus(wsID, st)
+				}
 			},
 			OnLog: func(msg string) {
-				log.Printf("discord gateway (workspace %d): %s", wsID, msg)
+				log.Printf("discord gateway (workspaces %v): %s", activeWorkspaces(), msg)
 			},
 			OnMention: func(ev discord.MentionEvent) {
-				go s.handleDiscordMention(ctx, wsID, ev)
+				for _, wsID := range activeWorkspaces() {
+					go s.handleDiscordMention(ctx, wsID, ev)
+				}
 			},
 		})
 		if err == nil || ctx.Err() != nil {
 			return
 		}
-		log.Printf("discord gateway (workspace %d): %v (retrying in 60s)", wsID, err)
+		log.Printf("discord gateway (workspaces %v): %v (retrying in 60s)", activeWorkspaces(), err)
 		t := time.NewTimer(60 * time.Second)
 		select {
 		case <-ctx.Done():
@@ -294,7 +313,7 @@ const maxDiscordContextChars = 6000
 // starts matching Discord Mention event blocks.
 func (s *Server) handleDiscordMention(ctx context.Context, wsID int64, ev discord.MentionEvent) {
 	defer survive(fmt.Sprintf("discord mention ws %d msg %s", wsID, ev.MessageID), nil)
-	if !s.discordHub.markSeen(ev.MessageID) {
+	if !s.discordHub.markSeen(fmt.Sprintf("%d:%s", wsID, ev.MessageID)) {
 		return
 	}
 	ws, err := s.st.WorkspaceByID(wsID)
