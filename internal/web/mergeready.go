@@ -2791,19 +2791,19 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 
 	// Deduplicate by (head_sha | final_model | mode) while an active post exists so state transitions
 	// (e.g. Needs Rebase -> Needs CI -> Ready to Merge) update the card & thread title cleanly in place.
-	modeTag := "ready_ok_v11"
+	modeTag := "ready_ok_v12"
 	titlePrefix := "🟢 [Merge] "
 	switch {
 	case hasConflict:
-		modeTag = "needs_rebase_v11"
+		modeTag = "needs_rebase_v12"
 		titlePrefix = "🔴 [Rebase] "
 	case awaitingCI:
-		modeTag = "needs_ci_v11"
+		modeTag = "needs_ci_v12"
 		titlePrefix = "🟡 [Approve CI] "
 	case ciFailed:
-		modeTag = "ready_ci_fail_v11"
+		modeTag = "ready_ci_fail_v12"
 	case gate == nil:
-		modeTag = "ready_unknown_v11"
+		modeTag = "ready_unknown_v12"
 	}
 	dedupeKey := card.HeadSHA + "|" + card.FinalModel + "|" + modeTag
 	if dedupeKey == "||"+modeTag {
@@ -3226,9 +3226,6 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 		default:
 			sigParts = append(sigParts, "🟢 **Ready to Merge**")
 		}
-		if card.MergeRiskLabel != "" {
-			sigParts = append(sigParts, fmt.Sprintf("Risk `%s`", card.MergeRiskLabel))
-		}
 		if !card.CIAwaitingApproval && !card.HasConflicts {
 			if card.CIFailed {
 				sigParts = append(sigParts, "✗ **CI Failed**")
@@ -3261,6 +3258,16 @@ func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, a
 			headerLines = append(headerLines, fmt.Sprintf("**Discord:** <@%s>", card.AuthorDiscordID))
 		} else if card.AuthorDiscord != "" {
 			headerLines = append(headerLines, fmt.Sprintf("**Discord:** @%s", card.AuthorDiscord))
+		}
+		if card.MergeRiskLabel != "" {
+			riskDot := "🟢"
+			switch card.MergeRiskTone {
+			case "risk-med":
+				riskDot = "🟡"
+			case "risk-high":
+				riskDot = "🔴"
+			}
+			headerLines = append(headerLines, fmt.Sprintf("**Risk:** %s `%s`", riskDot, card.MergeRiskLabel))
 		}
 		if len(card.Touches) > 0 {
 			top := card.Touches

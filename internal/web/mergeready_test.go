@@ -837,7 +837,7 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 		"First-time contributor",
 		"Cuts decode latency by 14% on Blackwell speculative decoding.",
 		"Reviewed by deepseek-4.1-flash-1017",
-		"Risk `Medium-High`",
+		"**Risk:** 🔴 `Medium-High`",
 		"Request Re-Work",
 		"Frontier Review (gemini-4-neon)",
 		"Scorecard",
