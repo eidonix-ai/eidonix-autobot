@@ -1,35 +1,36 @@
 (function () {
-  const dlg = document.getElementById('rework-dialog');
-  if (dlg) {
+  function wireModal(opts) {
+    const dlg = document.getElementById(opts.dialogId);
+    if (!dlg) return;
     const form = dlg.querySelector('form');
-    const titleEl = dlg.querySelector('[data-rework-title]');
-    const subEl = dlg.querySelector('[data-rework-sub]');
-    const noteEl = dlg.querySelector('textarea[name="note"]');
+    const titleEl = dlg.querySelector(opts.titleSel);
+    const subEl = dlg.querySelector(opts.subSel);
+    const inputEl = dlg.querySelector(opts.inputSel);
     const submitBtn = dlg.querySelector('button[type="submit"]');
-    const cancelBtn = dlg.querySelector('[data-rework-cancel]');
+    const cancelBtn = dlg.querySelector(opts.cancelSel);
 
-    document.querySelectorAll('[data-rework-open]').forEach(function (btn) {
+    document.querySelectorAll(opts.openSel).forEach(function (btn) {
       btn.addEventListener('click', function () {
         form.action = btn.dataset.action || '';
-        if (titleEl) titleEl.textContent = btn.dataset.heading || 'Request Re-Work';
+        if (titleEl) titleEl.textContent = btn.dataset.heading || opts.defaultTitle;
         if (subEl) subEl.textContent = btn.dataset.prTitle || '';
-        if (noteEl) noteEl.value = '';
+        if (inputEl) inputEl.value = '';
         if (submitBtn) {
           submitBtn.disabled = false;
-          submitBtn.textContent = 'Send to Autobot';
+          submitBtn.textContent = opts.submitLabel;
         }
         dlg.showModal();
-        if (noteEl) noteEl.focus();
+        if (inputEl) inputEl.focus();
       });
     });
 
-    dlg.querySelectorAll('[data-rework-preset]').forEach(function (chip) {
+    dlg.querySelectorAll(opts.presetSel).forEach(function (chip) {
       chip.addEventListener('click', function () {
-        if (!noteEl) return;
-        const text = chip.dataset.reworkPreset || '';
-        const cur = noteEl.value.trim();
-        noteEl.value = cur ? cur + '\n' + text : text;
-        noteEl.focus();
+        if (!inputEl) return;
+        const text = chip.dataset[opts.presetKey] || '';
+        const cur = inputEl.value.trim();
+        inputEl.value = cur ? cur + '\n' + text : text;
+        inputEl.focus();
       });
     });
 
@@ -46,10 +47,38 @@
     form.addEventListener('submit', function () {
       if (submitBtn) {
         submitBtn.disabled = true;
-        submitBtn.textContent = 'Drafting & posting…';
+        submitBtn.textContent = opts.busyLabel;
       }
     });
   }
+
+  wireModal({
+    dialogId: 'rework-dialog',
+    openSel: '[data-rework-open]',
+    titleSel: '[data-rework-title]',
+    subSel: '[data-rework-sub]',
+    inputSel: 'textarea[name="note"]',
+    cancelSel: '[data-rework-cancel]',
+    presetSel: '[data-rework-preset]',
+    presetKey: 'reworkPreset',
+    defaultTitle: 'Request Re-Work',
+    submitLabel: 'Send to Autobot',
+    busyLabel: 'Drafting & posting…',
+  });
+
+  wireModal({
+    dialogId: 'frontier-dialog',
+    openSel: '[data-frontier-open]',
+    titleSel: '[data-frontier-title]',
+    subSel: '[data-frontier-sub]',
+    inputSel: 'textarea[name="steering"]',
+    cancelSel: '[data-frontier-cancel]',
+    presetSel: '[data-frontier-preset]',
+    presetKey: 'frontierPreset',
+    defaultTitle: 'Frontier Review',
+    submitLabel: 'Start Frontier Review',
+    busyLabel: 'Starting review…',
+  });
 
   document.querySelectorAll('form[data-confirm]').forEach(function (f) {
     f.addEventListener('submit', function (e) {

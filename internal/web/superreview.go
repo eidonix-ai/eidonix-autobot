@@ -29,6 +29,7 @@ type superReviewTrigger struct {
 	EscNodeID     string `json:"esc_node_id,omitempty"`
 	Model         string `json:"model,omitempty"`
 	RequestedBy   string `json:"requested_by,omitempty"`
+	Steering      string `json:"steering,omitempty"`
 }
 
 func isSuperReviewRun(triggerData string) bool {
@@ -624,11 +625,16 @@ func (s *Server) triggerSuperReview(w http.ResponseWriter, r *http.Request) {
 // marks escNodeID done when present, preserves all upstream completed steps, and admits the cloned
 // run through the workspace queue (respecting maintenance mode and concurrency slots).
 func (s *Server) launchSuperReview(ctx context.Context, ws *store.Workspace, src *store.WorkflowRun, g workflow.Graph, escNodeID, targetNodeID string, chosen workflow.ModelRef, requestedBy string) (int64, error) {
+	return s.launchSuperReviewSteered(ctx, ws, src, g, escNodeID, targetNodeID, chosen, requestedBy, "")
+}
+
+func (s *Server) launchSuperReviewSteered(ctx context.Context, ws *store.Workspace, src *store.WorkflowRun, g workflow.Graph, escNodeID, targetNodeID string, chosen workflow.ModelRef, requestedBy, steering string) (int64, error) {
+	steering = strings.TrimSpace(steering)
 	srcSteps, err := s.st.WorkflowSteps(src.ID)
 	if err != nil {
 		return 0, err
 	}
-	// Pin targetNodeID's model in the cloned graph.
+	// Pin targetNodeID's model in the cloned graph and append any maintainer steering instructions.
 	patched := false
 	for i := range g.Nodes {
 		if g.Nodes[i].ID == targetNodeID && g.Nodes[i].Type == workflow.Agent {
@@ -639,6 +645,14 @@ func (s *Server) launchSuperReview(ctx context.Context, ws *store.Workspace, src
 			a.Model = chosen
 			a.ModelTier = "super"
 			a.Rerun = "fresh" // relitigate cleanly instead of resuming the noisy prior model's thread
+			if steering != "" {
+				block := "## Maintainer Steering for This Frontier Review\nPay special attention to the following maintainer guidance and address it explicitly in your review:\n\n" + steering
+				if strings.TrimSpace(a.Additional) != "" {
+					a.Additional = strings.TrimRight(a.Additional, "\n") + "\n\n" + block
+				} else {
+					a.Additional = block
+				}
+			}
 			raw, err := json.Marshal(a)
 			if err != nil {
 				return 0, err
@@ -661,6 +675,7 @@ func (s *Server) launchSuperReview(ctx context.Context, ws *store.Workspace, src
 		EscNodeID:     escNodeID,
 		Model:         chosen.Model,
 		RequestedBy:   requestedBy,
+		Steering:      steering,
 	})
 
 	// Keep every upstream step outside ReachableFrom(targetNodeID) as already done/skipped with its
@@ -712,6 +727,13 @@ func (s *Server) launchSuperReview(ctx context.Context, ws *store.Workspace, src
 	note := fmt.Sprintf("SuperAgent re-review requested from run #%d using %s", src.ID, chosen.Model)
 	if requestedBy != "" {
 		note = fmt.Sprintf("SuperAgent re-review requested by %s from run #%d using %s", requestedBy, src.ID, chosen.Model)
+	}
+	if steering != "" {
+		excerpt := strings.Join(strings.Fields(steering), " ")
+		if len(excerpt) > 120 {
+			excerpt = excerpt[:117] + "…"
+		}
+		note += " — steering: " + excerpt
 	}
 	run := store.WorkflowRun{
 		WorkspaceID: ws.ID,

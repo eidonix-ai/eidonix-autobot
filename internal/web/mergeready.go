@@ -1949,7 +1949,8 @@ func (s *Server) triggerMergeReadySuperReview(w http.ResponseWriter, r *http.Req
 		}
 		http.Redirect(w, r, back+sep+"error="+url.QueryEscape(msg), http.StatusSeeOther)
 	}
-	newRunID, err := s.startSuperReviewForPR(r.Context(), ws, num, me(r).Username)
+	steering := strings.TrimSpace(r.PostForm.Get("steering"))
+	newRunID, err := s.startSuperReviewForPR(r.Context(), ws, num, me(r).Username, steering)
 	if err != nil {
 		redirectErr(err.Error())
 		return
@@ -1958,8 +1959,8 @@ func (s *Server) triggerMergeReadySuperReview(w http.ResponseWriter, r *http.Req
 }
 
 // startSuperReviewForPR finds the latest completed PR review run on (ws, num) and triggers a fast
-// Super Agent re-adjudication using the workflow's configured Super Agent model.
-func (s *Server) startSuperReviewForPR(ctx context.Context, ws *store.Workspace, num int, requestedBy string) (int64, error) {
+// Super Agent re-adjudication using the workflow's configured Super Agent model and optional steering.
+func (s *Server) startSuperReviewForPR(ctx context.Context, ws *store.Workspace, num int, requestedBy, steering string) (int64, error) {
 	it, err := s.st.MergeReadyPR(ws.ID, num)
 	if err != nil || it.LatestRunID == 0 {
 		return 0, fmt.Errorf("no completed review run found for PR #%d to escalate", num)
@@ -2033,7 +2034,7 @@ func (s *Server) startSuperReviewForPR(ctx context.Context, ws *store.Workspace,
 	if targetID == "" {
 		return 0, fmt.Errorf("could not locate the review step on run #%d to escalate", src.ID)
 	}
-	return s.launchSuperReview(ctx, ws, src, g, escID, targetID, superRef, requestedBy)
+	return s.launchSuperReviewSteered(ctx, ws, src, g, escID, targetID, superRef, requestedBy, steering)
 }
 
 // matchingMergeForumTags resolves optional forum tag IDs matching repo, status ("ready"/"merged"),
@@ -2469,7 +2470,7 @@ func (s *Server) mergeReadyClick(w http.ResponseWriter, ws *store.Workspace, bod
 		}(in.ChannelID)
 
 	case "sr":
-		newRunID, err := s.startSuperReviewForPR(ctx, targetWS, num, who+" (Discord)")
+		newRunID, err := s.startSuperReviewForPR(ctx, targetWS, num, who+" (Discord)", "")
 		if err != nil {
 			w.Write(discord.Private(fmt.Sprintf("Could not start Deep Super Review for PR #%d: %v", num, err)))
 			return

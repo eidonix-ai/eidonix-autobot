@@ -525,13 +525,23 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 		t.Errorf("show=changes filter mismatch")
 	}
 
-	// Trigger 1-click Deep Super Review on PR #11 from dashboard.
+	// Trigger steered Frontier Review on PR #11 and confirm steering is injected into the cloned workflow run!
 	code, loc, _ := c.post("/w/o/r/merge-ready/11/super-review", url.Values{
-		"csrf": {c.csrf()},
-		"from": {"/merge-ready"},
+		"csrf":     {c.csrf()},
+		"steering": {"Check CUDA graph lifetime and memory aliasing."},
+		"from":     {"/merge-ready"},
 	})
 	if code != http.StatusSeeOther || !strings.HasPrefix(loc, "/w/o/r/workflow-runs/") {
 		t.Fatalf("POST super-review: status=%d loc=%q", code, loc)
+	}
+	var newRunID int64
+	fmt.Sscanf(strings.TrimPrefix(loc, "/w/o/r/workflow-runs/"), "%d", &newRunID)
+	newRun, rerr := e.st.WorkflowRun(newRunID)
+	if rerr != nil {
+		t.Fatalf("reading Frontier Review run #%d: %v", newRunID, rerr)
+	}
+	if !strings.Contains(newRun.Graph, "Check CUDA graph lifetime and memory aliasing.") || !strings.Contains(newRun.Note, "steering: Check CUDA graph lifetime") {
+		t.Fatalf("steering missing from Frontier Review run #%d (note=%q)", newRunID, newRun.Note)
 	}
 
 	// Request Re-Work hits Autobot's LLM with the review report + short instruction and posts the drafted comment as Autobot!

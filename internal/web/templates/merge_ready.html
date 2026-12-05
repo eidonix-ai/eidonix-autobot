@@ -335,11 +335,7 @@
         <button type="button" class="secondary" data-rework-open data-action="{{.WorkspacePath}}/merge-ready/{{.Number}}/rework" data-heading="Request Re-Work — [{{.RepoShort}}] #{{.Number}}" data-pr-title="{{.Title}}">Request Re-Work</button>
 
         {{if .CanSuperReview}}
-        <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/super-review" style="margin:0">
-          <input type="hidden" name="csrf" value="{{$.CSRF}}">
-          <input type="hidden" name="from" value="{{$.BasePath}}">
-          <button class="secondary" title="Run Frontier Review using {{.SuperModelLabel}}">Frontier Review{{if .SuperModelLabel}} ({{.SuperModelLabel}}){{end}}</button>
-        </form>
+        <button type="button" class="secondary" data-frontier-open data-action="{{.WorkspacePath}}/merge-ready/{{.Number}}/super-review" data-heading="Frontier Review{{if .SuperModelLabel}} ({{.SuperModelLabel}}){{end}} — [{{.RepoShort}}] #{{.Number}}" data-pr-title="{{.Title}}" title="Run Frontier Review using {{.SuperModelLabel}} with optional steering">Frontier Review{{if .SuperModelLabel}} ({{.SuperModelLabel}}){{end}}</button>
         {{end}}
 
         {{if .CanSendToTest}}
@@ -386,6 +382,31 @@
     <footer class="mr-modal-foot">
       <button type="button" class="secondary" data-rework-cancel>Cancel</button>
       <button type="submit">Send to Autobot</button>
+    </footer>
+  </form>
+</dialog>
+
+<dialog id="frontier-dialog" class="mr-modal" aria-labelledby="frontier-dialog-title">
+  <form method="post" action="">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="from" value="{{.BasePath}}">
+    <header class="mr-modal-head">
+      <h2 id="frontier-dialog-title" data-frontier-title>Frontier Review</h2>
+      <p data-frontier-sub></p>
+    </header>
+    <div class="mr-modal-body">
+      <p class="hint">Optionally add steering instructions to focus the Frontier Review on specific risks, files, or questions (or leave blank for a standard deep re-adjudication). Autobot will append your guidance directly to the reviewer's prompt and run it fresh.</p>
+      <div class="mr-modal-presets" aria-label="Quick steering">
+        <button type="button" data-frontier-preset="Verify memory safety, pointer lifetimes, and edge cases.">Memory safety &amp; edge cases</button>
+        <button type="button" data-frontier-preset="Check hot-path performance regressions and allocation overhead.">Hot-path performance</button>
+        <button type="button" data-frontier-preset="Audit backwards compatibility and public API contracts.">API &amp; backwards compat</button>
+        <button type="button" data-frontier-preset="Scrutinize test coverage and verify test assertions actually test the fix.">Test oracle quality</button>
+      </div>
+      <textarea name="steering" placeholder="Optional steering for the Frontier model (leave blank for a standard deep review)…"></textarea>
+    </div>
+    <footer class="mr-modal-foot">
+      <button type="button" class="secondary" data-frontier-cancel>Cancel</button>
+      <button type="submit">Start Frontier Review</button>
     </footer>
   </form>
 </dialog>
