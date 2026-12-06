@@ -10,7 +10,7 @@
 <div class="contrib-hero">
   <span class="contrib-kicker">{{if .InviteLabel}}{{.InviteLabel}} · {{end}}Community Inference Pool</span>
   <h1>Donate local LLM inference on your hardware</h1>
-  <p class="contrib-lead">Already running GPUs with <strong>vLLM</strong>, <strong>SGLang</strong>, <strong>llama.cpp</strong>, or <strong>Ollama</strong>? Connect your OpenAI-compatible inference capacity to Autobot's provider pool — no Autobot account needed. Choose an <strong>outbound tunnel</strong> (zero open ports) or a <strong>direct HTTPS endpoint</strong> behind <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener"><strong>go-llm-proxy</strong></a>.</p>
+  <p class="contrib-lead">Already running GPUs with <strong>vLLM</strong>, <strong>SGLang</strong>, <strong>llama.cpp</strong>, or <strong>Ollama</strong>? Connect your OpenAI-compatible inference capacity to Autobot's provider pool — no Autobot account needed. Choose an <strong>outbound tunnel</strong> (zero open ports) or a <strong>direct HTTPS endpoint</strong>.</p>
   {{if .PublicWorkspaces}}
   <div class="contrib-repos" aria-label="Participating repositories">
     <span class="muted">Active repositories:</span>
@@ -23,15 +23,15 @@
   <div class="contrib-step">
     <span class="contrib-num">1</span>
     <div>
-      <strong>Put <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">go-llm-proxy</a> in front</strong>
-      <p>We recommend <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener"><strong>go-llm-proxy</strong></a> in front of vLLM, SGLang, llama.cpp, or Ollama for scoped API keys, model allowlists, and local usage monitoring.</p>
+      <strong>Serve an OpenAI-compatible model</strong>
+      <p>Run vLLM, SGLang, llama.cpp, or Ollama on your GPU host exposing a standard <code>/v1</code> OpenAI-compatible API.</p>
     </div>
   </div>
   <div class="contrib-step">
     <span class="contrib-num">2</span>
     <div>
-      <strong>Submit below (no account needed)</strong>
-      <p>Pick <strong>Outbound Tunnel</strong> (for machines behind NAT — generates a pending <code>autobot-connector proxy</code> token) or <strong>Direct HTTPS Endpoint</strong> (submits your URL + encrypted key into the approval queue).</p>
+      <strong>Pick a connection mode below</strong>
+      <p>Choose <strong>Outbound Tunnel</strong> (for machines behind NAT — generates a pending <code>autobot-connector proxy</code> token with zero open ports) or <strong>Direct HTTPS Endpoint</strong> (submits your URL + scoped key for approval).</p>
     </div>
   </div>
   <div class="contrib-step">
@@ -72,7 +72,7 @@
     </div>
     <pre id="inf-proxy-cmd" class="code">{{.CreatedProxyCmd}}</pre>
   </div>
-  <p class="hint spaced">Point <code>LOCAL_ENDPOINT</code> at your local <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">go-llm-proxy</a> or vLLM server (set optional <code>LOCAL_API_KEY</code> locally if needed — it never leaves your machine). The proxy waits cleanly until approved, and pressing <code>Ctrl-C</code> stops donations immediately.</p>
+  <p class="hint spaced">Point <code>LOCAL_ENDPOINT</code> at your local vLLM, SGLang, llama.cpp, or Ollama server (set optional <code>LOCAL_API_KEY</code> locally if your server requires auth — it never leaves your machine). The proxy waits cleanly until approved, and pressing <code>Ctrl-C</code> stops donations immediately.</p>
   <details class="contrib-details">
     <summary>Copyable setup brief for your coding agent</summary>
     <div class="contrib-block-head spaced">
@@ -81,8 +81,8 @@
     </div>
     <pre id="inf-agent-brief" class="code">Set up an outbound Autobot inference tunnel using autobot-connector proxy (no open ports):
 1. Build or install autobot-connector from https://github.com/eidonix-ai/eidonix-autobot (`go build ./cmd/autobot-connector`).
-2. Store INFERENCE_TOKEN=&lt;MY_TOKEN&gt; (and optional LOCAL_API_KEY if go-llm-proxy requires auth) in a chmod 600 env file.
-3. Configure AUTOBOT_URL={{.AutobotURL}}, LOCAL_ENDPOINT=http://127.0.0.1:8080/v1 (pointing at my local go-llm-proxy or vLLM server), ALLOWED_MODELS={{.CreatedInference.Models}}, MAX_CONCURRENT={{.CreatedInference.MaxConcurrent}}.
+2. Store INFERENCE_TOKEN=&lt;MY_TOKEN&gt; (and optional LOCAL_API_KEY if your local server requires auth) in a chmod 600 env file.
+3. Configure AUTOBOT_URL={{.AutobotURL}}, LOCAL_ENDPOINT=http://127.0.0.1:8000/v1 (pointing at my local OpenAI-compatible server), ALLOWED_MODELS={{.CreatedInference.Models}}, MAX_CONCURRENT={{.CreatedInference.MaxConcurrent}}.
 4. Run `autobot-connector proxy` (optionally as a systemd unit). It will wait safely for administrator approval and forward only /models and /chat/completions for the allowed models.</pre>
   </details>
   {{else}}
@@ -107,15 +107,15 @@
           <label class="contrib-mode-opt">
             <input type="radio" name="mode" value="tunnel" data-inf-mode{{if ne .Mode "direct"}} checked{{end}}>
             <div>
-              <strong>Outbound Tunnel (<code>autobot-connector</code>)</strong>
-              <span>Best for home/LAN GPUs behind NAT. Zero inbound ports; your local API key never leaves your network.</span>
+              <strong>Outbound Tunnel — Recommended (<code>autobot-connector</code>)</strong>
+              <span>Easiest &amp; safest option. Works behind NAT with zero open ports, no reverse proxy or TLS certs, and your local API key never leaves your network.</span>
             </div>
           </label>
           <label class="contrib-mode-opt">
             <input type="radio" name="mode" value="direct" data-inf-mode{{if eq .Mode "direct"}} checked{{end}}>
             <div>
               <strong>Direct HTTPS Endpoint + API Key</strong>
-              <span>Submit a public <code>https://</code> OpenAI-compatible URL (recommended behind <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">go-llm-proxy</a>) with a scoped key.</span>
+              <span>Already serving a public <code>https://</code> OpenAI-compatible <code>/v1</code> URL? Submit your URL and an optional scoped API key directly.</span>
             </div>
           </label>
         </div>
@@ -128,7 +128,7 @@
 
       <label class="contrib-field">
         <span>Endpoint / rig name</span>
-        <input name="name" value="{{if .Form}}{{.Form.Get "name"}}{{end}}" placeholder="e.g. Lab 4x RTX6000 (go-llm-proxy)" maxlength="80" required autocomplete="off">
+        <input name="name" value="{{if .Form}}{{.Form.Get "name"}}{{end}}" placeholder="e.g. Lab 4x RTX6000 (vLLM)" maxlength="80" required autocomplete="off">
       </label>
 
       <div class="contrib-mode-fields{{if ne .Mode "direct"}} is-hidden{{end}}" data-mode-only="direct">
@@ -139,8 +139,10 @@
 
         <label class="contrib-field">
           <span>Scoped API key <span class="muted">(encrypted at rest, never shown again)</span></span>
-          <input type="password" name="api_key" placeholder="Recommended: dedicated model-restricted key from go-llm-proxy" autocomplete="new-password">
+          <input type="password" name="api_key" placeholder="Dedicated model-restricted key (optional if handled upstream)" autocomplete="new-password">
         </label>
+
+        <p class="hint">Works with any standard HTTPS OpenAI-compatible proxy or gateway (Caddy/nginx, LiteLLM, <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">go-llm-proxy</a>, etc.). Prefer not to expose a public port? Switch to <strong>Outbound Tunnel</strong> above.</p>
       </div>
 
       <label class="contrib-field">
@@ -185,7 +187,7 @@
   <section class="panel contrib-form-card">
     <h2>Join Link Required</h2>
     <p>Ask for a <strong>Join Link</strong> from your Autobot administrators — usually on Discord.</p>
-    <p class="hint">Opening a repository-scoped Join Link (<code>/c/&hellip;</code>) unlocks both inference donation modes — an outbound <code>autobot-connector proxy</code> tunnel (zero open ports) or a direct HTTPS endpoint behind <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">go-llm-proxy</a> — along with exact setup instructions for you and your coding agent.</p>
+    <p class="hint">Opening a repository-scoped Join Link (<code>/c/&hellip;</code>) unlocks both inference donation modes — the recommended outbound <code>autobot-connector proxy</code> tunnel (zero open ports) or a direct HTTPS OpenAI-compatible endpoint — along with exact setup instructions for you and your coding agent.</p>
     {{if .Me}}
     <div class="contrib-cta-row">
       <a href="/providers#contribute-invites" class="contrib-btn">Create a Join Link in Providers</a>
@@ -198,16 +200,16 @@
     <h2>Built for Safety &amp; Control</h2>
     <ul class="contrib-checks">
       <li>
-        <strong>Recommended: <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">eidonix-ai/go-llm-proxy</a></strong>
-        <span>Single-binary proxy in front of vLLM, SGLang, llama.cpp, or Ollama with per-key model allowlists, usage dashboards, IP rate limiting, and hot reload.</span>
+        <strong>Zero open ports with Outbound Tunnel (Recommended)</strong>
+        <span><code>autobot-connector proxy</code> is a single open-source Go binary (<a href="https://github.com/eidonix-ai/eidonix-autobot/blob/main/internal/connector/proxy.go" target="_blank" rel="noopener"><code>proxy.go</code></a>) — no Docker, no firewall rules, no TLS cert management. It dials out over HTTPS and never sends your local API key off-machine.</span>
       </li>
       <li>
-        <strong>Zero open ports with Outbound Tunnel</strong>
-        <span><code>autobot-connector proxy</code> dials out over standard HTTPS, only forwards <code>/models</code> &amp; <code>/chat/completions</code>, and enforces <code>ALLOWED_MODELS</code> locally on your machine.</span>
+        <strong>Strict endpoint &amp; model allowlist</strong>
+        <span>The tunnel only forwards <code>GET /models</code> and <code>POST /chat/completions</code>, and enforces <code>ALLOWED_MODELS</code> locally on your machine before any request reaches your GPU server.</span>
       </li>
       <li>
         <strong>Strict concurrency cap</strong>
-        <span>Autobot enforces your <code>Max concurrent</code> cap so background reviews never saturate your GPUs.</span>
+        <span>Autobot enforces your <code>Max concurrent</code> cap (and the tunnel enforces <code>MAX_CONCURRENT</code> locally too) so background reviews never saturate your GPUs.</span>
       </li>
       <li>
         <strong>Encrypted &amp; revocable</strong>

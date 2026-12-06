@@ -88,7 +88,7 @@ MODELS_DIR=/home/you/.cache/huggingface/hub</pre>
       <button type="button" class="secondary contrib-copy" data-copy="hw-run">Copy commands</button>
     </div>
     <pre id="hw-run" class="code"># First build or pull the repository's donor work image named in WORK_IMAGE above
-# (see https://github.com/eidonix-ai/autobot-connector for the donor work image Dockerfile).
+# (see the Technical Architecture &amp; Setup section below for details).
 docker compose pull &amp;&amp; docker compose up -d
 docker compose run --rm connector check</pre>
   </div>
@@ -100,9 +100,9 @@ docker compose run --rm connector check</pre>
       <button type="button" class="secondary contrib-copy" data-copy="hw-agent-brief">Copy agent brief</button>
     </div>
     <pre id="hw-agent-brief" class="code">Set up the Autobot test-hardware Docker connector on this dedicated Linux GPU host:
-1. Verify Docker and NVIDIA Container Toolkit are installed and working (nvidia-smi inside a container).
+1. Verify Docker Engine, Docker Compose v2, and NVIDIA Container Toolkit CDI (`nvidia-smi` inside a container and `/etc/cdi/nvidia.yaml`) are working.
 2. Create a clean directory, download compose.yml and example.env from https://github.com/eidonix-ai/eidonix-autobot/tree/main/deploy/connector, chmod 600 .env.
-3. Configure AUTOBOT_URL={{.AutobotURL}}, CONNECTOR_TOKEN=&lt;MY_TOKEN&gt;, WORK_IMAGE (build/pull the repo donor work image from https://github.com/eidonix-ai/autobot-connector), and read-only MODELS_DIR.
+3. Configure AUTOBOT_URL={{.AutobotURL}}, CONNECTOR_TOKEN=&lt;MY_TOKEN&gt;, WORK_IMAGE (local donor work image for the repo), and read-only MODELS_DIR. Review https://github.com/eidonix-ai/autobot-connector for donor architecture and acceptance docs.
 4. Run `docker compose pull &amp;&amp; docker compose up -d` and then `docker compose run --rm connector check`, confirming it ends with "The job container is isolated as required."</pre>
   </details>
 
@@ -194,6 +194,95 @@ docker compose run --rm connector check</pre>
   </aside>
 </div>
 
+<section id="technical-details" class="panel contrib-tech" aria-label="Technical overview and setup">
+  <div class="contrib-tech-head">
+    <h2>How It Works Under the Hood &amp; Setup Guide</h2>
+    <p>Everything that runs on your machine is open source and inspectable before you connect anything. You can audit the connector binary, Docker Compose file, and container isolation checks directly in the repositories below.</p>
+  </div>
+
+  <div class="contrib-repo-links" aria-label="Open-source repositories">
+    <a href="https://github.com/eidonix-ai/eidonix-autobot/tree/main/deploy/connector" target="_blank" rel="noopener" class="contrib-repo-link">
+      <strong>eidonix-ai/eidonix-autobot · deploy/connector</strong>
+      <span>Production <code>compose.yml</code>, <code>example.env</code>, and multi-arch <code>Dockerfile</code> (published as <code>ghcr.io/eidonix-ai/eidonix-autobot-connector</code> for <code>amd64</code> &amp; <code>arm64</code>).</span>
+    </a>
+    <a href="https://github.com/eidonix-ai/eidonix-autobot/tree/main/internal/connector" target="_blank" rel="noopener" class="contrib-repo-link">
+      <strong>eidonix-ai/eidonix-autobot · internal/connector</strong>
+      <span>Full Go source for the connector daemon (<code>cmd/autobot-connector</code>), Docker container spec (<code>docker.go</code>), and self-audit script (<code>check.go</code>).</span>
+    </a>
+    <a href="https://github.com/eidonix-ai/autobot-connector" target="_blank" rel="noopener" class="contrib-repo-link">
+      <strong>eidonix-ai/autobot-connector</strong>
+      <span>Architecture design doc (<code>docs/DESIGN.md</code>), isolation threat model, and Stage 1–3 donor acceptance specifications.</span>
+    </a>
+  </div>
+
+  <div class="contrib-tech-grid">
+    <div class="contrib-tech-col">
+      <h3>What exactly happens on your machine</h3>
+      <ol class="contrib-list">
+        <li><strong>Outbound-only heartbeat (every 2 seconds):</strong> The connector container itself runs with a read-only root filesystem, <code>cap_drop: [ALL]</code>, and <code>no-new-privileges: true</code>. It polls <code>/connector/v1/heartbeat</code> over HTTPS with your <code>abm_</code> token, reporting GPU UUIDs, VRAM, temperature, power draw, CPU/RAM capacity, and the directory listing of <code>MODELS_DIR</code>. While pending approval, it receives no jobs.</li>
+        <li><strong>Public source fetch on job start:</strong> When an approved machine accepts a test run, the connector downloads the PR's public source archive from <code>codeload.github.com</code> into <code>DATA_DIR</code> and mounts it read-only into a fresh job container.</li>
+        <li><strong>Hard-capped ephemeral job container:</strong> Every run launches one fresh container from your local <code>WORK_IMAGE</code> (pinned by image ID) with:
+          <ul>
+            <li>Only the specific GPU UUID(s) assigned via NVIDIA CDI (<code>nvidia.com/gpu=&lt;UUID&gt;</code>)</li>
+            <li><code>Privileged: false</code>, <code>no-new-privileges</code>, <code>CapDrop: ALL</code> + only the 6 package-install caps (<code>CHOWN</code>, <code>DAC_OVERRIDE</code>, <code>FOWNER</code>, <code>KILL</code>, <code>SETGID</code>, <code>SETUID</code>)</li>
+            <li>Hard cgroup limits: <code>JOB_CPUS</code> (default half), <code>JOB_MEMORY_GIB</code> (default half, zero swap), <code>PidsLimit: 4096</code>, and an in-memory tmpfs scratch dir at <code>/work</code> (<code>JOB_SCRATCH_GIB</code>, default 16 GiB)</li>
+            <li>Read-only <code>/models</code> mount from <code>MODELS_DIR</code></li>
+          </ul>
+        </li>
+        <li><strong>Thermal guard &amp; automatic teardown:</strong> If any GPU reaches <code>MAX_GPU_TEMP</code> (default <code>83°C</code>), the connector refuses new runs and stops the active run. Stdout/stderr stream back to Autobot over HTTPS; when a run ends, cancels, or restarts, the job container is force-removed and downloaded source is cleaned up.</li>
+      </ol>
+
+      <div class="contrib-note-box spaced">
+        <strong>Honest trust boundary:</strong> Like GitHub Actions or any Docker-based CI runner, the connector mounts <code>/var/run/docker.sock</code> so it can create and destroy ephemeral job containers. Individual PR jobs are isolated inside the job container, but the connector container itself has Docker API access — so we strongly recommend running it on a <strong>dedicated Linux test machine</strong> (or isolated VM), not your personal workstation.
+      </div>
+    </div>
+
+    <div class="contrib-tech-col">
+      <h3>How to set it up</h3>
+      <p>Prerequisites: a dedicated Linux host with <strong>Docker Engine</strong>, <strong>Docker Compose v2</strong>, and <strong>NVIDIA Container Toolkit</strong> configured with CDI (<code>sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml</code>).</p>
+
+      <div class="contrib-block">
+        <div class="contrib-block-head">
+          <strong>1. Fetch the Compose stack &amp; env template</strong>
+          <button type="button" class="secondary contrib-copy" data-copy="hw-guide-fetch">Copy</button>
+        </div>
+        <pre id="hw-guide-fetch" class="code">mkdir -p ~/autobot-connector &amp;&amp; cd ~/autobot-connector
+curl -fsSLO https://raw.githubusercontent.com/eidonix-ai/eidonix-autobot/main/deploy/connector/compose.yml
+curl -fsSL -o .env https://raw.githubusercontent.com/eidonix-ai/eidonix-autobot/main/deploy/connector/example.env
+chmod 600 .env</pre>
+      </div>
+
+      <div class="contrib-block">
+        <div class="contrib-block-head">
+          <strong>2. Start &amp; run the built-in isolation audit</strong>
+          <button type="button" class="secondary contrib-copy" data-copy="hw-guide-check">Copy</button>
+        </div>
+        <pre id="hw-guide-check" class="code"># Edit .env with your CONNECTOR_TOKEN, WORK_IMAGE, and MODELS_DIR, then:
+docker compose pull &amp;&amp; docker compose up -d
+docker compose run --rm connector check</pre>
+      </div>
+
+      <p class="spaced"><code>connector check</code> boots a test job container with the exact production flags and verifies from inside that capabilities, <code>NoNewPrivs</code>, memory/swap/PID cgroups, read-only <code>/models</code>, and single-GPU CDI visibility all pass — finishing with <code>The job container is isolated as required.</code> Prefer to build from source instead of pulling from GHCR? Clone <a href="https://github.com/eidonix-ai/eidonix-autobot" target="_blank" rel="noopener"><code>eidonix-autobot</code></a> and run <code>docker compose -f compose.yml -f compose.build.yml up -d --build</code>.</p>
+
+      <table class="contrib-kv-table">
+        <thead>
+          <tr><th><code>.env</code> setting</th><th>Default / purpose</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>AUTOBOT_URL</code></td><td><code>https://autobot.eidonix.com</code> — hub URL</td></tr>
+          <tr><td><code>CONNECTOR_TOKEN</code></td><td>Required <code>abm_</code> token from the form above (stored hashed on server)</td></tr>
+          <tr><td><code>WORK_IMAGE</code></td><td>Local Docker image name/ID used for ephemeral job containers</td></tr>
+          <tr><td><code>MODELS_DIR</code></td><td>Host HuggingFace cache mounted read-only at <code>/models</code></td></tr>
+          <tr><td><code>JOB_CPUS</code> / <code>JOB_MEMORY_GIB</code></td><td>Defaults to half of host CPUs &amp; half of host RAM (swap disabled)</td></tr>
+          <tr><td><code>JOB_SCRATCH_GIB</code></td><td><code>16</code> — in-memory <code>/work</code> tmpfs cap (must be &lt; <code>JOB_MEMORY_GIB</code>)</td></tr>
+          <tr><td><code>MAX_GPU_TEMP</code></td><td><code>83</code> (°C) — pauses/stops runs automatically if exceeded</td></tr>
+          <tr><td><code>DATA_DIR</code></td><td><code>/var/lib/autobot-connector</code> — temporary PR source staging dir</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
 <section class="contrib-more" aria-label="Other ways to contribute">
   <h2>Other ways to contribute</h2>
   <div class="contrib-other-grid">
@@ -203,7 +292,7 @@ docker compose run --rm connector check</pre>
     </a>
     <a href="/contribute/inference{{.InviteQuery}}" class="panel contrib-other-card">
       <strong>Donate Inference on Your Hardware &rarr;</strong>
-      <p>Lend local GPU inference via an outbound <code>autobot-connector proxy</code> tunnel or a direct HTTPS endpoint behind <strong>go-llm-proxy</strong>.</p>
+      <p>Lend local GPU inference via an outbound <code>autobot-connector proxy</code> tunnel (zero open ports) or a direct HTTPS OpenAI-compatible endpoint.</p>
     </a>
   </div>
 </section>
