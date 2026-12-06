@@ -215,10 +215,89 @@
     </ul>
     <details class="contrib-details">
       <summary>Technical MCP details</summary>
-      <p class="hint">Endpoint: <code>{{.MCPURL}}</code> (Streamable HTTP JSON-RPC). Allowed tools: <code>list_review_jobs</code>, <code>claim_review_job</code>, <code>heartbeat_review_job</code>, <code>submit_review_job</code>, <code>release_review_job</code>, <code>report_worker_status</code>.</p>
+      <p class="hint">Endpoint: <code>{{.MCPURL}}</code> (Streamable HTTP JSON-RPC). Allowed tools (9): <code>list_review_jobs</code>, <code>claim_review_job</code>, <code>heartbeat_review_job</code>, <code>submit_review_job</code>, <code>release_review_job</code>, <code>report_worker_status</code>, <code>read_review_file</code>, <code>search_review_code</code>, <code>list_review_files</code>.</p>
     </details>
   </aside>
 </div>
+
+{{if .HasInvite}}
+<section class="panel contrib-setup spaced" aria-label="Recommended local sandbox hardening">
+  <div class="contrib-setup-head">
+    <div>
+      <h2>Recommended Local Sandbox Lockdown (Default-Deny <code>PreToolUse</code> Hook)</h2>
+      <p class="muted">Because Autobot provides read-only <code>read_review_file</code>, <code>search_review_code</code>, and <code>list_review_files</code> tools pinned to each PR's exact <code>head_sha</code>, your local reviewer agent needs <strong>zero</strong> local disk access, <strong>zero</strong> shell access, <strong>zero</strong> <code>search_web</code>, and <strong>zero</strong> <code>schedule</code> tools.</p>
+    </div>
+    <span class="rev-pill ok">Defense-in-Depth</span>
+  </div>
+  <p class="hint">Run your reviewer worker inside a dedicated empty directory (e.g. <code>~/autobot-sandbox</code> with an empty <code>.git</code> dir so workspace discovery stops there) or an isolated container with this fail-closed <code>PreToolUse</code> hook — it hard-denies every built-in tool (even under permissive global settings) and only allows the 9 Autobot MCP review tools:</p>
+
+  <details class="contrib-details">
+    <summary>One-command setup for <code>~/autobot-sandbox/.agents/hooks.json</code> + <code>autobot-gate.py</code> (Antigravity / <code>agy</code>)</summary>
+    <div class="contrib-block-head spaced">
+      <span class="muted">Creates an empty sandbox with a verified default-deny <code>PreToolUse</code> hook allowing only the 9 Autobot MCP tools (blocks <code>search_web</code>, <code>schedule</code>, <code>run_command</code>, <code>write_file</code>, <code>invoke_subagent</code>, <code>browser_*</code>, and local file reads).</span>
+      <button type="button" class="secondary contrib-copy" data-copy="sandbox-setup-cmd">Copy script</button>
+    </div>
+    <pre id="sandbox-setup-cmd" class="code">mkdir -p ~/autobot-sandbox/.agents ~/autobot-sandbox/.git
+
+cat &gt; ~/autobot-sandbox/.agents/autobot-gate.py &lt;&lt; 'EOF'
+#!/usr/bin/env python3
+import json, os, sys
+
+ALLOWED = {
+    "list_review_jobs", "claim_review_job", "heartbeat_review_job",
+    "submit_review_job", "release_review_job", "report_worker_status",
+    "read_review_file", "search_review_code", "list_review_files",
+}
+MCP_DIR = os.path.realpath(os.path.expanduser("~/.gemini/antigravity-cli/mcp/autobot"))
+
+def out(decision, reason=None):
+    obj = {"decision": decision}
+    if reason: obj["reason"] = reason
+    print(json.dumps(obj))
+    sys.exit(0)
+
+try:
+    tc = (json.load(sys.stdin).get("toolCall") or {})
+    name = (tc.get("name") or "").strip()
+    args = tc.get("args") or {}
+except Exception:
+    out("deny", "Invalid PreToolUse payload (fail-closed).")
+
+if name.startswith("mcp_autobot_") and name[len("mcp_autobot_"):] in ALLOWED:
+    out("allow")
+if name == "call_mcp_tool":
+    srv = str(args.get("ServerName") or args.get("server_name") or "").strip()
+    tn = str(args.get("ToolName") or args.get("tool_name") or "").strip()
+    if srv == "autobot" and tn in ALLOWED:
+        out("allow")
+if name in ("read_file", "view_file"):
+    p = str(args.get("Path") or args.get("AbsolutePath") or args.get("path") or "").strip()
+    if p:
+        rp = os.path.realpath(os.path.expanduser(p))
+        if rp == MCP_DIR or rp.startswith(MCP_DIR + os.sep):
+            out("allow")
+out("deny", f"Blocked by Autobot reviewer default-deny sandbox: {name}")
+EOF
+chmod 0755 ~/autobot-sandbox/.agents/autobot-gate.py
+
+cat &gt; ~/autobot-sandbox/.agents/hooks.json &lt;&lt; 'EOF'
+{
+  "autobot-reviewer-sandbox": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          { "type": "command", "command": "./autobot-gate.py", "timeout": 5 }
+        ]
+      }
+    ]
+  }
+}
+EOF</pre>
+  </details>
+  <p class="hint spaced"><strong>Container / systemd tips:</strong> Run from <code>~/autobot-sandbox</code> (or inside a dedicated container with only your client's auth mounted and no LAN/RFC1918 egress). On systemd, add <code>WorkingDirectory=%h/autobot-sandbox</code>, <code>NoNewPrivileges=yes</code>, and <code>UMask=0077</code>. Launch <code>agy</code> with <code>--model gemini-4-neon --effort xhigh</code> and let <code>agy</code> call <code>autobot:claim_review_job</code> over MCP (do not pass large review packets on the command line).</p>
+</section>
+{{end}}
 
 <section class="contrib-more" aria-label="Other ways to contribute">
   <h2>Other ways to contribute</h2>

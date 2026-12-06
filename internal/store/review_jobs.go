@@ -345,6 +345,46 @@ func (s *Store) ClaimReviewJobInWorkspaces(workspaceIDs []int64, jobID int64, to
 		}
 		rows.Close()
 		var cancelledAny bool
+		// Fair load distribution: if this reviewer already holds >= 1 active unexpired claim, check
+		// whether other online idle reviewers exist so one fast multi-slot worker doesn't starve
+		// 5-minute community donors on freshly opened (< 5 min) jobs.
+		const fairGraceSeconds = 300
+		const peerOnlineSeconds = 600
+		var myActiveClaims int
+		_ = tx.QueryRow(`SELECT COUNT(*) FROM review_jobs
+			WHERE status = 'claimed' AND expires_at > ? AND (claimed_token = ? OR (claimed_discord != '' AND LOWER(claimed_discord) = LOWER(?)))`,
+			ts, freshTok.ID, freshTok.ReviewerDiscord).Scan(&myActiveClaims)
+		var idlePeers []APIToken
+		if myActiveClaims > 0 {
+			prows, perr := tx.Query(apiTokenSelect+`
+				JOIN users u ON u.id = t.user_id
+				WHERE t.scope = 'reviewer' AND t.revoked_at = 0 AND (t.expires_at = 0 OR t.expires_at > ?) AND u.disabled = 0
+				  AND t.id != ? AND LOWER(t.reviewer_discord) != LOWER(?)
+				  AND (t.last_used_at >= ? OR t.worker_updated_at >= ?)
+				  AND t.cooldown_until <= ? AND LOWER(t.worker_state) NOT IN ('exhausted', 'cooldown')
+				  AND NOT EXISTS (
+				      SELECT 1 FROM review_jobs rj
+				      WHERE rj.status = 'claimed' AND rj.expires_at > ?
+				        AND (rj.claimed_token = t.id OR (rj.claimed_discord != '' AND LOWER(rj.claimed_discord) = LOWER(t.reviewer_discord)))
+				  )`, ts, freshTok.ID, freshTok.ReviewerDiscord, ts-peerOnlineSeconds, ts-peerOnlineSeconds, ts, ts)
+			if perr == nil {
+				for prows.Next() {
+					if pt, serr := scanAPIToken(prows); serr == nil {
+						idlePeers = append(idlePeers, *pt)
+					}
+				}
+				prows.Close()
+			}
+		}
+		hasIdlePeerFor := func(j *ReviewJob) bool {
+			for i := range idlePeers {
+				p := &idlePeers[i]
+				if p.AllowsWorkspace(j.WorkspaceID) && ModelAllowedForJob(j.AllowedModels, p.ReviewerModel) {
+					return true
+				}
+			}
+			return false
+		}
 		for i := range openList {
 			j := &openList[i]
 			if obs, _ := prJobObsolete(tx, j); obs {
@@ -352,10 +392,14 @@ func (s *Store) ClaimReviewJobInWorkspaces(workspaceIDs []int64, jobID int64, to
 				cancelledAny = true
 				continue
 			}
-			if ModelAllowedForJob(j.AllowedModels, freshTok.ReviewerModel) {
-				candidate = j
-				break
+			if !ModelAllowedForJob(j.AllowedModels, freshTok.ReviewerModel) {
+				continue
 			}
+			if myActiveClaims > 0 && ts-j.CreatedAt.Unix() < fairGraceSeconds && hasIdlePeerFor(j) {
+				continue
+			}
+			candidate = j
+			break
 		}
 		if candidate == nil {
 			if cancelledAny {

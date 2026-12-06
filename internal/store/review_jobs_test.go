@@ -289,4 +289,32 @@ func TestReviewJobResilienceAgainstTokenWaste(t *testing.T) {
 	if err != nil || done12.Status != "completed" || done12.SubmittedDiscord != "alice" {
 		t.Fatalf("late submission on unclaimed open job must succeed, got %+v err=%v", done12, err)
 	}
+
+	// 5. Fair load distribution: while tokB is online & idle, already-busy tokA defers claiming a
+	//    fresh (<5m) second job so tokB gets first crack; once tokB is busy (or job >= 5m old), tokA can claim.
+	if _, err := st.db.Exec(`UPDATE api_tokens SET last_used_at = ? WHERE id IN (?, ?)`, now(), tokA.ID, tokB.ID); err != nil {
+		t.Fatal(err)
+	}
+	run13, _ := st.StartWorkflowRun(WorkflowRun{WorkspaceID: ws.ID, Kind: "pr", EventNode: "ev", Item: 13, HeadSHA: "sha13", Graph: `{}`}, []string{"ev", "ext1"}, admin)
+	job13, _ := st.OpenReviewJob(ReviewJob{WorkspaceID: ws.ID, RunID: run13, NodeID: "ext1", ItemKind: "pr", ItemNumber: 13, HeadSHA: "sha13", Instruction: "r13", ExpiresAt: time.Now().Add(time.Hour)})
+	run14, _ := st.StartWorkflowRun(WorkflowRun{WorkspaceID: ws.ID, Kind: "pr", EventNode: "ev", Item: 14, HeadSHA: "sha14", Graph: `{}`}, []string{"ev", "ext1"}, admin)
+	job14, _ := st.OpenReviewJob(ReviewJob{WorkspaceID: ws.ID, RunID: run14, NodeID: "ext1", ItemKind: "pr", ItemNumber: 14, HeadSHA: "sha14", Instruction: "r14", ExpiresAt: time.Now().Add(time.Hour)})
+
+	if c13, err := st.ClaimReviewJob(ws.ID, 0, tokA, 15); err != nil || c13.ID != job13.ID {
+		t.Fatalf("idle tokA should claim job13: got %+v err=%v", c13, err)
+	}
+	// tokA already holds job13, tokB is online & idle, job14 is fresh -> tokA must defer!
+	if c14, err := st.ClaimReviewJob(ws.ID, 0, tokA, 15); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("already-busy tokA should defer fresh job14 while idle peer tokB is online: got %+v err=%v", c14, err)
+	}
+	// Idle tokB claims job14 immediately!
+	if c14b, err := st.ClaimReviewJob(ws.ID, 0, tokB, 15); err != nil || c14b.ID != job14.ID {
+		t.Fatalf("idle peer tokB should claim job14: got %+v err=%v", c14b, err)
+	}
+	// Now both tokA and tokB are busy (zero idle peers) -> tokA can immediately claim a 3rd fresh job!
+	run15, _ := st.StartWorkflowRun(WorkflowRun{WorkspaceID: ws.ID, Kind: "pr", EventNode: "ev", Item: 15, HeadSHA: "sha15", Graph: `{}`}, []string{"ev", "ext1"}, admin)
+	job15, _ := st.OpenReviewJob(ReviewJob{WorkspaceID: ws.ID, RunID: run15, NodeID: "ext1", ItemKind: "pr", ItemNumber: 15, HeadSHA: "sha15", Instruction: "r15", ExpiresAt: time.Now().Add(time.Hour)})
+	if c15, err := st.ClaimReviewJob(ws.ID, 0, tokA, 15); err != nil || c15.ID != job15.ID {
+		t.Fatalf("when no idle peers exist, busy tokA should claim job15 immediately: got %+v err=%v", c15, err)
+	}
 }
