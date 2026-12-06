@@ -1587,8 +1587,8 @@ func (s *Server) openPRStep(ctx context.Context, rs *runState, n workflow.Node, 
 
 // testStep runs a script on one of the workspace's machines, with the item's code, and waits.
 func (s *Server) testStep(ctx context.Context, rs *runState, t workflow.TestRunSettings, script string) stepOutcome {
-	m, err := s.st.Machine(t.Machine)
-	if err != nil || m.WorkspaceID != rs.ws.ID || m.Revoked {
+	m, err := s.st.MachineForWorkspace(t.Machine, rs.ws.ID)
+	if err != nil {
 		return stepOutcome{err: errors.New("the machine is no longer one of this workspace's; choose another")}
 	}
 	if !m.Enabled {

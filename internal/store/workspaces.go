@@ -413,8 +413,49 @@ func (s *Store) DeleteWorkspace(id int64) error {
 			}
 		}
 	}
-	if _, err := tx.Exec(`UPDATE reviewer_requests SET status = 'rejected', decided_at = ? WHERE workspace_id = ? AND status = 'pending'`, ts, id); err != nil {
+	if _, err := tx.Exec(`UPDATE reviewer_requests SET status = 'rejected', token_hash = '', decided_at = ? WHERE workspace_id = ? AND status = 'pending'`, ts, id); err != nil {
 		return err
+	}
+	// Strip deleted workspace ID from pending multi-repo reviewer_requests; reject & wipe token_hash if none remain.
+	rrRows, err := tx.Query(`SELECT id, workspace_ids FROM reviewer_requests WHERE status = 'pending' AND workspace_ids != ''`)
+	if err != nil {
+		return err
+	}
+	var rrFix []idPair
+	for rrRows.Next() {
+		var p idPair
+		if err := rrRows.Scan(&p.id, &p.raw); err == nil {
+			rrFix = append(rrFix, p)
+		}
+	}
+	rrRows.Close()
+	for _, p := range rrFix {
+		ids := parseWorkspaceIDList(p.raw)
+		var kept []int64
+		removed := false
+		for _, wid := range ids {
+			if wid == id {
+				removed = true
+				continue
+			}
+			kept = append(kept, wid)
+		}
+		if !removed {
+			continue
+		}
+		if len(kept) == 0 {
+			if _, err := tx.Exec(`UPDATE reviewer_requests SET workspace_id = 0, workspace_ids = '', status = 'rejected', token_hash = '', decided_at = ? WHERE id = ?`, ts, p.id); err != nil {
+				return err
+			}
+		} else {
+			var single int64
+			if len(kept) == 1 {
+				single = kept[0]
+			}
+			if _, err := tx.Exec(`UPDATE reviewer_requests SET workspace_id = ?, workspace_ids = ? WHERE id = ?`, single, formatWorkspaceIDList(kept), p.id); err != nil {
+				return err
+			}
+		}
 	}
 	// Strip deleted workspace ID from pending inference_requests; reject & wipe secrets if none remain.
 	irRows, err := tx.Query(`SELECT id, workspace_ids FROM inference_requests WHERE status = 'pending' AND workspace_ids != ''`)
@@ -453,8 +494,87 @@ func (s *Store) DeleteWorkspace(id int64) error {
 			}
 		}
 	}
-	if _, err := tx.Exec(`UPDATE hardware_requests SET status = 'rejected', token_hash = '', decided_at = ? WHERE workspace_id = ? AND status = 'pending'`, ts, id); err != nil {
+	// Strip deleted workspace ID from pending hardware_requests; reject & wipe token_hash if none remain.
+	hrRows, err := tx.Query(`SELECT id, workspace_id, workspace_ids FROM hardware_requests WHERE status = 'pending'`)
+	if err != nil {
 		return err
+	}
+	type hrRow struct {
+		id  int64
+		ws  int64
+		raw string
+	}
+	var hrFix []hrRow
+	for hrRows.Next() {
+		var r hrRow
+		if err := hrRows.Scan(&r.id, &r.ws, &r.raw); err == nil {
+			hrFix = append(hrFix, r)
+		}
+	}
+	hrRows.Close()
+	for _, r := range hrFix {
+		ids := parseWorkspaceIDList(r.raw)
+		if len(ids) == 0 && r.ws > 0 {
+			ids = []int64{r.ws}
+		}
+		var kept []int64
+		removed := false
+		for _, wid := range ids {
+			if wid == id {
+				removed = true
+				continue
+			}
+			kept = append(kept, wid)
+		}
+		if !removed {
+			continue
+		}
+		if len(kept) == 0 {
+			if _, err := tx.Exec(`UPDATE hardware_requests SET workspace_ids = '', status = 'rejected', token_hash = '', decided_at = ? WHERE id = ?`, ts, r.id); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(`UPDATE hardware_requests SET workspace_id = ?, workspace_ids = ? WHERE id = ?`, kept[0], formatWorkspaceIDList(kept), r.id); err != nil {
+				return err
+			}
+		}
+	}
+	// Strip deleted workspace ID from active contribute_invites; revoke if none remain.
+	ciRows, err := tx.Query(`SELECT id, workspace_ids FROM contribute_invites WHERE revoked_at = 0`)
+	if err != nil {
+		return err
+	}
+	var ciFix []idPair
+	for ciRows.Next() {
+		var p idPair
+		if err := ciRows.Scan(&p.id, &p.raw); err == nil {
+			ciFix = append(ciFix, p)
+		}
+	}
+	ciRows.Close()
+	for _, p := range ciFix {
+		ids := parseWorkspaceIDList(p.raw)
+		var kept []int64
+		removed := false
+		for _, wid := range ids {
+			if wid == id {
+				removed = true
+				continue
+			}
+			kept = append(kept, wid)
+		}
+		if !removed {
+			continue
+		}
+		if len(kept) == 0 {
+			if _, err := tx.Exec(`UPDATE contribute_invites SET workspace_ids = '', revoked_at = ? WHERE id = ?`, ts, p.id); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(`UPDATE contribute_invites SET workspace_ids = ? WHERE id = ?`, formatWorkspaceIDList(kept), p.id); err != nil {
+				return err
+			}
+		}
 	}
 	res, err := tx.Exec(`DELETE FROM workspaces WHERE id = ?`, id)
 	if err != nil {

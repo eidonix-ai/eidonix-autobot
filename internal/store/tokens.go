@@ -38,8 +38,9 @@ type APIToken struct {
 	WorkspaceIDs     []int64  // optional explicit multi-repo allowlist
 	WorkspaceName    string   // display label for single or multi-repo scope
 	ReviewerDiscord  string   // Discord username bound to a reviewer-scoped token
-	ReviewerModel    string // agreed frontier model bound to a reviewer-scoped token
-	WorkerState      string // ready, busy, exhausted, cooldown, or ""
+	ReviewerModel    string   // agreed frontier model bound to a reviewer-scoped token
+	CreditPublic     bool     // whether to credit ReviewerDiscord publicly on GitHub/dashboard (false = anonymous community contributor)
+	WorkerState      string   // ready, busy, exhausted, cooldown, or ""
 	QuotaShortPct    int    // 0..100 remaining in short/5h window, or -1 if unknown
 	QuotaShortReset  time.Time
 	QuotaWeeklyPct   int // 0..100 remaining in weekly window, or -1 if unknown
@@ -246,7 +247,7 @@ func scanAPIToken(row scanner) (*APIToken, error) {
 	var wsIDsRaw string
 	err := row.Scan(
 		&t.ID, &t.UserID, &t.Name, &t.Prefix, &t.Scope, &t.WorkspaceID, &wsIDsRaw, &wsName,
-		&t.ReviewerDiscord, &t.ReviewerModel,
+		&t.ReviewerDiscord, &t.ReviewerModel, &t.CreditPublic,
 		&t.WorkerState, &t.QuotaShortPct, &shortReset, &t.QuotaWeeklyPct, &weeklyReset, &cooldownUntil, &t.WorkerClient, &t.WorkerNote, &workerUpd,
 		&created, &expires, &lastUsed, &revoked,
 	)
@@ -284,47 +285,83 @@ func scanAPIToken(row scanner) (*APIToken, error) {
 }
 
 const apiTokenSelect = `SELECT t.id, t.user_id, t.name, t.prefix, t.scope, t.workspace_id, t.workspace_ids, w.name,
-	t.reviewer_discord, t.reviewer_model,
+	t.reviewer_discord, t.reviewer_model, t.credit_public,
 	t.worker_state, t.quota_short_pct, t.quota_short_reset, t.quota_weekly_pct, t.quota_weekly_reset, t.cooldown_until, t.worker_client, t.worker_note, t.worker_updated_at,
 	t.created_at, t.expires_at, t.last_used_at, t.revoked_at
 	FROM api_tokens t LEFT JOIN workspaces w ON w.id = t.workspace_id`
+
+// workspaceNameMap loads all workspace ID->name pairs in a single read-only query so listing
+// functions never issue nested queries while holding an open rows cursor (avoiding deadlocks on
+// SQLite's 1-connection writer pool).
+func (s *Store) workspaceNameMap() map[int64]string {
+	out := map[int64]string{}
+	rows, err := s.ro().Query(`SELECT id, name FROM workspaces`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var name string
+		if rows.Scan(&id, &name) == nil {
+			out[id] = name
+		}
+	}
+	return out
+}
+
+func formatWorkspaceNames(ids []int64, names map[int64]string) string {
+	var parts []string
+	for _, id := range ids {
+		if n := names[id]; n != "" {
+			parts = append(parts, n)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
 
 func (s *Store) fillTokenWorkspaceLabel(t *APIToken) {
 	if t == nil || len(t.WorkspaceIDs) == 0 {
 		return
 	}
-	var names []string
-	for _, id := range t.WorkspaceIDs {
-		if ws, err := s.WorkspaceByID(id); err == nil && ws != nil {
-			names = append(names, ws.Name)
-		}
-	}
-	if len(names) > 0 {
-		t.WorkspaceName = strings.Join(names, ", ")
+	if label := formatWorkspaceNames(t.WorkspaceIDs, s.workspaceNameMap()); label != "" {
+		t.WorkspaceName = label
 	}
 }
 
 func (s *Store) apiTokenByID(id int64) (*APIToken, error) {
-	return scanAPIToken(s.db.QueryRow(apiTokenSelect+` WHERE t.id = ?`, id))
+	return scanAPIToken(s.ro().QueryRow(apiTokenSelect+` WHERE t.id = ?`, id))
 }
 
 // APITokens lists all tokens belonging to userID, newest first.
 func (s *Store) APITokens(userID int64) ([]APIToken, error) {
-	rows, err := s.db.Query(apiTokenSelect+` WHERE t.user_id = ? ORDER BY t.created_at DESC, t.id DESC`, userID)
+	rows, err := s.ro().Query(apiTokenSelect+` WHERE t.user_id = ? ORDER BY t.created_at DESC, t.id DESC`, userID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var out []APIToken
 	for rows.Next() {
 		t, err := scanAPIToken(rows)
 		if err != nil {
+			rows.Close()
 			return nil, err
 		}
-		s.fillTokenWorkspaceLabel(t)
 		out = append(out, *t)
 	}
-	return out, rows.Err()
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	names := s.workspaceNameMap()
+	for i := range out {
+		if len(out[i].WorkspaceIDs) > 0 {
+			if label := formatWorkspaceNames(out[i].WorkspaceIDs, names); label != "" {
+				out[i].WorkspaceName = label
+			}
+		}
+	}
+	return out, nil
 }
 
 // RevokeAPIToken revokes a user's token.
@@ -500,7 +537,7 @@ func (s *Store) RecordAPITokenClient(tokenID int64, client string) {
 // tokens that can access at least one workspace in workspaceIDs (empty = all workspaces).
 func (s *Store) ActiveReviewerTokens(workspaceIDs []int64) ([]APIToken, error) {
 	ts := now()
-	rows, err := s.db.Query(apiTokenSelect+`
+	rows, err := s.ro().Query(apiTokenSelect+`
 		JOIN users u ON u.id = t.user_id
 		WHERE t.scope = 'reviewer' AND t.revoked_at = 0 AND (t.expires_at = 0 OR t.expires_at > ?) AND u.disabled = 0
 		ORDER BY t.worker_updated_at DESC, t.id ASC`, ts)
@@ -534,10 +571,22 @@ func (s *Store) ActiveReviewerTokens(workspaceIDs []int64) ([]APIToken, error) {
 				continue
 			}
 		}
-		s.fillTokenWorkspaceLabel(t)
 		out = append(out, *t)
 	}
-	return out, rows.Err()
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	names := s.workspaceNameMap()
+	for i := range out {
+		if len(out[i].WorkspaceIDs) > 0 {
+			if label := formatWorkspaceNames(out[i].WorkspaceIDs, names); label != "" {
+				out[i].WorkspaceName = label
+			}
+		}
+	}
+	return out, nil
 }
 
 // AddEvent records a line in a workspace's audit history.

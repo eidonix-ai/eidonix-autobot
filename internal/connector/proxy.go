@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -17,48 +18,92 @@ import (
 	"time"
 )
 
+const (
+	proxyMaxJobWireBytes = 24 << 20 // JSON envelope limit (covers 12 MiB raw body base64-encoded + metadata)
+	proxyMaxReplyBytes   = 32 << 20 // max local backend reply size forwarded to Autobot
+)
+
 // ProxyConfig configures `autobot-connector proxy`, which creates an outbound HTTPS long-poll
 // inference tunnel from inside the donor's private network to Autobot (zero inbound ports needed).
 type ProxyConfig struct {
-	AutobotURL    string
-	Token         string
-	LocalEndpoint string
-	LocalAPIKey   string
-	AllowedModels map[string]bool // empty = allow all models exposed by LocalEndpoint
-	MaxConcurrent int
+	AutobotURL     string
+	Token          string
+	LocalEndpoint  string
+	LocalAPIKey    string
+	AllowedModels  map[string]bool // empty = allow all models exposed by LocalEndpoint
+	AllowDecisions bool            // opt-in for /decisions and /systemone routes (false = chat + /models only)
+	MaxConcurrent  int
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "localhost" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func validateControlURL(raw string) (string, string, error) {
+	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", "", errors.New("AUTOBOT_URL must be an absolute URL (e.g. https://autobot.eidonix.com)")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", errors.New("AUTOBOT_URL must not contain credentials, query strings, or fragments")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && !(scheme == "http" && isLoopbackHost(u.Hostname())) {
+		return "", "", errors.New("AUTOBOT_URL must use https:// for remote hosts (http:// is only allowed for localhost/loopback)")
+	}
+	return raw, scheme + "://" + u.Host, nil
+}
+
+func validateLocalURL(raw string) (string, string, error) {
+	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", "", errors.New("LOCAL_ENDPOINT must be an http:// or https:// base URL (e.g. http://127.0.0.1:8080/v1)")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", errors.New("LOCAL_ENDPOINT must not contain URL credentials, query strings, or fragments (use LOCAL_API_KEY instead)")
+	}
+	return raw, strings.ToLower(u.Scheme) + "://" + u.Host, nil
 }
 
 // ProxyConfigFromEnv reads inference proxy settings from environment variables.
 func ProxyConfigFromEnv() (ProxyConfig, error) {
 	cfg := ProxyConfig{
-		AutobotURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("AUTOBOT_URL")), "/"),
 		Token:         strings.TrimSpace(os.Getenv("INFERENCE_TOKEN")),
-		LocalEndpoint: strings.TrimRight(strings.TrimSpace(os.Getenv("LOCAL_ENDPOINT")), "/"),
 		LocalAPIKey:   strings.TrimSpace(os.Getenv("LOCAL_API_KEY")),
 		MaxConcurrent: 2,
 	}
-	if cfg.AutobotURL == "" {
-		return cfg, errors.New("AUTOBOT_URL is required (e.g. https://autobot.eidonix.com)")
-	}
-	if _, err := url.ParseRequestURI(cfg.AutobotURL); err != nil {
-		return cfg, fmt.Errorf("invalid AUTOBOT_URL: %w", err)
+	var err error
+	if cfg.AutobotURL, _, err = validateControlURL(os.Getenv("AUTOBOT_URL")); err != nil {
+		return cfg, err
 	}
 	if cfg.Token == "" {
 		return cfg, errors.New("INFERENCE_TOKEN is required (generated on /contribute/inference)")
 	}
-	if cfg.LocalEndpoint == "" {
-		return cfg, errors.New("LOCAL_ENDPOINT is required (e.g. http://127.0.0.1:8080/v1)")
+	if cfg.LocalEndpoint, _, err = validateLocalURL(os.Getenv("LOCAL_ENDPOINT")); err != nil {
+		return cfg, err
 	}
-	if _, err := url.ParseRequestURI(cfg.LocalEndpoint); err != nil {
-		return cfg, fmt.Errorf("invalid LOCAL_ENDPOINT: %w", err)
-	}
-	if raw := strings.TrimSpace(os.Getenv("ALLOWED_MODELS")); raw != "" {
+	if raw, set := os.LookupEnv("ALLOWED_MODELS"); set && strings.TrimSpace(raw) != "" {
 		cfg.AllowedModels = map[string]bool{}
 		for _, part := range strings.Split(raw, ",") {
 			if m := strings.TrimSpace(part); m != "" {
 				cfg.AllowedModels[m] = true
 			}
 		}
+		if len(cfg.AllowedModels) == 0 {
+			return cfg, errors.New("ALLOWED_MODELS was set but contained no valid model IDs (refusing to fail open)")
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("ALLOW_DECISIONS")); strings.EqualFold(raw, "true") || raw == "1" {
+		cfg.AllowDecisions = true
 	}
 	if raw := strings.TrimSpace(os.Getenv("MAX_CONCURRENT")); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -78,14 +123,24 @@ type proxyJob struct {
 	Body        []byte `json:"body,omitempty"`
 }
 
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
 // RunProxy starts MaxConcurrent outbound worker loops forwarding allowed inference routes to LocalEndpoint.
 func RunProxy(ctx context.Context, cfg ProxyConfig) error {
+	var err error
+	var safeAutobot, safeLocal string
+	if cfg.AutobotURL, safeAutobot, err = validateControlURL(cfg.AutobotURL); err != nil {
+		return err
+	}
+	if cfg.LocalEndpoint, safeLocal, err = validateLocalURL(cfg.LocalEndpoint); err != nil {
+		return err
+	}
 	if cfg.MaxConcurrent <= 0 {
 		cfg.MaxConcurrent = 2
 	}
-	log.Printf("autobot-connector proxy: connecting %d worker(s) to %s -> %s", cfg.MaxConcurrent, cfg.AutobotURL, cfg.LocalEndpoint)
-	pollClient := &http.Client{Timeout: 40 * time.Second}
-	localClient := &http.Client{Timeout: 10 * time.Minute}
+	log.Printf("autobot-connector proxy: connecting %d worker(s) to %s -> %s", cfg.MaxConcurrent, safeAutobot, safeLocal)
+	pollClient := &http.Client{Timeout: 40 * time.Second, CheckRedirect: noRedirect}
+	localClient := &http.Client{Timeout: 10 * time.Minute, CheckRedirect: noRedirect}
 
 	var wg sync.WaitGroup
 	for i := 0; i < cfg.MaxConcurrent; i++ {
@@ -99,10 +154,12 @@ func RunProxy(ctx context.Context, cfg ProxyConfig) error {
 	return nil
 }
 
-func allowedProxyPath(p string) bool {
+func allowedProxyPath(p string, allowDecisions bool) bool {
 	switch p {
-	case "/models", "/chat/completions", "/decisions", "/systemone":
+	case "/models", "/chat/completions":
 		return true
+	case "/decisions", "/systemone":
+		return allowDecisions
 	}
 	return false
 }
@@ -151,7 +208,7 @@ func proxyWorkerLoop(ctx context.Context, slot int, cfg ProxyConfig, pollClient,
 			continue
 		}
 		var job proxyJob
-		decErr := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&job)
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, proxyMaxJobWireBytes)).Decode(&job)
 		resp.Body.Close()
 		if decErr != nil || job.ID == "" {
 			log.Printf("[slot %d] invalid job payload: %v", slot, decErr)
@@ -167,21 +224,86 @@ func proxyWorkerLoop(ctx context.Context, slot int, cfg ProxyConfig, pollClient,
 	}
 }
 
+// extractExactModel enforces one exact lowercase "model" string field in a JSON object body
+// (rejecting missing, empty, non-string, or case-variant duplicate model keys).
+func extractExactModel(body []byte) (string, error) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return "", errors.New("empty inference request body")
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return "", errors.New("invalid JSON request body")
+	}
+	var found string
+	for k, v := range obj {
+		if strings.EqualFold(k, "model") {
+			if k != "model" {
+				return "", errors.New("non-canonical model field")
+			}
+			var s string
+			if err := json.Unmarshal(v, &s); err != nil || strings.TrimSpace(s) == "" {
+				return "", errors.New("model field must be a non-empty string")
+			}
+			found = strings.TrimSpace(s)
+		}
+	}
+	if found == "" {
+		return "", errors.New("missing model field")
+	}
+	return found, nil
+}
+
+// filterModelsResponse filters an OpenAI /v1/models JSON response to only models in allowed.
+func filterModelsResponse(body []byte, allowed map[string]bool) []byte {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
+		return body
+	}
+	rawData, ok := top["data"]
+	if !ok {
+		return body
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(rawData, &items); err != nil {
+		return body
+	}
+	kept := make([]json.RawMessage, 0, len(items))
+	for _, it := range items {
+		var meta struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(it, &meta) == nil && allowed[strings.TrimSpace(meta.ID)] {
+			kept = append(kept, it)
+		}
+	}
+	b, err := json.Marshal(kept)
+	if err != nil {
+		return body
+	}
+	top["data"] = b
+	out, err := json.Marshal(top)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
 func executeLocalProxyJob(ctx context.Context, cfg ProxyConfig, localClient *http.Client, job proxyJob) (int, string, []byte) {
-	if !allowedProxyPath(job.Path) {
+	if !allowedProxyPath(job.Path, cfg.AllowDecisions) {
+		if job.Path == "/decisions" || job.Path == "/systemone" {
+			return http.StatusNotFound, "application/json", []byte(`{"error":"route disabled on local connector"}`)
+		}
 		return http.StatusForbidden, "application/json", []byte(`{"error":"route not allowed by local connector"}`)
 	}
 	if job.Method != http.MethodGet && job.Method != http.MethodPost {
 		return http.StatusMethodNotAllowed, "application/json", []byte(`{"error":"method not allowed"}`)
 	}
-	if len(cfg.AllowedModels) > 0 && job.Method == http.MethodPost && len(job.Body) > 0 {
-		var meta struct {
-			Model string `json:"model"`
+	if len(cfg.AllowedModels) > 0 && job.Method == http.MethodPost {
+		model, err := extractExactModel(job.Body)
+		if err != nil {
+			return http.StatusBadRequest, "application/json", []byte(`{"error":"` + err.Error() + `"}`)
 		}
-		if err := json.Unmarshal(job.Body, &meta); err != nil || strings.TrimSpace(meta.Model) == "" {
-			return http.StatusBadRequest, "application/json", []byte(`{"error":"missing model field"}`)
-		}
-		if !cfg.AllowedModels[strings.TrimSpace(meta.Model)] {
+		if !cfg.AllowedModels[model] {
 			return http.StatusForbidden, "application/json", []byte(`{"error":"model not in local ALLOWED_MODELS allowlist"}`)
 		}
 	}
@@ -207,13 +329,22 @@ func executeLocalProxyJob(ctx context.Context, cfg ProxyConfig, localClient *htt
 		return http.StatusBadGateway, "text/plain; charset=utf-8", []byte("local backend unreachable: " + err.Error())
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return http.StatusBadGateway, "text/plain; charset=utf-8", []byte("local backend attempted a redirect (blocked)")
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, proxyMaxReplyBytes+1))
 	if err != nil {
 		return http.StatusBadGateway, "text/plain; charset=utf-8", []byte("failed reading local backend reply")
+	}
+	if len(b) > proxyMaxReplyBytes {
+		return http.StatusBadGateway, "text/plain; charset=utf-8", []byte("local backend reply exceeded 32 MiB limit")
 	}
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
 		ct = "application/json"
+	}
+	if job.Method == http.MethodGet && job.Path == "/models" && resp.StatusCode == http.StatusOK && len(cfg.AllowedModels) > 0 {
+		b = filterModelsResponse(b, cfg.AllowedModels)
 	}
 	return resp.StatusCode, ct, b
 }

@@ -767,7 +767,7 @@ func (s *Server) scanCanvasPRConflicts(ctx context.Context, ws *store.Workspace)
 							}
 						}
 					}
-					if ts == "" {
+					if ts == "" && (strings.EqualFold(after, "rebase_nudge") || strings.EqualFold(after, "prconfnudge1")) {
 						if c, cerr := s.st.CaseByNumber(ws.ID, pr.Number); cerr == nil && c != nil {
 							vals, _ := s.st.CaseValues(c.UUID)
 							if strings.EqualFold(vals["rebase_requested_sha"], pr.HeadSHA) && vals["rebase_requested_at"] != "" {

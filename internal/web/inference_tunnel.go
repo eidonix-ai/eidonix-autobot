@@ -17,10 +17,17 @@ import (
 
 const (
 	tunnelPollTimeout   = 25 * time.Second
-	tunnelReplyGrace    = 3 * time.Second // brief reconnect grace while worker re-enters /poll
-	tunnelMaxReqBytes   = 16 << 20        // 16 MiB max inference request body
-	tunnelMaxReplyBytes = 32 << 20        // 32 MiB max inference reply body
+	tunnelReplyGrace    = 3 * time.Second  // brief reconnect grace while a worker re-enters /poll after replying
+	tunnelWorkerLease   = 2 * time.Minute  // max silence for a taken job before worker is no longer counted alive
+	tunnelMaxReqBytes   = 12 << 20         // 12 MiB raw request body (~16 MiB base64 JSON envelope)
+	tunnelMaxReplyBytes = 32 << 20         // 32 MiB max inference reply body
+	tunnelQueueCap      = 16               // bounded per-provider pending queue
 )
+
+type tunnelKey struct {
+	provID int64
+	gen    string
+}
 
 // tunnelJob is a single HTTP request dispatched across the outbound inference tunnel.
 type tunnelJob struct {
@@ -38,60 +45,134 @@ type tunnelReply struct {
 }
 
 type tunnelInflight struct {
-	providerID int64
+	key        tunnelKey
 	ch         chan *tunnelReply
+	taken      bool      // true once an authenticated connector actually claimed this job via /poll
+	takenAt    time.Time // when taken by a worker
+	replying   bool      // true once a valid reply handler has reserved this job to read the body
 }
 
 type tunnelProviderState struct {
 	queue     chan *tunnelJob
-	polling   int
-	inflight  int
+	done      chan struct{} // closed on Invalidate(provID) to wake active polls & fail callers immediately
+	polling   int           // active /poll goroutines
+	busy      int           // jobs currently taken by a connector (tracked strictly on worker pickup, never caller enqueue)
 	lastReply time.Time
 }
 
-// inferenceTunnelHub bridges in-process HTTP calls addressed to http://tunnel.autobot.internal/p/<id>/v1/*
-// to outbound long-polling autobot-connector proxy workers authenticated by per-provider tunnel tokens.
+// inferenceTunnelHub bridges in-process HTTP calls addressed to
+// http://tunnel.autobot.internal/p/<id>/<gen>/v1/* to outbound long-polling autobot-connector
+// proxy workers authenticated by per-provider tunnel tokens.
 type inferenceTunnelHub struct {
 	mu       sync.Mutex
-	byProv   map[int64]*tunnelProviderState
+	byKey    map[tunnelKey]*tunnelProviderState
 	inflight map[string]*tunnelInflight
 }
 
 func newInferenceTunnelHub() *inferenceTunnelHub {
 	return &inferenceTunnelHub{
-		byProv:   map[int64]*tunnelProviderState{},
+		byKey:    map[tunnelKey]*tunnelProviderState{},
 		inflight: map[string]*tunnelInflight{},
 	}
 }
 
-func (h *inferenceTunnelHub) stateLocked(provID int64) *tunnelProviderState {
-	st := h.byProv[provID]
+func (h *inferenceTunnelHub) stateLocked(k tunnelKey) *tunnelProviderState {
+	st := h.byKey[k]
 	if st == nil {
-		st = &tunnelProviderState{queue: make(chan *tunnelJob, 32)}
-		h.byProv[provID] = st
+		st = &tunnelProviderState{
+			queue: make(chan *tunnelJob, tunnelQueueCap),
+			done:  make(chan struct{}),
+		}
+		h.byKey[k] = st
 	}
 	return st
 }
 
-// OnlineWorkers returns the number of currently active (polling or mid-request) connector workers
-// for provID, or 0 if the tunnel is offline.
+// Invalidate immediately closes all active tunnel generations for provID (called on DeleteProvider),
+// waking active polls and failing any waiting callers so a deleted provider ID can never leak
+// prompts or accept replies for a replacement provider.
+func (h *inferenceTunnelHub) Invalidate(provID int64) {
+	if h == nil || provID <= 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for k, st := range h.byKey {
+		if k.provID != provID {
+			continue
+		}
+		select {
+		case <-st.done:
+		default:
+			close(st.done)
+		}
+		delete(h.byKey, k)
+	}
+	for jobID, inf := range h.inflight {
+		if inf.key.provID != provID {
+			continue
+		}
+		delete(h.inflight, jobID)
+		select {
+		case inf.ch <- &tunnelReply{
+			Status:      http.StatusServiceUnavailable,
+			ContentType: "text/plain; charset=utf-8",
+			Body:        []byte("inference tunnel provider was deleted"),
+		}:
+		default:
+		}
+	}
+}
+
+func (h *inferenceTunnelHub) onlineLocked(k tunnelKey, st *tunnelProviderState) bool {
+	if st == nil {
+		return false
+	}
+	if st.polling > 0 {
+		return true
+	}
+	if !st.lastReply.IsZero() && time.Since(st.lastReply) < tunnelReplyGrace {
+		return true
+	}
+	if st.busy > 0 {
+		now := time.Now()
+		for _, inf := range h.inflight {
+			if inf.key == k && inf.taken && now.Sub(inf.takenAt) < tunnelWorkerLease {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// OnlineWorkers returns the number of active connector workers for provID (across its current generation).
 func (h *inferenceTunnelHub) OnlineWorkers(provID int64) int {
 	if h == nil || provID <= 0 {
 		return 0
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	st := h.byProv[provID]
-	if st == nil {
-		return 0
+	total := 0
+	now := time.Now()
+	for k, st := range h.byKey {
+		if k.provID != provID {
+			continue
+		}
+		liveBusy := 0
+		if st.busy > 0 {
+			for _, inf := range h.inflight {
+				if inf.key == k && inf.taken && now.Sub(inf.takenAt) < tunnelWorkerLease {
+					liveBusy++
+				}
+			}
+		}
+		n := st.polling + liveBusy
+		if n == 0 && !st.lastReply.IsZero() && now.Sub(st.lastReply) < tunnelReplyGrace {
+			n = 1
+		}
+		total += n
 	}
-	if n := st.polling + st.inflight; n > 0 {
-		return n
-	}
-	if !st.lastReply.IsZero() && time.Since(st.lastReply) < tunnelReplyGrace {
-		return 1
-	}
-	return 0
+	return total
 }
 
 // allowedTunnelPath restricts tunneled requests strictly to OpenAI/Autobot inference routes.
@@ -103,30 +184,37 @@ func allowedTunnelPath(p string) bool {
 	return false
 }
 
-// parseTunnelRequestPath parses "/p/<providerID>/v1<subpath>" and validates subpath against the allowlist.
-func parseTunnelRequestPath(rawPath string) (int64, string, error) {
+// parseTunnelRequestPath parses "/p/<providerID>/<gen>/v1<subpath>" (or legacy "/p/<providerID>/v1<subpath>")
+// and validates subpath against the allowlist.
+func parseTunnelRequestPath(rawPath string) (tunnelKey, string, error) {
 	if !strings.HasPrefix(rawPath, "/p/") {
-		return 0, "", errors.New("invalid tunnel path")
+		return tunnelKey{}, "", errors.New("invalid tunnel path")
 	}
 	rest := strings.TrimPrefix(rawPath, "/p/")
 	idStr, after, ok := strings.Cut(rest, "/")
 	if !ok {
-		return 0, "", errors.New("invalid tunnel path")
+		return tunnelKey{}, "", errors.New("invalid tunnel path")
 	}
 	provID, err := strconv.ParseInt(idStr, 10, 64)
 	if err != nil || provID <= 0 {
-		return 0, "", errors.New("invalid tunnel provider id")
+		return tunnelKey{}, "", errors.New("invalid tunnel provider id")
 	}
+	var gen string
 	sub := "/" + after
-	if strings.HasPrefix(sub, "/v1/") {
-		sub = strings.TrimPrefix(sub, "/v1")
-	} else if sub == "/v1" {
-		return 0, "", errors.New("missing tunnel route")
+	if !strings.HasPrefix(sub, "/v1/") {
+		// Expect "<gen>/v1/<route>"
+		g, afterGen, hasGen := strings.Cut(after, "/")
+		if !hasGen || g == "" || !strings.HasPrefix("/"+afterGen, "/v1/") {
+			return tunnelKey{}, "", errors.New("invalid tunnel generation path")
+		}
+		gen = g
+		sub = "/" + afterGen
 	}
+	sub = strings.TrimPrefix(sub, "/v1")
 	if !allowedTunnelPath(sub) {
-		return 0, "", fmt.Errorf("tunnel route %q is not permitted", sub)
+		return tunnelKey{}, "", fmt.Errorf("tunnel route %q is not permitted", sub)
 	}
-	return provID, sub, nil
+	return tunnelKey{provID: provID, gen: gen}, sub, nil
 }
 
 // RoundTrip implements http.RoundTripper for requests addressed to tunnel.autobot.internal.
@@ -137,13 +225,39 @@ func (h *inferenceTunnelHub) RoundTrip(req *http.Request) (*http.Response, error
 	if req.URL.RawQuery != "" {
 		return nil, errors.New("query strings are not permitted on inference tunnel routes")
 	}
-	provID, subPath, err := parseTunnelRequestPath(req.URL.Path)
+	key, subPath, err := parseTunnelRequestPath(req.URL.Path)
 	if err != nil {
 		return nil, err
 	}
 	if req.Method != http.MethodGet && req.Method != http.MethodPost {
 		return nil, fmt.Errorf("method %s is not permitted on inference tunnel", req.Method)
 	}
+
+	// Fast admission check BEFORE reading up to 12 MiB of request body!
+	h.mu.Lock()
+	st := h.byKey[key]
+	if !h.onlineLocked(key, st) {
+		h.mu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Status:     "503 Service Unavailable",
+			Header:     http.Header{"Content-Type": []string{"text/plain; charset=utf-8"}},
+			Body:       io.NopCloser(strings.NewReader("inference tunnel connector is offline")),
+			Request:    req,
+		}, nil
+	}
+	if len(st.queue) >= cap(st.queue) {
+		h.mu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Status:     "503 Service Unavailable",
+			Header:     http.Header{"Content-Type": []string{"text/plain; charset=utf-8"}},
+			Body:       io.NopCloser(strings.NewReader("inference tunnel queue is full")),
+			Request:    req,
+		}, nil
+	}
+	h.mu.Unlock()
+
 	var bodyBytes []byte
 	if req.Body != nil {
 		defer req.Body.Close()
@@ -152,7 +266,7 @@ func (h *inferenceTunnelHub) RoundTrip(req *http.Request) (*http.Response, error
 			return nil, rerr
 		}
 		if len(b) > tunnelMaxReqBytes {
-			return nil, errors.New("inference tunnel request exceeds 16 MiB limit")
+			return nil, errors.New("inference tunnel request exceeds 12 MiB limit")
 		}
 		bodyBytes = b
 	}
@@ -165,9 +279,8 @@ func (h *inferenceTunnelHub) RoundTrip(req *http.Request) (*http.Response, error
 	replyCh := make(chan *tunnelReply, 1)
 
 	h.mu.Lock()
-	st := h.stateLocked(provID)
-	online := st.polling > 0 || st.inflight > 0 || (!st.lastReply.IsZero() && time.Since(st.lastReply) < tunnelReplyGrace)
-	if !online {
+	st = h.byKey[key]
+	if !h.onlineLocked(key, st) {
 		h.mu.Unlock()
 		return &http.Response{
 			StatusCode: http.StatusServiceUnavailable,
@@ -177,22 +290,6 @@ func (h *inferenceTunnelHub) RoundTrip(req *http.Request) (*http.Response, error
 			Request:    req,
 		}, nil
 	}
-	h.inflight[jobID] = &tunnelInflight{providerID: provID, ch: replyCh}
-	st.inflight++
-	q := st.queue
-	h.mu.Unlock()
-
-	defer func() {
-		h.mu.Lock()
-		if _, ok := h.inflight[jobID]; ok {
-			delete(h.inflight, jobID)
-			if s := h.byProv[provID]; s != nil && s.inflight > 0 {
-				s.inflight--
-			}
-		}
-		h.mu.Unlock()
-	}()
-
 	job := &tunnelJob{
 		ID:          jobID,
 		Method:      req.Method,
@@ -200,12 +297,34 @@ func (h *inferenceTunnelHub) RoundTrip(req *http.Request) (*http.Response, error
 		ContentType: req.Header.Get("Content-Type"),
 		Body:        bodyBytes,
 	}
-
 	select {
-	case q <- job:
-	case <-req.Context().Done():
-		return nil, req.Context().Err()
+	case st.queue <- job:
+	default:
+		h.mu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Status:     "503 Service Unavailable",
+			Header:     http.Header{"Content-Type": []string{"text/plain; charset=utf-8"}},
+			Body:       io.NopCloser(strings.NewReader("inference tunnel queue is full")),
+			Request:    req,
+		}, nil
 	}
+	h.inflight[jobID] = &tunnelInflight{key: key, ch: replyCh}
+	doneCh := st.done
+	h.mu.Unlock()
+
+	defer func() {
+		h.mu.Lock()
+		if inf, ok := h.inflight[jobID]; ok {
+			if inf.taken {
+				if s := h.byKey[key]; s != nil && s.busy > 0 {
+					s.busy--
+				}
+			}
+			delete(h.inflight, jobID)
+		}
+		h.mu.Unlock()
+	}()
 
 	select {
 	case rep := <-replyCh:
@@ -225,54 +344,63 @@ func (h *inferenceTunnelHub) RoundTrip(req *http.Request) (*http.Response, error
 			ContentLength: int64(len(rep.Body)),
 			Request:       req,
 		}, nil
+	case <-doneCh:
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Status:     "503 Service Unavailable",
+			Header:     http.Header{"Content-Type": []string{"text/plain; charset=utf-8"}},
+			Body:       io.NopCloser(strings.NewReader("inference tunnel was closed")),
+			Request:    req,
+		}, nil
 	case <-req.Context().Done():
 		return nil, req.Context().Err()
 	}
 }
 
-func (s *Server) authInferenceTunnel(w http.ResponseWriter, r *http.Request) (int64, bool) {
+func (s *Server) authInferenceTunnel(w http.ResponseWriter, r *http.Request) (tunnelKey, bool) {
 	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
 	if !strings.HasPrefix(hdr, "Bearer ") {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"error":"missing bearer inference tunnel token"}`))
-		return 0, false
+		return tunnelKey{}, false
 	}
 	tok := strings.TrimSpace(strings.TrimPrefix(hdr, "Bearer "))
-	provID, pending, err := s.st.LookupInferenceTunnelToken(tok)
+	provID, gen, pending, err := s.st.LookupInferenceTunnelToken(tok)
 	if pending {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte(`{"error":"inference tunnel token is pending maintainer approval"}`))
-		return 0, false
+		return tunnelKey{}, false
 	}
 	if err != nil || provID <= 0 {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"error":"invalid or revoked inference tunnel token"}`))
-		return 0, false
+		return tunnelKey{}, false
 	}
-	return provID, true
+	return tunnelKey{provID: provID, gen: gen}, true
 }
 
 // inferenceTunnelPoll holds an outbound request from autobot-connector proxy until a request
-// arrives for its provider (200 JSON) or the poll timeout elapses (204 No Content).
+// arrives for its (providerID, generation) or the poll timeout elapses (204 No Content).
 func (s *Server) inferenceTunnelPoll(w http.ResponseWriter, r *http.Request) {
-	provID, ok := s.authInferenceTunnel(w, r)
+	key, ok := s.authInferenceTunnel(w, r)
 	if !ok {
 		return
 	}
 	h := s.infTunnel
 	h.mu.Lock()
-	st := h.stateLocked(provID)
+	st := h.stateLocked(key)
 	st.polling++
 	q := st.queue
+	doneCh := st.done
 	h.mu.Unlock()
 
 	defer func() {
 		h.mu.Lock()
-		if s := h.byProv[provID]; s != nil && s.polling > 0 {
-			s.polling--
+		if cur := h.byKey[key]; cur != nil && cur.polling > 0 {
+			cur.polling--
 		}
 		h.mu.Unlock()
 	}()
@@ -283,15 +411,29 @@ func (s *Server) inferenceTunnelPoll(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case job := <-q:
-			// Skip jobs whose HTTP caller already timed out/cancelled while queued.
+			// Verify the caller is still waiting and mark worker pickup atomically.
 			h.mu.Lock()
-			_, stillWaiting := h.inflight[job.ID]
+			inf, stillWaiting := h.inflight[job.ID]
+			if stillWaiting && inf.key == key {
+				inf.taken = true
+				inf.takenAt = time.Now()
+				if cur := h.byKey[key]; cur != nil {
+					cur.busy++
+				}
+			} else {
+				stillWaiting = false
+			}
 			h.mu.Unlock()
 			if !stillWaiting {
 				continue
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(job)
+			return
+		case <-doneCh:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"inference tunnel provider was revoked"}`))
 			return
 		case <-timer.C:
 			w.WriteHeader(http.StatusNoContent)
@@ -303,8 +445,9 @@ func (s *Server) inferenceTunnelPoll(w http.ResponseWriter, r *http.Request) {
 }
 
 // inferenceTunnelReply receives the local backend's HTTP response for an in-flight tunneled job.
+// Ownership and job reservation are checked BEFORE reading the response body to prevent memory DoS.
 func (s *Server) inferenceTunnelReply(w http.ResponseWriter, r *http.Request) {
-	provID, ok := s.authInferenceTunnel(w, r)
+	key, ok := s.authInferenceTunnel(w, r)
 	if !ok {
 		return
 	}
@@ -313,9 +456,46 @@ func (s *Server) inferenceTunnelReply(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+
+	h := s.infTunnel
+	h.mu.Lock()
+	inf, exists := h.inflight[jobID]
+	if !exists || inf.key != key || inf.replying {
+		h.mu.Unlock()
+		http.NotFound(w, r)
+		return
+	}
+	// Reserve this job atomically BEFORE reading up to 32 MiB from the wire.
+	inf.replying = true
+	h.mu.Unlock()
+
 	r.Body = http.MaxBytesReader(w, r.Body, tunnelMaxReplyBytes)
 	body, err := io.ReadAll(r.Body)
+
+	h.mu.Lock()
+	curInf, stillThere := h.inflight[jobID]
+	if stillThere && curInf == inf {
+		delete(h.inflight, jobID)
+		if st := h.byKey[key]; st != nil {
+			if inf.taken && st.busy > 0 {
+				st.busy--
+			}
+			st.lastReply = time.Now()
+		}
+	}
+	h.mu.Unlock()
+
 	if err != nil {
+		if stillThere && curInf == inf {
+			select {
+			case inf.ch <- &tunnelReply{
+				Status:      http.StatusBadGateway,
+				ContentType: "text/plain; charset=utf-8",
+				Body:        []byte("tunnel reply unreadable or exceeded 32 MiB limit"),
+			}:
+			default:
+			}
+		}
 		http.Error(w, "reply too large or unreadable", http.StatusBadRequest)
 		return
 	}
@@ -327,26 +507,11 @@ func (s *Server) inferenceTunnelReply(w http.ResponseWriter, r *http.Request) {
 	}
 	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
 
-	h := s.infTunnel
-	h.mu.Lock()
-	inf, exists := h.inflight[jobID]
-	if !exists || inf.providerID != provID {
-		h.mu.Unlock()
-		http.NotFound(w, r)
-		return
-	}
-	delete(h.inflight, jobID)
-	if st := h.byProv[provID]; st != nil {
-		if st.inflight > 0 {
-			st.inflight--
+	if stillThere && curInf == inf {
+		select {
+		case inf.ch <- &tunnelReply{Status: status, ContentType: ct, Body: body}:
+		default:
 		}
-		st.lastReply = time.Now()
-	}
-	h.mu.Unlock()
-
-	select {
-	case inf.ch <- &tunnelReply{Status: status, ContentType: ct, Body: body}:
-	default:
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

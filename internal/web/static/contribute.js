@@ -16,6 +16,7 @@ document.addEventListener("click", function (ev) {
   var form = document.querySelector("[data-inf-form]");
   if (!form) return;
   var directBox = form.querySelector('[data-mode-only="direct"]');
+  var directInputs = directBox ? directBox.querySelectorAll("input, select, textarea") : [];
   var directReq = form.querySelectorAll("[data-direct-required]");
   var submitBtn = form.querySelector("[data-inf-submit]");
 
@@ -23,8 +24,14 @@ document.addEventListener("click", function (ev) {
     var checked = form.querySelector('input[name="mode"]:checked');
     var isDirect = checked && checked.value === "direct";
     if (directBox) directBox.classList.toggle("is-hidden", !isDirect);
-    for (var i = 0; i < directReq.length; i++) {
-      directReq[i].required = !!isDirect;
+    for (var i = 0; i < directInputs.length; i++) {
+      directInputs[i].disabled = !isDirect;
+      if (!isDirect && directInputs[i].type === "password") {
+        directInputs[i].value = "";
+      }
+    }
+    for (var j = 0; j < directReq.length; j++) {
+      directReq[j].required = !!isDirect;
     }
     if (submitBtn) {
       submitBtn.textContent = isDirect ? "Submit Endpoint for Approval" : "Generate Pending Tunnel Token";

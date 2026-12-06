@@ -413,6 +413,8 @@ func (s *Server) fillReviewCreditTag(rs *runState, n workflow.Node, msg string, 
 				)
 				if disc := strings.TrimSpace(job.SubmittedDiscord); disc != "" {
 					badge += fmt.Sprintf(" <sub>via @%s</sub>", disc)
+				} else {
+					badge += " <sub>via community contributor</sub>"
 				}
 				values["run:review_credit"] = badge
 				return

@@ -31,6 +31,7 @@ type repoAccess struct {
 }
 
 type repoFacts struct {
+	repoName string // workspace repo name when checked, preventing stale visibility across renames/rowid reuse
 	private  bool
 	readable bool   // Autobot can read the repository (and so its secret file)
 	secret   string // "" when the repository has none Autobot can read
@@ -46,10 +47,10 @@ func (s *Server) facts(ctx context.Context, ws *store.Workspace) repoFacts {
 	s.access.mu.Lock()
 	f, ok := s.access.byWS[ws.ID]
 	s.access.mu.Unlock()
-	if ok && time.Since(f.at) < repoFactsTTL {
+	if ok && f.repoName == ws.Name && time.Since(f.at) < repoFactsTTL {
 		return f
 	}
-	if ok {
+	if ok && f.repoName == ws.Name {
 		// Stale-while-revalidate: serve the last verified answer immediately and refresh asynchronously.
 		wsCopy := *ws
 		go func() {
@@ -64,7 +65,7 @@ func (s *Server) facts(ctx context.Context, ws *store.Workspace) repoFacts {
 }
 
 func (s *Server) refreshRepoFacts(ctx context.Context, ws *store.Workspace) repoFacts {
-	f := repoFacts{private: true, at: time.Now()}
+	f := repoFacts{repoName: ws.Name, private: true, at: time.Now()}
 	checked := false
 	token, err := s.token(ws)
 	switch {

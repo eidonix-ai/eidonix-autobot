@@ -1,13 +1,13 @@
 {{define "head"}}<script src="/static/contribute.js" defer></script>{{end}}
 {{define "content"}}
 <nav class="contrib-nav" aria-label="Ways to contribute">
-  <a href="/contribute" class="contrib-tab">Frontier Reviews</a>
-  <a href="/contribute/hardware" class="contrib-tab active" aria-current="page">Donate Test Hardware</a>
-  <a href="/contribute/inference" class="contrib-tab">Donate Inference</a>
+  <a href="/contribute{{.InviteQuery}}" class="contrib-tab">Frontier Reviews</a>
+  <a href="/contribute/hardware{{.InviteQuery}}" class="contrib-tab active" aria-current="page">Donate Test Hardware</a>
+  <a href="/contribute/inference{{.InviteQuery}}" class="contrib-tab">Donate Inference</a>
 </nav>
 
 <div class="contrib-hero">
-  <span class="contrib-kicker">Community Hardware</span>
+  <span class="contrib-kicker">{{if .InviteLabel}}{{.InviteLabel}} · {{end}}Community Hardware</span>
   <h1>Donate GPU hardware for PR testing</h1>
   <p class="contrib-lead">Help verify pull requests on real hardware by attaching a dedicated Linux GPU machine using Autobot's outbound-only Docker connector — no Autobot account needed. Generate a pending connector token below, set up your isolated Docker stack right away, and it activates automatically once a workspace maintainer approves it.</p>
   {{if .PublicWorkspaces}}
@@ -83,10 +83,12 @@ MODELS_DIR=/home/you/.cache/huggingface/hub</pre>
 
   <div class="contrib-block">
     <div class="contrib-block-head">
-      <strong>Step 4 · Start and confirm container isolation</strong>
+      <strong>Step 4 · Ensure your <code>WORK_IMAGE</code> exists locally, then start &amp; verify isolation</strong>
       <button type="button" class="secondary contrib-copy" data-copy="hw-run">Copy commands</button>
     </div>
-    <pre id="hw-run" class="code">docker compose pull &amp;&amp; docker compose up -d
+    <pre id="hw-run" class="code"># First build or pull the repository's donor work image named in WORK_IMAGE above
+# (see https://github.com/eidonix-ai/autobot-connector for the donor work image Dockerfile).
+docker compose pull &amp;&amp; docker compose up -d
 docker compose run --rm connector check</pre>
   </div>
 
@@ -98,7 +100,8 @@ docker compose run --rm connector check</pre>
   <section class="panel contrib-form-card">
     <h2>Register a Test Machine</h2>
     <p class="hint">No Autobot account required. Generates an inactive <code>abm_</code> connector token so you can set up and verify Docker isolation before maintainer approval.</p>
-    <form method="post" action="/contribute/hardware" class="contrib-form">
+    <form method="post" action="/contribute/hardware{{.InviteQuery}}" class="contrib-form">
+      {{if .InviteSlug}}<input type="hidden" name="invite" value="{{.InviteSlug}}">{{end}}
       <label class="contrib-field">
         <span>Discord username</span>
         <input name="donor_discord" value="{{if .Form}}{{.Form.Get "donor_discord"}}{{end}}" placeholder="e.g. your_discord_handle" maxlength="64" required autocomplete="off">
@@ -110,16 +113,23 @@ docker compose run --rm connector check</pre>
       </label>
 
       {{if .PublicWorkspaces}}
-      <label class="contrib-field">
-        <span>Repository to test</span>
-        {{$selWS := ""}}{{if .Form}}{{$selWS = .Form.Get "workspace_id"}}{{end}}
-        <select name="workspace_id" required>
+      <fieldset class="contrib-fieldset">
+        <legend>Repositories to test <span class="muted">(select one or more)</span></legend>
+        <div class="contrib-repo-grid">
           {{range .PublicWorkspaces}}
-          <option value="{{.ID}}"{{if eq $selWS (printf "%d" .ID)}} selected{{end}}>{{.Name}}</option>
+          <label class="contrib-repo-opt">
+            <input type="checkbox" name="workspace_ids" value="{{.ID}}"{{if index $.SelectedWS .ID}} checked{{end}}>
+            <span>{{.Name}}</span>
+          </label>
           {{end}}
-        </select>
-      </label>
+        </div>
+      </fieldset>
       {{end}}
+
+      <label class="contrib-repo-opt">
+        <input type="checkbox" name="credit_public"{{if .CreditPublic}} checked{{end}}>
+        <span>Include my Discord handle in the workspace machine note <span class="muted">(uncheck to stay anonymous)</span></span>
+      </label>
 
       <label class="contrib-field">
         <span>Hardware specs &amp; notes <span class="muted">(GPUs, VRAM, architecture, driver, available hours)</span></span>
@@ -160,11 +170,11 @@ docker compose run --rm connector check</pre>
 <section class="contrib-more" aria-label="Other ways to contribute">
   <h2>Other ways to contribute</h2>
   <div class="contrib-other-grid">
-    <a href="/contribute" class="panel contrib-other-card">
+    <a href="/contribute{{.InviteQuery}}" class="panel contrib-other-card">
       <strong>Donate Frontier PR Reviews &rarr;</strong>
       <p>Use spare capacity in your own official Antigravity (<code>agy</code>) or Codex client to review open-source PRs over sandboxed MCP.</p>
     </a>
-    <a href="/contribute/inference" class="panel contrib-other-card">
+    <a href="/contribute/inference{{.InviteQuery}}" class="panel contrib-other-card">
       <strong>Donate Inference on Your Hardware &rarr;</strong>
       <p>Lend local GPU inference via an outbound <code>autobot-connector proxy</code> tunnel or a direct HTTPS endpoint behind <strong>go-llm-proxy</strong>.</p>
     </a>

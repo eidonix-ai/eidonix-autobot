@@ -49,6 +49,8 @@ type Provider struct {
 	RoutesChecked  time.Time // when that was last asked; zero if never
 	MaxConcurrent  int       // optional concurrency cap across runs; 0 = unlimited
 	IsTunnel       bool      // backed by an outbound autobot-connector inference tunnel
+	TunnelGen      string    // immutable generation token for tunnel routing
+	DonatedOrigin  string    // origin bound to a donated direct API key (empty for owner-entered keys)
 }
 
 // Text reports whether the provider answers chat requests (the text models an agent uses).
@@ -145,7 +147,7 @@ func ValidModelID(id string) bool {
 	return !strings.ContainsFunc(id, func(r rune) bool { return !unicode.IsPrint(r) || unicode.IsSpace(r) })
 }
 
-const providerCols = `p.id, p.owner_id, ` + authorName + `, p.name, p.kind, p.endpoint, length(p.api_key) > 0, p.updated_at, p.decisions_route, p.systemone_route, p.routes_checked, p.max_concurrent, length(p.tunnel_token_hash) > 0`
+const providerCols = `p.id, p.owner_id, ` + authorName + `, p.name, p.kind, p.endpoint, length(p.api_key) > 0, p.updated_at, p.decisions_route, p.systemone_route, p.routes_checked, p.max_concurrent, length(p.tunnel_token_hash) > 0, p.tunnel_gen, p.donated_origin`
 
 const providerFrom = ` FROM providers p LEFT JOIN users u ON u.id = p.owner_id`
 
@@ -153,7 +155,7 @@ func scanProvider(row scanner, extra ...any) (*Provider, error) {
 	var p Provider
 	var at, checked int64
 	dest := append([]any{&p.ID, &p.OwnerID, &p.Owner, &p.Name, &p.Kind, &p.Endpoint, &p.HasKey, &at,
-		&p.DecisionsRoute, &p.SystemOneRoute, &checked, &p.MaxConcurrent, &p.IsTunnel}, extra...)
+		&p.DecisionsRoute, &p.SystemOneRoute, &checked, &p.MaxConcurrent, &p.IsTunnel, &p.TunnelGen, &p.DonatedOrigin}, extra...)
 	if err := row.Scan(dest...); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -286,13 +288,22 @@ func (s *Store) UpdateProvider(id int64, e ProviderEdit) error {
 	}
 	defer tx.Rollback()
 	var owner int64
-	var isTunnel bool
-	if err := tx.QueryRow(`SELECT owner_id, length(tunnel_token_hash) > 0 FROM providers WHERE id = ?`, id).Scan(&owner, &isTunnel); errors.Is(err, sql.ErrNoRows) {
+	var isTunnel, hasKey bool
+	var tunnelGen, donatedOrigin string
+	if err := tx.QueryRow(`SELECT owner_id, length(tunnel_token_hash) > 0, length(api_key) > 0, tunnel_gen, donated_origin FROM providers WHERE id = ?`, id).
+		Scan(&owner, &isTunnel, &hasKey, &tunnelGen, &donatedOrigin); errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	} else if err != nil {
 		return err
 	}
 	if isTunnel {
+		if e.Kind != "" && e.Kind != KindOpenAI {
+			return invalid("Outbound tunnel providers only support the OpenAI-compatible API.")
+		}
+		if strings.TrimSpace(e.Key) != "" {
+			return invalid("Outbound tunnel providers do not store an API key in Autobot; configure LOCAL_API_KEY on your connector instead.")
+		}
+		e.Kind = KindOpenAI
 		e.Endpoint = "https://placeholder.example.com" // satisfy checkProviderEdit, then restore canonical tunnel URL
 	}
 	e, err = checkProviderEdit(e)
@@ -300,15 +311,26 @@ func (s *Store) UpdateProvider(id int64, e ProviderEdit) error {
 		return err
 	}
 	if isTunnel {
-		e.Endpoint = TunnelEndpoint(id)
+		e.Endpoint = TunnelEndpoint(id, tunnelGen)
+	}
+	// Donated direct API keys are bound to their approved origin so a maintainer cannot redirect
+	// a donor's saved API key to another host without replacing or clearing the key.
+	if donatedOrigin != "" && hasKey && e.Key == "" && !e.RemoveKey {
+		if endpointOrigin(e.Endpoint) != donatedOrigin {
+			return invalid("Cannot change the endpoint host while keeping a donated API key; enter a replacement key or remove the saved key first.")
+		}
 	}
 	if taken, err := nameTaken(tx, owner, e.Name, id); err != nil {
 		return err
 	} else if taken {
 		return invalid("You already have another provider named %s.", e.Name)
 	}
-	res, err := tx.Exec(`UPDATE providers SET name = ?, kind = ?, endpoint = ?, max_concurrent = ?, updated_at = ? WHERE id = ?`,
-		e.Name, e.Kind, e.Endpoint, e.MaxConcurrent, now(), id)
+	newOrigin := donatedOrigin
+	if e.Key != "" || e.RemoveKey {
+		newOrigin = ""
+	}
+	res, err := tx.Exec(`UPDATE providers SET name = ?, kind = ?, endpoint = ?, max_concurrent = ?, donated_origin = ?, updated_at = ? WHERE id = ?`,
+		e.Name, e.Kind, e.Endpoint, e.MaxConcurrent, newOrigin, now(), id)
 	if err != nil {
 		return err
 	}

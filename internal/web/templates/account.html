@@ -73,7 +73,7 @@
 <tbody>
 {{range .PendingReviewerRequests}}
 <tr>
-  <td><code>@{{.ReviewerDiscord}}</code></td>
+  <td><code>@{{.ReviewerDiscord}}</code>{{if not .CreditPublic}}<br><span class="rev-pill muted">Anonymous public credit</span>{{end}}</td>
   <td><code>{{.ReviewerModel}}</code></td>
   <td><code>{{.Prefix}}…</code></td>
   <td>{{if .WorkspaceName}}{{.WorkspaceName}}{{else}}<span class="muted">all eligible repos</span>{{end}}</td>
@@ -84,9 +84,9 @@
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
       <div class="approve-ws-list">
         {{$req := .}}
-        {{range $.Workspaces}}
-        <label class="approve-ws-opt"><input type="checkbox" name="workspace_ids" value="{{.ID}}"{{if $req.HasWorkspace .ID}} checked{{end}}> {{.Name}}</label>
-        {{end}}
+        {{range $.Workspaces}}{{if $req.HasWorkspace .ID}}
+        <label class="approve-ws-opt"><input type="checkbox" name="workspace_ids" value="{{.ID}}" checked> {{.Name}}</label>
+        {{end}}{{end}}
       </div>
       <input type="hidden" name="ttl_days" value="90">
       <button>Approve</button>
@@ -112,7 +112,7 @@
 <tbody>
 {{range .PendingInferenceRequests}}
 <tr>
-  <td><code>@{{.DonorDiscord}}</code><br><span class="muted">{{tsShort .CreatedAt}}</span></td>
+  <td><code>@{{.DonorDiscord}}</code>{{if not .CreditPublic}}<br><span class="rev-pill muted">Anonymous</span>{{end}}<br><span class="muted">{{tsShort .CreatedAt}}</span></td>
   <td><strong>{{.Name}}</strong><br>{{if eq .Mode "tunnel"}}<span class="rev-pill info">Outbound tunnel</span>{{else}}<span class="rev-pill">Direct HTTPS</span>{{end}}</td>
   <td>{{if eq .Mode "tunnel"}}<code>{{.TokenPrefix}}…</code><br><span class="muted">autobot-connector proxy</span>{{else}}<code>{{.Endpoint}}</code><br><span class="muted">API key: {{if .HasKey}}encrypted{{else}}none{{end}}</span>{{end}}</td>
   <td><code>{{.Models}}</code></td>
@@ -123,9 +123,9 @@
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
       <div class="approve-ws-list">
         {{$req := .}}
-        {{range $.Workspaces}}
-        <label class="approve-ws-opt"><input type="checkbox" name="workspace_ids" value="{{.ID}}"{{if $req.HasWorkspace .ID}} checked{{end}}> {{.Name}}</label>
-        {{end}}
+        {{range $.Workspaces}}{{if $req.HasWorkspace .ID}}
+        <label class="approve-ws-opt"><input type="checkbox" name="workspace_ids" value="{{.ID}}" checked> {{.Name}}</label>
+        {{end}}{{end}}
       </div>
       <input type="hidden" name="max_concurrent" value="{{.MaxConcurrent}}">
       <button>Approve</button>
@@ -151,7 +151,7 @@
 <tbody>
 {{range .PendingHardwareRequests}}
 <tr>
-  <td><code>@{{.DonorDiscord}}</code><br><span class="muted">{{tsShort .CreatedAt}}</span></td>
+  <td><code>@{{.DonorDiscord}}</code>{{if not .CreditPublic}}<br><span class="rev-pill muted">Anonymous</span>{{end}}<br><span class="muted">{{tsShort .CreatedAt}}</span></td>
   <td><strong>{{.Name}}</strong></td>
   <td><code>{{.TokenPrefix}}…</code></td>
   <td>{{.WorkspaceName}}</td>
@@ -159,7 +159,12 @@
   <td>
     <form method="post" action="/account/hardware-requests/{{.ID}}/approve">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
-      <input type="hidden" name="workspace_id" value="{{.WorkspaceID}}">
+      <div class="approve-ws-list">
+        {{$req := .}}
+        {{range $.Workspaces}}{{if $req.HasWorkspace .ID}}
+        <label class="approve-ws-opt"><input type="checkbox" name="workspace_ids" value="{{.ID}}" checked> {{.Name}}</label>
+        {{end}}{{end}}
+      </div>
       <button>Approve</button>
     </form>
     <form method="post" action="/account/hardware-requests/{{.ID}}/reject" class="spaced">
@@ -173,6 +178,45 @@
 </table>
 </div>
 {{end}}
+
+<h3 id="contribute-invites" class="spaced">Shareable Repo-Scoped Contribute Links</h3>
+<p class="hint">Generate a public link scoped to a specific set of repositories so donors only see the repos you want to invite them to (works across Frontier Reviews, Test Hardware, and Local Inference).</p>
+{{if .ContributeInvites}}
+<div class="scroll">
+<table class="list">
+<thead><tr><th>Label</th><th>Scoped repositories</th><th>Shareable link</th><th>Created</th><th></th></tr></thead>
+<tbody>
+{{range .ContributeInvites}}
+<tr>
+  <td>{{if .Label}}<strong>{{.Label}}</strong>{{else}}<span class="muted">Scoped invite</span>{{end}}</td>
+  <td>{{.WorkspaceName}}</td>
+  <td><code>{{$.SiteURL}}/c/{{.Slug}}</code></td>
+  <td>{{tsShort .CreatedAt}}</td>
+  <td>
+    <form method="post" action="/account/contribute-invites/{{.ID}}/revoke">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <button class="danger">Revoke</button>
+    </form>
+  </td>
+</tr>
+{{end}}
+</tbody>
+</table>
+</div>
+{{end}}
+<form method="post" action="/account/contribute-invites" class="stack spaced">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>Link label (optional) <input name="label" placeholder="e.g. Flare Community" maxlength="80" autocomplete="off"></label>
+  <fieldset class="contrib-fieldset">
+    <legend>Repositories included in this link</legend>
+    <div class="contrib-repo-grid">
+      {{range .Workspaces}}
+      <label class="contrib-repo-opt"><input type="checkbox" name="workspace_ids" value="{{.ID}}" checked> <span>{{.Name}}</span></label>
+      {{end}}
+    </div>
+  </fieldset>
+  <button>Create shareable contribute link</button>
+</form>
 
 <h3 id="reviewer-tokens" class="spaced">External Reviewer MCP Token</h3>
 <p class="hint">Issue a tightly sandboxed <code>reviewer</code> MCP token directly, or share <a href="/contribute">/contribute</a> so trusted contributors can generate their own pending token for you to approve above.</p>

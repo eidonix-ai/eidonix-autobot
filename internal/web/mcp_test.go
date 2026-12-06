@@ -741,6 +741,9 @@ func TestExternalReviewMCPWorkerEndToEnd(t *testing.T) {
 	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(raw(g)), derek); err != nil {
 		t.Fatal(err)
 	}
+	if err := e.st.SetWorkflowLive(ws.ID, workflow.PR, true, derek); err != nil {
+		t.Fatal(err)
+	}
 	const sha = "abcd1234abcd1234abcd1234abcd1234abcd1234"
 	now := time.Now().UTC()
 	_ = e.st.SaveItem(ws.ID, store.Item{
@@ -941,6 +944,12 @@ func TestExternalReviewMCPWorkerEndToEnd(t *testing.T) {
 	}
 
 	// 8. Public /contribute landing hub: strict model allowlist, pending inert token, maintainer approval, + hardware/inference cross-links!
+	if _, err := e.st.SaveWorkflow(ws2.ID, workflow.PR, 0, string(raw(g)), derek); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetWorkflowLive(ws2.ID, workflow.PR, true, derek); err != nil {
+		t.Fatal(err)
+	}
 	anon := e.browser()
 	gCode, gHTML := anon.get("/contribute")
 	if gCode != http.StatusOK || !strings.Contains(gHTML, "gemini-4-neon") || !strings.Contains(gHTML, "gpt-6.2-astra") || !strings.Contains(gHTML, "gpt-6.0-astra") {
@@ -963,10 +972,12 @@ func TestExternalReviewMCPWorkerEndToEnd(t *testing.T) {
 	if badCode != http.StatusBadRequest {
 		t.Fatalf("POST /contribute with disallowed model: want 400, got %d", badCode)
 	}
-	// Valid public request generates an inert pending token.
+	// Valid public request generates an inert pending token (requires explicit repo selection).
 	okCode, _, okHTML := anon.post("/contribute", url.Values{
 		"reviewer_discord": {"community_dev"},
 		"reviewer_model":   {"gpt-6.2-astra"},
+		"workspace_ids":    {fmt.Sprint(ws.ID), fmt.Sprint(ws2.ID)},
+		"credit_public":    {"on"},
 		"note":             {"Running codex on my workstation"},
 	})
 	if okCode != http.StatusOK || !strings.Contains(okHTML, "Pending maintainer approval") {

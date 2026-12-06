@@ -556,18 +556,17 @@ func (s *Server) WarmMergeGates(ctx context.Context) {
 		// Fast 1-call-per-repo scan catches externally merged/closed PRs before fetching per-PR gates.
 		s.syncRecentPRStates(wctx, wss)
 		rawItems, err := s.st.MergeReadyPRs(ids)
-		if err != nil || len(rawItems) == 0 {
-			return
-		}
-		var ready []store.MergeReadyItem
-		for _, it := range rawItems {
-			verdict, _ := effectiveMergeVerdict(it)
-			if verdict == "ready" && !prIsStale(it.HeadSHA, it.ReviewedSHA) {
-				ready = append(ready, it)
+		if err == nil && len(rawItems) > 0 {
+			var ready []store.MergeReadyItem
+			for _, it := range rawItems {
+				verdict, _ := effectiveMergeVerdict(it)
+				if verdict == "ready" && !prIsStale(it.HeadSHA, it.ReviewedSHA) {
+					ready = append(ready, it)
+				}
 			}
-		}
-		if len(ready) > 0 {
-			_ = s.fetchPRGates(wctx, wsByID, ready, 35*time.Second)
+			if len(ready) > 0 {
+				_ = s.fetchPRGates(wctx, wsByID, ready, 35*time.Second)
+			}
 		}
 		hctx, hcancel := context.WithTimeout(ctx, 45*time.Second)
 		defer hcancel()

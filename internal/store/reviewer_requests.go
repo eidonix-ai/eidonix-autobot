@@ -35,11 +35,12 @@ func IsPublicReviewerModel(model string) bool {
 type ReviewerRequest struct {
 	ID              int64
 	Prefix          string
-	WorkspaceID     int64   // 0 = all workspaces (unless WorkspaceIDs is non-empty)
-	WorkspaceIDs    []int64 // optional explicit multi-repo selection
+	WorkspaceID     int64   // 0 = multi-repo (see WorkspaceIDs)
+	WorkspaceIDs    []int64 // explicit multi-repo selection
 	WorkspaceName   string  // human-readable repository list
 	ReviewerDiscord string
 	ReviewerModel   string
+	CreditPublic    bool
 	Note            string
 	Status          string // pending, approved, rejected
 	CreatedAt       time.Time
@@ -48,16 +49,16 @@ type ReviewerRequest struct {
 	TokenID         int64
 }
 
-// HasWorkspace reports whether wsID is selected on this request (or the request is for all repos).
+// HasWorkspace reports whether wsID is selected on this request.
 func (r ReviewerRequest) HasWorkspace(wsID int64) bool {
 	if len(r.WorkspaceIDs) > 0 {
 		return slices.Contains(r.WorkspaceIDs, wsID)
 	}
-	return r.WorkspaceID == 0 || r.WorkspaceID == wsID
+	return r.WorkspaceID > 0 && r.WorkspaceID == wsID
 }
 
 const reviewerRequestSelect = `SELECT r.id, r.prefix, r.workspace_id, r.workspace_ids, COALESCE(w.name, ''),
-	r.reviewer_discord, r.reviewer_model, r.note, r.status, r.created_at,
+	r.reviewer_discord, r.reviewer_model, r.credit_public, r.note, r.status, r.created_at,
 	COALESCE(r.decided_by, 0), r.decided_at, COALESCE(r.token_id, 0)
 	FROM reviewer_requests r LEFT JOIN workspaces w ON w.id = r.workspace_id`
 
@@ -67,7 +68,7 @@ func scanReviewerRequest(row scanner) (*ReviewerRequest, error) {
 	var wsIDsRaw string
 	err := row.Scan(
 		&r.ID, &r.Prefix, &r.WorkspaceID, &wsIDsRaw, &r.WorkspaceName,
-		&r.ReviewerDiscord, &r.ReviewerModel, &r.Note, &r.Status, &created,
+		&r.ReviewerDiscord, &r.ReviewerModel, &r.CreditPublic, &r.Note, &r.Status, &created,
 		&r.DecidedBy, &decided, &r.TokenID,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -91,35 +92,35 @@ func (s *Store) fillRequestWorkspaceLabel(r *ReviewerRequest) {
 	if r == nil || len(r.WorkspaceIDs) == 0 {
 		return
 	}
-	var names []string
-	for _, id := range r.WorkspaceIDs {
-		if ws, err := s.WorkspaceByID(id); err == nil && ws != nil {
-			names = append(names, ws.Name)
-		}
-	}
-	if len(names) > 0 {
-		r.WorkspaceName = strings.Join(names, ", ")
+	if label := formatWorkspaceNames(r.WorkspaceIDs, s.workspaceNameMap()); label != "" {
+		r.WorkspaceName = label
 	}
 }
 
-// CreateReviewerRequest mints an inert pending reviewer token request for a single workspaceID
-// (or 0 for all eligible workspaces).
-func (s *Store) CreateReviewerRequest(workspaceID int64, discord, model, note string) (*ReviewerRequest, string, error) {
+// CreateReviewerRequest creates a pending public reviewer request for a single workspaceID.
+func (s *Store) CreateReviewerRequest(workspaceID int64, reviewerDiscord, reviewerModel, note string) (*ReviewerRequest, string, error) {
 	var ids []int64
 	if workspaceID > 0 {
 		ids = []int64{workspaceID}
 	}
-	return s.CreateReviewerRequestMulti(ids, discord, model, note)
+	return s.CreateReviewerRequestWithCredit(ids, reviewerDiscord, reviewerModel, note, true)
 }
 
-// CreateReviewerRequestMulti mints an inert pending reviewer token request via /contribute for
-// an explicit multi-select slice of workspaceIDs (empty = all eligible workspaces).
-func (s *Store) CreateReviewerRequestMulti(workspaceIDs []int64, discord, model, note string) (*ReviewerRequest, string, error) {
-	discord = strings.TrimPrefix(strings.TrimSpace(discord), "@")
-	model = strings.TrimSpace(model)
+// CreateReviewerRequestMulti creates a pending public reviewer token request scoped to an explicit
+// list of workspaceIDs with public credit enabled.
+func (s *Store) CreateReviewerRequestMulti(workspaceIDs []int64, reviewerDiscord, reviewerModel, note string) (*ReviewerRequest, string, error) {
+	return s.CreateReviewerRequestWithCredit(workspaceIDs, reviewerDiscord, reviewerModel, note, true)
+}
+
+// CreateReviewerRequestWithCredit creates a pending public reviewer token request atomically
+// validating workspace existence and the global pending queue cap inside a single transaction.
+func (s *Store) CreateReviewerRequestWithCredit(workspaceIDs []int64, reviewerDiscord, reviewerModel, note string, creditPublic bool) (*ReviewerRequest, string, error) {
+	discord := strings.TrimPrefix(strings.TrimSpace(reviewerDiscord), "@")
+	model := strings.TrimSpace(reviewerModel)
 	note = strings.TrimSpace(note)
-	if discord == "" || utf8.RuneCountInString(discord) > 64 || strings.ContainsFunc(discord, unicode.IsControl) {
-		return nil, "", invalid("Enter your Discord username (up to 64 characters).")
+
+	if discord == "" || utf8.RuneCountInString(discord) > 64 || strings.ContainsFunc(discord, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) {
+		return nil, "", invalid("Enter your Discord username (1 to 64 characters, no spaces).")
 	}
 	if !IsPublicReviewerModel(model) {
 		return nil, "", invalid("Choose one of the accepted models: gemini-4-neon, gpt-6.2-astra, or gpt-6.0-astra.")
@@ -136,19 +137,11 @@ func (s *Store) CreateReviewerRequestMulti(workspaceIDs []int64, discord, model,
 		if seen[id] {
 			continue
 		}
-		if _, err := s.WorkspaceByID(id); err != nil {
-			return nil, "", invalid("One of the selected repositories does not exist.")
-		}
 		seen[id] = true
 		cleanIDs = append(cleanIDs, id)
 	}
-
-	var pendingCount int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM reviewer_requests WHERE status = 'pending'`).Scan(&pendingCount); err != nil {
-		return nil, "", err
-	}
-	if pendingCount >= 50 {
-		return nil, "", invalid("Too many pending reviewer requests are waiting for approval; please ask a maintainer in Discord.")
+	if len(cleanIDs) == 0 {
+		return nil, "", invalid("Select at least one repository you would like to review.")
 	}
 
 	var buf [24]byte
@@ -163,10 +156,33 @@ func (s *Store) CreateReviewerRequestMulti(workspaceIDs []int64, discord, model,
 		singleWS = cleanIDs[0]
 	}
 	wsIDsStr := formatWorkspaceIDList(cleanIDs)
-	res, err := s.db.Exec(`INSERT INTO reviewer_requests
-		(prefix, token_hash, workspace_id, workspace_ids, reviewer_discord, reviewer_model, note, status, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
-		prefix, hashAPIToken(raw), singleWS, wsIDsStr, discord, model, note, ts)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, "", err
+	}
+	defer tx.Rollback()
+
+	for _, id := range cleanIDs {
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = ?)`, id).Scan(&exists); err != nil {
+			return nil, "", err
+		}
+		if !exists {
+			return nil, "", invalid("One of the selected repositories does not exist.")
+		}
+	}
+	var pendingCount int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM reviewer_requests WHERE status = 'pending'`).Scan(&pendingCount); err != nil {
+		return nil, "", err
+	}
+	if pendingCount >= 50 {
+		return nil, "", invalid("Too many pending reviewer requests are waiting for approval; please ask a maintainer in Discord.")
+	}
+	res, err := tx.Exec(`INSERT INTO reviewer_requests
+		(prefix, token_hash, workspace_id, workspace_ids, reviewer_discord, reviewer_model, credit_public, note, status, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+		prefix, hashAPIToken(raw), singleWS, wsIDsStr, discord, model, creditPublic, note, ts)
 	if err != nil {
 		return nil, "", err
 	}
@@ -174,8 +190,11 @@ func (s *Store) CreateReviewerRequestMulti(workspaceIDs []int64, discord, model,
 	if err != nil {
 		return nil, "", err
 	}
-	req, err := scanReviewerRequest(s.db.QueryRow(reviewerRequestSelect+` WHERE r.id = ?`, id))
+	req, err := scanReviewerRequest(tx.QueryRow(reviewerRequestSelect+` WHERE r.id = ?`, id))
 	if err != nil {
+		return nil, "", err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, "", err
 	}
 	s.fillRequestWorkspaceLabel(req)
@@ -183,14 +202,13 @@ func (s *Store) CreateReviewerRequestMulti(workspaceIDs []int64, discord, model,
 }
 
 // PendingReviewerRequestByRawToken reports whether rawToken belongs to a still-pending public
-// reviewer request (used by /mcp to return a clear "pending approval" message without exposing
-// any workspace data).
+// reviewer request.
 func (s *Store) PendingReviewerRequestByRawToken(raw string) (*ReviewerRequest, error) {
 	raw = strings.TrimSpace(raw)
 	if !strings.HasPrefix(raw, "ab_") || len(raw) < 20 {
 		return nil, ErrNotFound
 	}
-	req, err := scanReviewerRequest(s.db.QueryRow(reviewerRequestSelect+` WHERE r.token_hash = ? AND r.status = 'pending'`, hashAPIToken(raw)))
+	req, err := scanReviewerRequest(s.ro().QueryRow(reviewerRequestSelect+` WHERE r.token_hash = ? AND r.token_hash != '' AND r.status = 'pending'`, hashAPIToken(raw)))
 	if err != nil {
 		return nil, err
 	}
@@ -199,13 +217,12 @@ func (s *Store) PendingReviewerRequestByRawToken(raw string) (*ReviewerRequest, 
 }
 
 // PendingReviewerRequests lists pending reviewer requests that a user with access to workspaceIDs
-// may approve or reject (empty slice = all workspaces when isAdmin).
+// may approve or reject. Non-admins only see requests where they belong to every requested workspace.
 func (s *Store) PendingReviewerRequests(workspaceIDs []int64, isAdmin bool) ([]ReviewerRequest, error) {
-	rows, err := s.db.Query(reviewerRequestSelect + ` WHERE r.status = 'pending' ORDER BY r.created_at DESC, r.id DESC`)
+	rows, err := s.ro().Query(reviewerRequestSelect + ` WHERE r.status = 'pending' ORDER BY r.created_at DESC, r.id DESC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	allow := map[int64]bool{}
 	for _, id := range workspaceIDs {
 		allow[id] = true
@@ -214,32 +231,43 @@ func (s *Store) PendingReviewerRequests(workspaceIDs []int64, isAdmin bool) ([]R
 	for rows.Next() {
 		r, err := scanReviewerRequest(rows)
 		if err != nil {
+			rows.Close()
 			return nil, err
 		}
 		if !isAdmin {
-			if len(allow) == 0 {
+			if len(r.WorkspaceIDs) == 0 {
 				continue
 			}
-			if len(r.WorkspaceIDs) > 0 {
-				matched := false
-				for _, id := range r.WorkspaceIDs {
-					if allow[id] {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					continue
+			ok := true
+			for _, id := range r.WorkspaceIDs {
+				if !allow[id] {
+					ok = false
+					break
 				}
 			}
+			if !ok {
+				continue
+			}
 		}
-		s.fillRequestWorkspaceLabel(r)
 		out = append(out, *r)
 	}
-	return out, rows.Err()
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	names := s.workspaceNameMap()
+	for i := range out {
+		if len(out[i].WorkspaceIDs) > 0 {
+			if label := formatWorkspaceNames(out[i].WorkspaceIDs, names); label != "" {
+				out[i].WorkspaceName = label
+			}
+		}
+	}
+	return out, nil
 }
 
-// ApproveReviewerRequest promotes a pending request for a single workspaceID (0 = all workspaces).
+// ApproveReviewerRequest promotes a pending request for a single workspaceID.
 func (s *Store) ApproveReviewerRequest(reqID int64, approver *User, targetWorkspaceID int64, ttlDays int) (*APIToken, error) {
 	var ids []int64
 	if targetWorkspaceID > 0 {
@@ -249,8 +277,9 @@ func (s *Store) ApproveReviewerRequest(reqID int64, approver *User, targetWorksp
 }
 
 // ApproveReviewerRequestMulti promotes a pending public reviewer request into an active
-// reviewer-scoped api_tokens row owned by approver, restricted to targetWorkspaceIDs (empty =
-// all workspaces accessible to approver).
+// reviewer-scoped api_tokens row owned by approver. Destination workspaces MUST be non-empty,
+// within the requested scope (for non-admins and to prevent widening to private repos), and within
+// approver's workspace membership.
 func (s *Store) ApproveReviewerRequestMulti(reqID int64, approver *User, targetWorkspaceIDs []int64, ttlDays int) (*APIToken, error) {
 	if approver == nil {
 		return nil, invalid("Sign in to approve reviewer requests.")
@@ -261,35 +290,14 @@ func (s *Store) ApproveReviewerRequestMulti(reqID int64, approver *User, targetW
 	var cleanIDs []int64
 	seen := map[int64]bool{}
 	for _, id := range targetWorkspaceIDs {
-		if id <= 0 {
+		if id <= 0 || seen[id] {
 			continue
-		}
-		if seen[id] {
-			continue
-		}
-		if _, err := s.WorkspaceByID(id); err != nil {
-			return nil, invalid("One of the selected workspaces does not exist.")
 		}
 		seen[id] = true
 		cleanIDs = append(cleanIDs, id)
 	}
-	if !approver.IsAdmin {
-		allowed, err := s.Workspaces(approver)
-		if err != nil {
-			return nil, err
-		}
-		if len(allowed) == 0 {
-			return nil, invalid("You do not have access to any workspace.")
-		}
-		allowSet := map[int64]bool{}
-		for _, w := range allowed {
-			allowSet[w.ID] = true
-		}
-		for _, id := range cleanIDs {
-			if !allowSet[id] {
-				return nil, invalid("You do not have access to all selected workspaces.")
-			}
-		}
+	if len(cleanIDs) == 0 {
+		return nil, invalid("Select at least one repository to approve for this reviewer.")
 	}
 
 	tx, err := s.db.Begin()
@@ -301,9 +309,10 @@ func (s *Store) ApproveReviewerRequestMulti(reqID int64, approver *User, targetW
 	var (
 		prefix, tokenHash, discord, model, status, reqWSIDsRaw string
 		reqWSID                                                int64
+		creditPublic                                           bool
 	)
-	err = tx.QueryRow(`SELECT prefix, token_hash, workspace_id, workspace_ids, reviewer_discord, reviewer_model, status
-		FROM reviewer_requests WHERE id = ?`, reqID).Scan(&prefix, &tokenHash, &reqWSID, &reqWSIDsRaw, &discord, &model, &status)
+	err = tx.QueryRow(`SELECT prefix, token_hash, workspace_id, workspace_ids, reviewer_discord, reviewer_model, credit_public, status
+		FROM reviewer_requests WHERE id = ?`, reqID).Scan(&prefix, &tokenHash, &reqWSID, &reqWSIDsRaw, &discord, &model, &creditPublic, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -312,6 +321,48 @@ func (s *Store) ApproveReviewerRequestMulti(reqID int64, approver *User, targetW
 	}
 	if status != "pending" {
 		return nil, invalid("That reviewer request was already %s.", status)
+	}
+	reqIDs := parseWorkspaceIDList(reqWSIDsRaw)
+	if reqWSID > 0 && len(reqIDs) == 0 {
+		reqIDs = []int64{reqWSID}
+	}
+	if len(reqIDs) == 0 && !approver.IsAdmin {
+		return nil, invalid("Only an admin can approve an unscoped legacy request.")
+	}
+
+	// Verify destination workspaces exist, stay within requested scope, and are accessible to approver.
+	for _, id := range cleanIDs {
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = ?)`, id).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, invalid("One of the selected workspaces does not exist.")
+		}
+		if len(reqIDs) > 0 && !slices.Contains(reqIDs, id) {
+			return nil, invalid("Approved workspaces must be within the repositories requested by the contributor.")
+		}
+		if !approver.IsAdmin {
+			var member bool
+			if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = ? AND user_id = ?)`, id, approver.ID).Scan(&member); err != nil {
+				return nil, err
+			}
+			if !member {
+				return nil, invalid("You do not have access to all selected workspaces.")
+			}
+		}
+	}
+	// Non-admin approver must also have access to every workspace on the persisted request.
+	if !approver.IsAdmin {
+		for _, id := range reqIDs {
+			var member bool
+			if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = ? AND user_id = ?)`, id, approver.ID).Scan(&member); err != nil {
+				return nil, err
+			}
+			if !member {
+				return nil, invalid("You do not have access to all repositories requested by this contributor.")
+			}
+		}
 	}
 
 	name := "Reviewer @" + discord + " (" + model + ")"
@@ -329,9 +380,9 @@ func (s *Store) ApproveReviewerRequestMulti(reqID int64, approver *User, targetW
 	}
 	wsIDsStr := formatWorkspaceIDList(cleanIDs)
 	res, err := tx.Exec(`INSERT INTO api_tokens
-		(user_id, name, prefix, token_hash, scope, workspace_id, workspace_ids, reviewer_discord, reviewer_model, created_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		approver.ID, name, prefix, tokenHash, TokenScopeReviewer, singleWS, wsIDsStr, discord, model, ts, exp)
+		(user_id, name, prefix, token_hash, scope, workspace_id, workspace_ids, reviewer_discord, reviewer_model, credit_public, created_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		approver.ID, name, prefix, tokenHash, TokenScopeReviewer, singleWS, wsIDsStr, discord, model, creditPublic, ts, exp)
 	if err != nil {
 		return nil, err
 	}
@@ -339,7 +390,7 @@ func (s *Store) ApproveReviewerRequestMulti(reqID int64, approver *User, targetW
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(`UPDATE reviewer_requests SET status = 'approved', decided_by = ?, decided_at = ?, token_id = ? WHERE id = ? AND status = 'pending'`,
+	if _, err := tx.Exec(`UPDATE reviewer_requests SET status = 'approved', token_hash = '', decided_by = ?, decided_at = ?, token_id = ? WHERE id = ? AND status = 'pending'`,
 		approver.ID, ts, tokID, reqID); err != nil {
 		return nil, err
 	}
@@ -354,39 +405,50 @@ func (s *Store) ApproveReviewerRequestMulti(reqID int64, approver *User, targetW
 	return tok, nil
 }
 
-// RejectReviewerRequest marks a pending public reviewer request as rejected.
+// RejectReviewerRequest marks a pending public reviewer request as rejected and wipes its token hash.
+// Non-admins must be a member of every requested workspace.
 func (s *Store) RejectReviewerRequest(reqID int64, decider *User) error {
 	if decider == nil {
 		return invalid("Sign in to reject reviewer requests.")
 	}
-	req, err := scanReviewerRequest(s.db.QueryRow(reviewerRequestSelect+` WHERE r.id = ?`, reqID))
+	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
-	if req.Status != "pending" {
-		return invalid("That reviewer request was already %s.", req.Status)
+	defer tx.Rollback()
+
+	var status, reqWSIDsRaw string
+	var reqWSID int64
+	err = tx.QueryRow(`SELECT workspace_id, workspace_ids, status FROM reviewer_requests WHERE id = ?`, reqID).
+		Scan(&reqWSID, &reqWSIDsRaw, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
 	}
-	if !decider.IsAdmin && len(req.WorkspaceIDs) > 0 {
-		allowed, err := s.Workspaces(decider)
-		if err != nil {
-			return err
+	if err != nil {
+		return err
+	}
+	if status != "pending" {
+		return invalid("That reviewer request was already %s.", status)
+	}
+	reqIDs := parseWorkspaceIDList(reqWSIDsRaw)
+	if reqWSID > 0 && len(reqIDs) == 0 {
+		reqIDs = []int64{reqWSID}
+	}
+	if !decider.IsAdmin {
+		if len(reqIDs) == 0 {
+			return invalid("Only an admin can reject an unscoped request.")
 		}
-		allowSet := map[int64]bool{}
-		for _, w := range allowed {
-			allowSet[w.ID] = true
-		}
-		matched := false
-		for _, id := range req.WorkspaceIDs {
-			if allowSet[id] {
-				matched = true
-				break
+		for _, id := range reqIDs {
+			var member bool
+			if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = ? AND user_id = ?)`, id, decider.ID).Scan(&member); err != nil {
+				return err
+			}
+			if !member {
+				return invalid("You do not have access to all repositories on this request.")
 			}
 		}
-		if !matched {
-			return invalid("You do not have access to any of the requested workspaces.")
-		}
 	}
-	res, err := s.db.Exec(`UPDATE reviewer_requests SET status = 'rejected', decided_by = ?, decided_at = ? WHERE id = ? AND status = 'pending'`,
+	res, err := tx.Exec(`UPDATE reviewer_requests SET status = 'rejected', token_hash = '', decided_by = ?, decided_at = ? WHERE id = ? AND status = 'pending'`,
 		decider.ID, now(), reqID)
 	if err != nil {
 		return err
@@ -394,5 +456,5 @@ func (s *Store) RejectReviewerRequest(reqID int64, decider *User) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }

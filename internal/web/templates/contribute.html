@@ -1,15 +1,15 @@
 {{define "head"}}<script src="/static/contribute.js" defer></script>{{end}}
 {{define "content"}}
 <nav class="contrib-nav" aria-label="Ways to contribute">
-  <a href="/contribute" class="contrib-tab active" aria-current="page">Frontier Reviews</a>
-  <a href="/contribute/hardware" class="contrib-tab">Donate Test Hardware</a>
-  <a href="/contribute/inference" class="contrib-tab">Donate Inference</a>
+  <a href="/contribute{{.InviteQuery}}" class="contrib-tab active" aria-current="page">Frontier Reviews</a>
+  <a href="/contribute/hardware{{.InviteQuery}}" class="contrib-tab">Donate Test Hardware</a>
+  <a href="/contribute/inference{{.InviteQuery}}" class="contrib-tab">Donate Inference</a>
 </nav>
 
 <div class="contrib-hero">
-  <span class="contrib-kicker">Community Reviewers</span>
+  <span class="contrib-kicker">{{if .InviteLabel}}{{.InviteLabel}} · {{end}}Community Reviewers</span>
   <h1>Donate frontier PR reviews from your own client</h1>
-  <p class="contrib-lead">Use spare capacity on your own official <strong>Antigravity (<code>agy</code>)</strong> or <strong>Codex</strong> client to review open-source pull requests. Your account stays 100% on your machine — Autobot simply hands your client a PR diff over MCP and publishes your review once submitted.</p>
+  <p class="contrib-lead">Use spare capacity on your own official <strong>Antigravity (<code>agy</code>)</strong> or <strong>Codex</strong> client to review open-source pull requests. Your account stays 100% on your machine — Autobot hands your client a pre-assembled review packet over MCP (the PR diff, changed files, Project Charter, and the case file with prior local-model review findings) and publishes your review once submitted.</p>
   {{if .PublicWorkspaces}}
   <div class="contrib-repos" aria-label="Participating repositories">
     <span class="muted">Active repositories:</span>
@@ -23,7 +23,7 @@
     <span class="contrib-num">1</span>
     <div>
       <strong>Generate a pending token</strong>
-      <p>Enter your Discord name, choose your model (High effort), and check the repositories you want to help review.</p>
+      <p>Enter your Discord handle (for maintainer approval), choose your model (Extra High / <code>xhigh</code> effort), and check the repositories you want to review.</p>
     </div>
   </div>
   <div class="contrib-step">
@@ -70,7 +70,7 @@
   </div>
   <div class="contrib-block">
     <div class="contrib-block-head">
-      <strong>Step 3 · Run on a cron / systemd loop (<code>{{.CreatedRequest.ReviewerModel}}</code> · High)</strong>
+      <strong>Step 3 · Run on a cron / systemd loop (<code>{{.CreatedRequest.ReviewerModel}}</code> · Extra High / <code>xhigh</code>)</strong>
       <button type="button" class="secondary contrib-copy" data-copy="codex-cron">Copy snippet</button>
     </div>
     <pre id="codex-cron" class="code">{{.CreatedCodexCron}}</pre>
@@ -85,7 +85,7 @@
   </div>
   <div class="contrib-block">
     <div class="contrib-block-head">
-      <strong>Step 3 · Set <code>/model</code> → Gemini 4 Neon (High), then run <code>/schedule every 5 minutes</code></strong>
+      <strong>Step 3 · Set <code>/model</code> → Gemini 4 Neon (Extra High), then run <code>/schedule every 5 minutes</code></strong>
       <button type="button" class="secondary contrib-copy" data-copy="agy-cron">Copy prompt</button>
     </div>
     <pre id="agy-cron" class="code">{{.CreatedCronSnippet}}</pre>
@@ -110,14 +110,15 @@
   <section class="panel contrib-form-card">
     <h2>Request a Reviewer Token</h2>
     <p class="hint">Takes 30 seconds. Your token stays inactive until a maintainer approves it.</p>
-    <form method="post" action="/contribute" class="contrib-form">
+    <form method="post" action="/contribute{{.InviteQuery}}" class="contrib-form">
+      {{if .InviteSlug}}<input type="hidden" name="invite" value="{{.InviteSlug}}">{{end}}
       <label class="contrib-field">
         <span>Discord username</span>
         <input name="reviewer_discord" value="{{if .Form}}{{.Form.Get "reviewer_discord"}}{{end}}" placeholder="e.g. your_discord_handle" maxlength="64" required autocomplete="off">
       </label>
 
       <label class="contrib-field">
-        <span>Agreed frontier model <span class="muted">(High reasoning effort)</span></span>
+        <span>Agreed frontier model <span class="muted">(Extra High / <code>xhigh</code> reasoning effort)</span></span>
         {{$selModel := ""}}{{if .Form}}{{$selModel = .Form.Get "reviewer_model"}}{{end}}
         <select name="reviewer_model" required>
           {{range .AllowedModels}}
@@ -139,6 +140,11 @@
         </div>
       </fieldset>
       {{end}}
+
+      <label class="contrib-repo-opt">
+        <input type="checkbox" name="credit_public"{{if .CreditPublic}} checked{{end}}>
+        <span>Publicly credit my Discord handle on GitHub reviews <span class="muted">(uncheck to appear anonymously as "community contributor")</span></span>
+      </label>
 
       <label class="contrib-field">
         <span>Short note for maintainers <span class="muted">(optional)</span></span>
@@ -169,8 +175,8 @@
         <span>Contribute as many reviews as you like and stop anytime — cancel your <code>agy /schedule</code> task, disable your cron/systemd timer, or run <code>agy mcp remove autobot</code>. If your account hits its usage limit, claims pause cleanly and unfinished jobs return to the queue.</span>
       </li>
       <li>
-        <strong>Public attribution</strong>
-        <span>Every completed review credits your Discord handle and agreed model on GitHub and the Merge Ready dashboard.</span>
+        <strong>Optional public attribution</strong>
+        <span>Credit your Discord handle and model on GitHub reviews — or uncheck public credit to contribute anonymously as <em>community contributor</em> while maintainers keep your handle private for approval.</span>
       </li>
     </ul>
     <details class="contrib-details">
@@ -183,11 +189,11 @@
 <section class="contrib-more" aria-label="Other ways to contribute">
   <h2>Other ways to contribute</h2>
   <div class="contrib-other-grid">
-    <a href="/contribute/hardware" class="panel contrib-other-card">
+    <a href="/contribute/hardware{{.InviteQuery}}" class="panel contrib-other-card">
       <strong>Donate Test Hardware &rarr;</strong>
       <p>Attach a dedicated GPU box via Autobot's outbound-only isolated Docker connector to run real PR verification tests and benchmarks.</p>
     </a>
-    <a href="/contribute/inference" class="panel contrib-other-card">
+    <a href="/contribute/inference{{.InviteQuery}}" class="panel contrib-other-card">
       <strong>Donate Inference on Your Hardware &rarr;</strong>
       <p>Lend an OpenAI-compatible local LLM endpoint (vLLM, SGLang, llama.cpp, Ollama) with strict per-endpoint concurrency caps you control.</p>
     </a>

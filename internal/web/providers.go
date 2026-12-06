@@ -512,6 +512,7 @@ func (s *Server) deleteProvider(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	s.infTunnel.Invalidate(p.ID)
 	http.Redirect(w, r, "/providers?deleted=1", http.StatusSeeOther)
 }
 

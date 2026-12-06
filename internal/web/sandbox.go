@@ -36,8 +36,8 @@ func (s *Server) openSandbox(ctx context.Context, ws *store.Workspace, a workflo
 	var why []string
 	anyBusy := false
 	for _, id := range a.Machines {
-		m, err := s.st.Machine(id)
-		if err != nil || m.WorkspaceID != ws.ID || m.Revoked {
+		m, err := s.st.MachineForWorkspace(id, ws.ID)
+		if err != nil {
 			continue
 		}
 		v, err := s.machineView(ws, *m)

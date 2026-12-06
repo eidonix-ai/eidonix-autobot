@@ -98,9 +98,25 @@ func (s *Store) Machine(id int64) (*Machine, error) {
 	return scanMachine(s.db.QueryRow(`SELECT `+machineCols+` FROM machines WHERE id = ?`, id))
 }
 
-// Machines lists a workspace's machines that are not revoked, by name.
+// MachineForWorkspace looks up an active (non-revoked) machine accessible to workspaceID (either
+// owned by workspaceID or lent to it via machine_loans). The returned Machine has WorkspaceID set
+// to workspaceID so queued test runs record the requesting workspace.
+func (s *Store) MachineForWorkspace(id, workspaceID int64) (*Machine, error) {
+	m, err := scanMachine(s.ro().QueryRow(`SELECT `+machineCols+` FROM machines
+		WHERE id = ? AND revoked = 0 AND (workspace_id = ? OR EXISTS (SELECT 1 FROM machine_loans ml WHERE ml.machine_id = machines.id AND ml.workspace_id = ?))`,
+		id, workspaceID, workspaceID))
+	if err != nil {
+		return nil, err
+	}
+	m.WorkspaceID = workspaceID
+	return m, nil
+}
+
+// Machines lists a workspace's active machines (both owned and lent via machine_loans), by name.
 func (s *Store) Machines(workspaceID int64) ([]Machine, error) {
-	rows, err := s.db.Query(`SELECT `+machineCols+` FROM machines WHERE workspace_id = ? AND revoked = 0 ORDER BY name`, workspaceID)
+	rows, err := s.ro().Query(`SELECT `+machineCols+` FROM machines
+		WHERE revoked = 0 AND (workspace_id = ? OR EXISTS (SELECT 1 FROM machine_loans ml WHERE ml.machine_id = machines.id AND ml.workspace_id = ?))
+		ORDER BY name`, workspaceID, workspaceID)
 	if err != nil {
 		return nil, err
 	}
@@ -111,6 +127,7 @@ func (s *Store) Machines(workspaceID int64) ([]Machine, error) {
 		if err != nil {
 			return nil, err
 		}
+		m.WorkspaceID = workspaceID
 		out = append(out, *m)
 	}
 	return out, rows.Err()

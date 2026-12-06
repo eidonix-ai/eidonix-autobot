@@ -379,8 +379,37 @@ CREATE INDEX hardware_requests_status ON hardware_requests (status, created_at);
 CREATE INDEX hardware_requests_token ON hardware_requests (token_hash) WHERE token_hash != '';
 `
 
+// schemaContributeHardening adds public-credit opt-out flags on community donation requests and
+// reviewer tokens, immutable tunnel generation IDs on providers (preventing SQLite rowid reuse
+// from leaking prompts across deleted tunnels), and donated_origin binding on direct donated keys.
+const schemaContributeHardening = `
+ALTER TABLE api_tokens         ADD COLUMN credit_public  INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE reviewer_requests  ADD COLUMN credit_public  INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE inference_requests ADD COLUMN credit_public  INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE hardware_requests  ADD COLUMN credit_public  INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE hardware_requests  ADD COLUMN workspace_ids  TEXT    NOT NULL DEFAULT '';
+ALTER TABLE providers          ADD COLUMN tunnel_gen     TEXT    NOT NULL DEFAULT '';
+ALTER TABLE providers          ADD COLUMN donated_origin TEXT    NOT NULL DEFAULT '';
+CREATE TABLE machine_loans (
+	machine_id   INTEGER NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+	workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+	PRIMARY KEY (machine_id, workspace_id)
+);
+CREATE INDEX machine_loans_ws ON machine_loans (workspace_id);
+CREATE TABLE contribute_invites (
+	id            INTEGER PRIMARY KEY,
+	slug          TEXT    NOT NULL UNIQUE,
+	label         TEXT    NOT NULL DEFAULT '',
+	workspace_ids TEXT    NOT NULL,
+	created_by    INTEGER NOT NULL REFERENCES users(id),
+	created_at    INTEGER NOT NULL,
+	revoked_at    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX contribute_invites_active ON contribute_invites (slug) WHERE revoked_at = 0;
+`
+
 // migrations[i] takes the schema from version i to i+1. Append only; never edit a released entry.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens, schemaMergeReadyIndexes, schemaPerfIndexes, schemaDiscordBots, schemaPRQueueState, schemaPRQueuePostTestRisk, schemaExternalReviews, schemaReviewerStatus, schemaReviewerHardeningAndContribute, schemaReviewerWorkspaceList, schemaInferenceRequests}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens, schemaMergeReadyIndexes, schemaPerfIndexes, schemaDiscordBots, schemaPRQueueState, schemaPRQueuePostTestRisk, schemaExternalReviews, schemaReviewerStatus, schemaReviewerHardeningAndContribute, schemaReviewerWorkspaceList, schemaInferenceRequests, schemaContributeHardening}
 
 const schemaV1 = `
 CREATE TABLE users (

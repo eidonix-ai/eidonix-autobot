@@ -254,9 +254,13 @@ type ReviewerStatusView struct {
 }
 
 func formatReviewerStatus(t store.APIToken, activeClaims int, now time.Time) ReviewerStatusView {
+	disc := t.ReviewerDiscord
+	if !t.CreditPublic {
+		disc = "community"
+	}
 	v := ReviewerStatusView{
 		TokenID:      t.ID,
-		Discord:      t.ReviewerDiscord,
+		Discord:      disc,
 		Model:        t.ReviewerModel,
 		Client:       t.WorkerClient,
 		Scope:        t.WorkspaceName,

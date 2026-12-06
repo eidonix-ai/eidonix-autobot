@@ -12,6 +12,11 @@
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   {{$kind := or (.Form.Get "kind") .P.Kind}}
   <label>Name <input name="name" value="{{or (.Form.Get "name") .P.Name}}" required autocomplete="off"></label>
+  {{if .P.IsTunnel}}
+  <input type="hidden" name="kind" value="openai">
+  <input type="hidden" name="endpoint" value="{{.P.Endpoint}}">
+  <p class="hint"><strong>Outbound tunnel (<code>autobot-connector proxy</code>):</strong> OpenAI-compatible routing is managed automatically by the donor's tunnel token. To rotate or revoke access, delete this provider.</p>
+  {{else}}
   <label>Kind
     <select name="kind">
       <option value="openai"{{if eq $kind "openai"}} selected{{end}}>OpenAI-compatible</option>
@@ -25,6 +30,7 @@
   <label>Endpoint <input name="endpoint" value="{{or (.Form.Get "endpoint") .P.Endpoint}}" required autocomplete="off" autocapitalize="none" spellcheck="false"></label>
   <label>API key <input type="password" name="api_key" autocomplete="off" placeholder="{{if .P.HasKey}}A key is saved. Leave blank to keep it.{{else}}No key is saved.{{end}}"></label>
   {{if .P.HasKey}}<label class="check"><input type="checkbox" name="remove_key"{{if .Form.Get "remove_key"}} checked{{end}}> Remove the key</label>{{end}}
+  {{end}}
   <label><span class="lbl">Max concurrent requests <span class="info" tabindex="0" data-tip="Optional limit on simultaneous runs or requests sent to this provider when load-balancing across a pool. Leave at 0 for no limit.">ⓘ</span></span>
     <input type="number" name="max_concurrent" min="0" max="100" value="{{if .Form.Has "max_concurrent"}}{{.Form.Get "max_concurrent"}}{{else}}{{.P.MaxConcurrent}}{{end}}"></label>
   <button>Save</button>

@@ -521,11 +521,15 @@ func (s *Store) SubmitReviewJob(jobID int64, claimID string, tok *APIToken, summ
 		}
 	}
 
+	submittedDiscord := ""
+	if tok.CreditPublic {
+		submittedDiscord = tok.ReviewerDiscord
+	}
 	res, err := tx.Exec(`UPDATE review_jobs
 		SET status = 'completed', submitted_by = ?, submitted_discord = ?, submitted_model = ?,
 		    summary = ?, report = ?, finished_at = ?
 		WHERE id = ? AND status = 'claimed' AND claimed_token = ? AND (? = '' OR claim_id = ?)`,
-		tok.UserID, tok.ReviewerDiscord, tok.ReviewerModel, summary, report, ts, jobID, tok.ID, claimID, claimID)
+		tok.UserID, submittedDiscord, tok.ReviewerModel, summary, report, ts, jobID, tok.ID, claimID, claimID)
 	if err != nil {
 		return nil, err
 	}

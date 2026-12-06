@@ -164,10 +164,33 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, status int,
 	for _, w := range wss {
 		wsIDs = append(wsIDs, w.ID)
 	}
-	pendingReqs, _ := s.st.PendingReviewerRequests(wsIDs, me(r).IsAdmin)
-	pendingInf, _ := s.st.PendingInferenceRequests(wsIDs, me(r).IsAdmin)
-	pendingHW, _ := s.st.PendingHardwareRequests(wsIDs, me(r).IsAdmin)
-	data["Title"], data["Workspaces"], data["Tokens"], data["ReviewerStatuses"], data["PendingReviewerRequests"], data["PendingInferenceRequests"], data["PendingHardwareRequests"], data["MCPURL"] = "Your account", wss, tokens, revStatuses, pendingReqs, pendingInf, pendingHW, s.mcpEndpointURL(r)
+	pendingReqs, err := s.st.PendingReviewerRequests(wsIDs, me(r).IsAdmin)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	pendingInf, err := s.st.PendingInferenceRequests(wsIDs, me(r).IsAdmin)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	pendingHW, err := s.st.PendingHardwareRequests(wsIDs, me(r).IsAdmin)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	invites, err := s.st.ContributeInvites(me(r).ID, me(r).IsAdmin)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	data["Title"], data["Workspaces"], data["Tokens"], data["ReviewerStatuses"], data["PendingReviewerRequests"], data["PendingInferenceRequests"], data["PendingHardwareRequests"], data["ContributeInvites"], data["SiteURL"], data["MCPURL"] = "Your account", wss, tokens, revStatuses, pendingReqs, pendingInf, pendingHW, invites, s.publicSiteURL(r), s.mcpEndpointURL(r)
+	if r.URL.Query().Has("invite_created") {
+		data["Notice"] = "Shareable contribute link created."
+	}
+	if r.URL.Query().Has("invite_revoked") {
+		data["Notice"] = "Shareable contribute link revoked."
+	}
 	if r.URL.Query().Has("changed") {
 		data["Notice"] = "Your password has been changed. Your other sessions were signed out."
 	}

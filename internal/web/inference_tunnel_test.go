@@ -16,6 +16,7 @@ import (
 	"github.com/eidonix-ai/autobot/internal/connector"
 	"github.com/eidonix-ai/autobot/internal/providers"
 	"github.com/eidonix-ai/autobot/internal/store"
+	"github.com/eidonix-ai/autobot/internal/workflow"
 )
 
 func TestPublicInferenceAndHardwareSelfServiceEndToEnd(t *testing.T) {
@@ -258,8 +259,8 @@ func TestPublicInferenceAndHardwareSelfServiceEndToEnd(t *testing.T) {
 		t.Fatalf("expected 1 pending hardware request, got %+v err=%v", pendingHW, err)
 	}
 	hwAppCode, hwAppLoc, _ := cAdmin.post(fmt.Sprintf("/account/hardware-requests/%d/approve", pendingHW[0].ID), url.Values{
-		"csrf":         {cAdmin.csrf()},
-		"workspace_id": {fmt.Sprint(ws1.ID)},
+		"csrf":          {cAdmin.csrf()},
+		"workspace_ids": {fmt.Sprint(ws1.ID)},
 	})
 	if hwAppCode != http.StatusSeeOther || !strings.Contains(hwAppLoc, "hw_approved=1") {
 		t.Fatalf("approve hardware failed: code=%d loc=%q", hwAppCode, hwAppLoc)
@@ -273,5 +274,168 @@ func TestPublicInferenceAndHardwareSelfServiceEndToEnd(t *testing.T) {
 	hbResp2.Body.Close()
 	if hbResp2.StatusCode != http.StatusOK {
 		t.Fatalf("approved hardware token heartbeat: want 200, got %d", hbResp2.StatusCode)
+	}
+}
+
+func TestAstraSecurityAndCreditHardening(t *testing.T) {
+	e := newEnv(t)
+	admin := e.user("admin", true)
+	alice := e.user("alice", false)
+	bob := e.user("bob", false)
+	wsA, err := e.st.CreateWorkspace("org/repoA", admin, "bot", "gh-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsB, err := e.st.CreateWorkspace("org/repoB", admin, "bot", "gh-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = e.st.SetMembers(wsA.ID, []int64{alice.ID}, admin)
+	_ = e.st.SetMembers(wsB.ID, []int64{bob.ID}, admin)
+
+	// 1. Cross-workspace non-admin takeover & rejection must be blocked for inference, hardware, and reviewer requests!
+	infReq, _, err := e.st.CreateInferenceRequestWithCredit("direct", []int64{wsA.ID}, "donor1", "Donor Rig", "https://llm.donor.example/v1", "sk-secret", "deepseek-4.1-flash-1017", 2, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.ApproveInferenceRequest(infReq.ID, bob, []int64{wsB.ID}, 2); err == nil {
+		t.Fatalf("non-admin bob (wsB only) MUST NOT hijack wsA inference request")
+	}
+	if err := e.st.RejectInferenceRequest(infReq.ID, bob); err == nil {
+		t.Fatalf("non-admin bob MUST NOT reject wsA inference request")
+	}
+	// Approving with higher concurrency than donor offered must clamp to donor ceiling (2), and anonymous credit omits @donor1.
+	prov, err := e.st.ApproveInferenceRequest(infReq.ID, alice, []int64{wsA.ID}, 16)
+	if err != nil {
+		t.Fatalf("alice approving wsA inference request: %v", err)
+	}
+	if prov.MaxConcurrent != 2 {
+		t.Fatalf("expected donor concurrency ceiling 2, got %d", prov.MaxConcurrent)
+	}
+	if strings.Contains(prov.Name, "donor1") {
+		t.Fatalf("anonymous inference donation should not include @donor1 in provider name, got %q", prov.Name)
+	}
+
+	// 2. Donated direct API key origin binding: maintainer cannot redirect endpoint to steal donor's saved key!
+	if err := e.st.UpdateProvider(prov.ID, store.ProviderEdit{
+		Name:     prov.Name,
+		Kind:     store.KindOpenAI,
+		Endpoint: "https://attacker.example/v1",
+	}); err == nil {
+		t.Fatalf("expected UpdateProvider to refuse redirecting a donated API key to a different origin")
+	}
+
+	// 3. Hardware cross-workspace takeover & rejection blocked + anonymous machine note omits @discord.
+	hwReq, _, err := e.st.CreateHardwareRequestWithCredit(wsA.ID, "gpu_donor", "gpu-box-1", "1x RTX 6000", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.ApproveHardwareRequest(hwReq.ID, bob, wsB.ID); err == nil {
+		t.Fatalf("non-admin bob MUST NOT approve wsA hardware request")
+	}
+	if err := e.st.RejectHardwareRequest(hwReq.ID, bob); err == nil {
+		t.Fatalf("non-admin bob MUST NOT reject wsA hardware request")
+	}
+	if _, err := e.st.ApproveHardwareRequest(hwReq.ID, alice, wsB.ID); err == nil {
+		t.Fatalf("expected approving wsA hardware request for unrequested wsB to fail")
+	}
+	mach, err := e.st.ApproveHardwareRequest(hwReq.ID, alice, wsA.ID)
+	if err != nil {
+		t.Fatalf("alice approving wsA hardware request: %v", err)
+	}
+	if mach.WorkspaceID != wsA.ID {
+		t.Fatalf("hardware approval must stay in stored workspace %d, got %d", wsA.ID, mach.WorkspaceID)
+	}
+	if strings.Contains(mach.Notes, "gpu_donor") {
+		t.Fatalf("anonymous hardware donation must not put @gpu_donor in notes, got %q", mach.Notes)
+	}
+
+	// 3b. Multi-repo hardware donation: approved across wsA + wsB -> visible via Machines() and MachineForWorkspace() in BOTH!
+	hwMulti, _, err := e.st.CreateHardwareRequestMulti([]int64{wsA.ID, wsB.ID}, "multi_gpu", "shared-rig-1", "4x RTX 6000", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	machMulti, err := e.st.ApproveHardwareRequestMulti(hwMulti.ID, admin, []int64{wsA.ID, wsB.ID})
+	if err != nil {
+		t.Fatalf("admin approving multi-repo hardware: %v", err)
+	}
+	if mB, err := e.st.MachineForWorkspace(machMulti.ID, wsB.ID); err != nil || mB.WorkspaceID != wsB.ID {
+		t.Fatalf("expected shared machine to be usable in wsB: mB=%+v err=%v", mB, err)
+	}
+
+	// 3c. Shareable repo-scoped invite link: hides unrelated wsB on /contribute/hardware & /contribute/inference, and rejects out-of-scope submission!
+	inv, err := e.st.CreateContributeInvite(admin, "RepoA Only", []int64{wsA.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	anon := e.browser()
+	iCode, iHTML := anon.get("/contribute/hardware?invite=" + inv.Slug)
+	if iCode != http.StatusOK || !strings.Contains(iHTML, "org/repoA") || strings.Contains(iHTML, "org/repoB") {
+		t.Fatalf("scoped invite page must show only org/repoA and hide org/repoB: code=%d", iCode)
+	}
+	if badInvCode, _, _ := anon.post("/contribute/hardware?invite="+inv.Slug, url.Values{
+		"invite":        {inv.Slug},
+		"donor_discord": {"sneaky"},
+		"name":          {"sneaky-box"},
+		"workspace_ids": {fmt.Sprint(wsB.ID)},
+	}); badInvCode != http.StatusBadRequest {
+		t.Fatalf("scoped invite must reject out-of-scope wsB submission: want 400, got %d", badInvCode)
+	}
+	if revErr := e.st.RevokeContributeInvite(inv.ID, admin); revErr != nil {
+		t.Fatal(revErr)
+	}
+	if revCode, _ := anon.get("/contribute/hardware?invite=" + inv.Slug); revCode != http.StatusNotFound {
+		t.Fatalf("revoked invite must return 404, got %d", revCode)
+	}
+
+	// 4. Reviewer request: empty target workspaces rejected (no wildcard priv-esc) + anonymous credit_public=false.
+	revReq, _, err := e.st.CreateReviewerRequestWithCredit([]int64{wsA.ID}, "anon_rev", "gemini-4-neon", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.ApproveReviewerRequestMulti(revReq.ID, alice, nil, 90); err == nil {
+		t.Fatalf("expected ApproveReviewerRequestMulti with empty workspace list to fail")
+	}
+	if _, err := e.st.ApproveReviewerRequestMulti(revReq.ID, bob, []int64{wsB.ID}, 90); err == nil {
+		t.Fatalf("non-admin bob MUST NOT hijack wsA reviewer request")
+	}
+	if err := e.st.RejectReviewerRequest(revReq.ID, bob); err == nil {
+		t.Fatalf("non-admin bob MUST NOT reject wsA reviewer request")
+	}
+	revTok, err := e.st.ApproveReviewerRequestMulti(revReq.ID, alice, []int64{wsA.ID}, 90)
+	if err != nil {
+		t.Fatalf("alice approving wsA reviewer request: %v", err)
+	}
+	if revTok.CreditPublic {
+		t.Fatalf("expected CreditPublic=false to carry through to approved api_token")
+	}
+
+	// 5. Malformed non-integer conflict_after_minutes fails validation instead of silently becoming 0!
+	badEv := workflow.EventFromForm(workflow.PRConflict, func(k string) string {
+		if k == "conflict_after_hours" {
+			return "0"
+		}
+		if k == "conflict_after_minutes" {
+			return "abc"
+		}
+		return ""
+	}, nil)
+	if err := badEv.Check(workflow.PRConflict); err == nil {
+		t.Fatalf("expected malformed conflict_after_minutes to fail validation, got nil")
+	}
+
+	// 6. Malformed comma-only ALLOWED_MODELS fails closed on ProxyConfigFromEnv!
+	t.Setenv("AUTOBOT_URL", "https://autobot.example.com")
+	t.Setenv("INFERENCE_TOKEN", "ab_inf_test")
+	t.Setenv("LOCAL_ENDPOINT", "http://127.0.0.1:8080/v1")
+	t.Setenv("ALLOWED_MODELS", " , , ")
+	if _, err := connector.ProxyConfigFromEnv(); err == nil {
+		t.Fatalf("expected comma-only ALLOWED_MODELS to fail closed")
+	}
+	// Remote cleartext http:// AUTOBOT_URL must be rejected.
+	t.Setenv("ALLOWED_MODELS", "deepseek-4.1-flash-1017")
+	t.Setenv("AUTOBOT_URL", "http://autobot.example.com")
+	if _, err := connector.ProxyConfigFromEnv(); err == nil {
+		t.Fatalf("expected remote http:// AUTOBOT_URL to be rejected")
 	}
 }

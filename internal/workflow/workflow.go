@@ -942,8 +942,22 @@ func EventFromForm(typ string, get func(string) string, all func(string) []strin
 		return EventSettings{}
 	}
 	if typ == PRConflict {
-		h, _ := strconv.Atoi(strings.TrimSpace(get("conflict_after_hours")))
-		m, _ := strconv.Atoi(strings.TrimSpace(get("conflict_after_minutes")))
+		h := 0
+		if rawH := strings.TrimSpace(get("conflict_after_hours")); rawH != "" {
+			if parsed, err := strconv.Atoi(rawH); err == nil {
+				h = parsed
+			} else {
+				h = -1 // trigger validation error instead of silently firing immediately
+			}
+		}
+		m := 0
+		if rawM := strings.TrimSpace(get("conflict_after_minutes")); rawM != "" {
+			if parsed, err := strconv.Atoi(rawM); err == nil {
+				m = parsed
+			} else {
+				m = -1 // trigger validation error instead of silently firing immediately
+			}
+		}
 		capN, _ := strconv.Atoi(strings.TrimSpace(get("conflict_max_per_sweep")))
 		if capN <= 0 {
 			capN = 5

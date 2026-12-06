@@ -1,13 +1,13 @@
 {{define "head"}}<script src="/static/contribute.js" defer></script>{{end}}
 {{define "content"}}
 <nav class="contrib-nav" aria-label="Ways to contribute">
-  <a href="/contribute" class="contrib-tab">Frontier Reviews</a>
-  <a href="/contribute/hardware" class="contrib-tab">Donate Test Hardware</a>
-  <a href="/contribute/inference" class="contrib-tab active" aria-current="page">Donate Inference</a>
+  <a href="/contribute{{.InviteQuery}}" class="contrib-tab">Frontier Reviews</a>
+  <a href="/contribute/hardware{{.InviteQuery}}" class="contrib-tab">Donate Test Hardware</a>
+  <a href="/contribute/inference{{.InviteQuery}}" class="contrib-tab active" aria-current="page">Donate Inference</a>
 </nav>
 
 <div class="contrib-hero">
-  <span class="contrib-kicker">Community Inference Pool</span>
+  <span class="contrib-kicker">{{if .InviteLabel}}{{.InviteLabel}} · {{end}}Community Inference Pool</span>
   <h1>Donate local LLM inference on your hardware</h1>
   <p class="contrib-lead">Already running GPUs with <strong>vLLM</strong>, <strong>SGLang</strong>, <strong>llama.cpp</strong>, or <strong>Ollama</strong>? Connect your OpenAI-compatible inference capacity to Autobot's provider pool — no Autobot account needed. Choose an <strong>outbound tunnel</strong> (zero open ports) or a <strong>direct HTTPS endpoint</strong> behind <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener"><strong>go-llm-proxy</strong></a>.</p>
   {{if .PublicWorkspaces}}
@@ -85,7 +85,8 @@
     <h2>Submit Inference Capacity</h2>
     <p class="hint">No Autobot account required. Submissions enter the maintainer approval queue and stay completely inactive until approved.</p>
 
-    <form method="post" action="/contribute/inference" class="contrib-form" data-inf-form>
+    <form method="post" action="/contribute/inference{{.InviteQuery}}" class="contrib-form" data-inf-form>
+      {{if .InviteSlug}}<input type="hidden" name="invite" value="{{.InviteSlug}}">{{end}}
       <fieldset class="contrib-fieldset">
         <legend>Connection method</legend>
         <div class="contrib-mode-grid">
@@ -153,6 +154,11 @@
       </fieldset>
       {{end}}
 
+      <label class="contrib-repo-opt">
+        <input type="checkbox" name="credit_public"{{if .CreditPublic}} checked{{end}}>
+        <span>Publicly credit my Discord handle <span class="muted">(uncheck to keep your handle private to maintainers)</span></span>
+      </label>
+
       <label class="contrib-field">
         <span>Short note for maintainers <span class="muted">(optional)</span></span>
         <input name="note" value="{{if .Form}}{{.Form.Get "note"}}{{end}}" placeholder="e.g. 128K context, online evenings &amp; weekends" maxlength="200" autocomplete="off">
@@ -197,11 +203,11 @@
 <section class="contrib-more" aria-label="Other ways to contribute">
   <h2>Other ways to contribute</h2>
   <div class="contrib-other-grid">
-    <a href="/contribute" class="panel contrib-other-card">
+    <a href="/contribute{{.InviteQuery}}" class="panel contrib-other-card">
       <strong>Donate Frontier PR Reviews &rarr;</strong>
       <p>Use spare capacity in your own official Antigravity (<code>agy</code>) or Codex client to review open-source PRs over sandboxed MCP.</p>
     </a>
-    <a href="/contribute/hardware" class="panel contrib-other-card">
+    <a href="/contribute/hardware{{.InviteQuery}}" class="panel contrib-other-card">
       <strong>Donate Test Hardware &rarr;</strong>
       <p>Attach a dedicated GPU host via Autobot's outbound-only isolated Docker connector to run real PR verification tests.</p>
     </a>

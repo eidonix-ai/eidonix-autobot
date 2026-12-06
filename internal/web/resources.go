@@ -81,8 +81,8 @@ func (s *Server) openMachine(w http.ResponseWriter, r *http.Request) (*store.Wor
 		return nil, nil, false
 	}
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	m, err := s.st.Machine(id)
-	if errors.Is(err, store.ErrNotFound) || (err == nil && (m.WorkspaceID != ws.ID || m.Revoked)) {
+	m, err := s.st.MachineForWorkspace(id, ws.ID)
+	if errors.Is(err, store.ErrNotFound) {
 		http.NotFound(w, r)
 		return nil, nil, false
 	}
