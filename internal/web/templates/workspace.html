@@ -22,6 +22,9 @@
   {{end}}
 </div>
 {{end}}
+{{if .PendingDonations}}
+<p class="warn"><strong>{{.PendingDonations}} pending community donation{{if ne .PendingDonations 1}}s{{end}}</strong> waiting for approval for this repository — <a href="/providers#donations">review and approve on Providers &amp; Donations &rarr;</a></p>
+{{end}}
 <p class="muted"><a href="{{.WS.GitHubURL}}">github.com/{{.WS.Name}}</a></p>
 
 <div class="grid">
@@ -48,6 +51,7 @@
   {{else}}
   <p class="status"><span class="dot off"></span> 🙁 (No models assigned)</p>
   {{end}}
+  <p class="status"><span class="dot {{if .FrontierReviewers}}on{{else}}off{{end}}"></span> {{if .FrontierReviewers}}{{.FrontierReviewers}} frontier reviewer{{if ne .FrontierReviewers 1}}s{{end}} (MCP){{else}}No frontier reviewers (MCP){{end}}</p>
   <p class="status"><span class="dot {{if .Search}}on{{else}}off{{end}}"></span> {{if .Search}}Web search: {{range $i, $p := .Search}}{{if $i}}, {{end}}{{$p.ProviderName}}{{end}}{{else}}No web search{{end}}</p>
 </section>
 

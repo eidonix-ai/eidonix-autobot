@@ -693,6 +693,25 @@ func (s *Server) submitContribute(w http.ResponseWriter, r *http.Request) {
 	s.renderContribute(w, r, http.StatusOK, data)
 }
 
+func approvalReturnPath(r *http.Request, query, anchor string) string {
+	base := "/account"
+	if strings.TrimSpace(r.PostForm.Get("from")) == "/providers" {
+		base = "/providers"
+	}
+	if anchor != "" {
+		return base + "?" + query + "#" + anchor
+	}
+	return base + "?" + query
+}
+
+func (s *Server) renderApprovalError(w http.ResponseWriter, r *http.Request, msg string) {
+	if strings.TrimSpace(r.PostForm.Get("from")) == "/providers" {
+		s.providersPage(w, r, http.StatusBadRequest, map[string]any{"Error": msg})
+		return
+	}
+	s.accountPage(w, r, http.StatusBadRequest, map[string]any{"Error": msg})
+}
+
 func (s *Server) approveReviewerRequest(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
@@ -705,7 +724,7 @@ func (s *Server) approveReviewerRequest(w http.ResponseWriter, r *http.Request) 
 		for _, raw := range rawList {
 			wid, perr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 			if perr != nil || wid <= 0 {
-				s.accountPage(w, r, http.StatusBadRequest, map[string]any{"Error": "Choose valid workspaces."})
+				s.renderApprovalError(w, r, "Choose valid workspaces.")
 				return
 			}
 			wsIDs = append(wsIDs, wid)
@@ -713,7 +732,7 @@ func (s *Server) approveReviewerRequest(w http.ResponseWriter, r *http.Request) 
 	} else if raw := strings.TrimSpace(f.Get("workspace_id")); raw != "" && raw != "0" {
 		wid, perr := strconv.ParseInt(raw, 10, 64)
 		if perr != nil || wid <= 0 {
-			s.accountPage(w, r, http.StatusBadRequest, map[string]any{"Error": "Choose a valid workspace."})
+			s.renderApprovalError(w, r, "Choose a valid workspace.")
 			return
 		}
 		wsIDs = []int64{wid}
@@ -726,13 +745,13 @@ func (s *Server) approveReviewerRequest(w http.ResponseWriter, r *http.Request) 
 	}
 	if _, err := s.st.ApproveReviewerRequestMulti(id, me(r), wsIDs, ttlDays); err != nil {
 		if msg, ok := inputError(err); ok {
-			s.accountPage(w, r, http.StatusBadRequest, map[string]any{"Error": msg})
+			s.renderApprovalError(w, r, msg)
 			return
 		}
 		s.fail(w, err)
 		return
 	}
-	http.Redirect(w, r, "/account?approved=1#reviewer-requests", http.StatusSeeOther)
+	http.Redirect(w, r, approvalReturnPath(r, "approved=1", "donations"), http.StatusSeeOther)
 }
 
 func (s *Server) rejectReviewerRequest(w http.ResponseWriter, r *http.Request) {
@@ -743,13 +762,13 @@ func (s *Server) rejectReviewerRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.st.RejectReviewerRequest(id, me(r)); err != nil {
 		if msg, ok := inputError(err); ok {
-			s.accountPage(w, r, http.StatusBadRequest, map[string]any{"Error": msg})
+			s.renderApprovalError(w, r, msg)
 			return
 		}
 		s.fail(w, err)
 		return
 	}
-	http.Redirect(w, r, "/account?rejected=1#reviewer-requests", http.StatusSeeOther)
+	http.Redirect(w, r, approvalReturnPath(r, "rejected=1", "donations"), http.StatusSeeOther)
 }
 
 func (s *Server) approveInferenceRequest(w http.ResponseWriter, r *http.Request) {
@@ -763,7 +782,7 @@ func (s *Server) approveInferenceRequest(w http.ResponseWriter, r *http.Request)
 	for _, raw := range f["workspace_ids"] {
 		wid, perr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 		if perr != nil || wid <= 0 {
-			s.accountPage(w, r, http.StatusBadRequest, map[string]any{"Error": "Choose valid workspaces."})
+			s.renderApprovalError(w, r, "Choose valid workspaces.")
 			return
 		}
 		wsIDs = append(wsIDs, wid)
@@ -776,13 +795,13 @@ func (s *Server) approveInferenceRequest(w http.ResponseWriter, r *http.Request)
 	}
 	if _, err := s.st.ApproveInferenceRequest(id, me(r), wsIDs, maxConc); err != nil {
 		if msg, ok := inputError(err); ok {
-			s.accountPage(w, r, http.StatusBadRequest, map[string]any{"Error": msg})
+			s.renderApprovalError(w, r, msg)
 			return
 		}
 		s.fail(w, err)
 		return
 	}
-	http.Redirect(w, r, "/account?inf_approved=1#inference-requests", http.StatusSeeOther)
+	http.Redirect(w, r, approvalReturnPath(r, "inf_approved=1", "donations"), http.StatusSeeOther)
 }
 
 func (s *Server) rejectInferenceRequest(w http.ResponseWriter, r *http.Request) {
@@ -793,13 +812,13 @@ func (s *Server) rejectInferenceRequest(w http.ResponseWriter, r *http.Request) 
 	}
 	if err := s.st.RejectInferenceRequest(id, me(r)); err != nil {
 		if msg, ok := inputError(err); ok {
-			s.accountPage(w, r, http.StatusBadRequest, map[string]any{"Error": msg})
+			s.renderApprovalError(w, r, msg)
 			return
 		}
 		s.fail(w, err)
 		return
 	}
-	http.Redirect(w, r, "/account?inf_rejected=1#inference-requests", http.StatusSeeOther)
+	http.Redirect(w, r, approvalReturnPath(r, "inf_rejected=1", "donations"), http.StatusSeeOther)
 }
 
 func (s *Server) approveHardwareRequest(w http.ResponseWriter, r *http.Request) {
@@ -812,20 +831,20 @@ func (s *Server) approveHardwareRequest(w http.ResponseWriter, r *http.Request) 
 	for _, raw := range r.PostForm["workspace_ids"] {
 		wid, perr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 		if perr != nil || wid <= 0 {
-			s.accountPage(w, r, http.StatusBadRequest, map[string]any{"Error": "Choose valid workspaces."})
+			s.renderApprovalError(w, r, "Choose valid workspaces.")
 			return
 		}
 		wsIDs = append(wsIDs, wid)
 	}
 	if _, err := s.st.ApproveHardwareRequestMulti(id, me(r), wsIDs); err != nil {
 		if msg, ok := inputError(err); ok {
-			s.accountPage(w, r, http.StatusBadRequest, map[string]any{"Error": msg})
+			s.renderApprovalError(w, r, msg)
 			return
 		}
 		s.fail(w, err)
 		return
 	}
-	http.Redirect(w, r, "/account?hw_approved=1#hardware-requests", http.StatusSeeOther)
+	http.Redirect(w, r, approvalReturnPath(r, "hw_approved=1", "donations"), http.StatusSeeOther)
 }
 
 func (s *Server) rejectHardwareRequest(w http.ResponseWriter, r *http.Request) {
@@ -836,13 +855,13 @@ func (s *Server) rejectHardwareRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.st.RejectHardwareRequest(id, me(r)); err != nil {
 		if msg, ok := inputError(err); ok {
-			s.accountPage(w, r, http.StatusBadRequest, map[string]any{"Error": msg})
+			s.renderApprovalError(w, r, msg)
 			return
 		}
 		s.fail(w, err)
 		return
 	}
-	http.Redirect(w, r, "/account?hw_rejected=1#hardware-requests", http.StatusSeeOther)
+	http.Redirect(w, r, approvalReturnPath(r, "hw_rejected=1", "donations"), http.StatusSeeOther)
 }
 
 func (s *Server) createContributeInvite(w http.ResponseWriter, r *http.Request) {
@@ -850,20 +869,20 @@ func (s *Server) createContributeInvite(w http.ResponseWriter, r *http.Request) 
 	for _, raw := range r.PostForm["workspace_ids"] {
 		wid, perr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 		if perr != nil || wid <= 0 {
-			s.accountPage(w, r, http.StatusBadRequest, map[string]any{"Error": "Choose valid workspaces."})
+			s.renderApprovalError(w, r, "Choose valid workspaces.")
 			return
 		}
 		wsIDs = append(wsIDs, wid)
 	}
 	if _, err := s.st.CreateContributeInvite(me(r), r.PostForm.Get("label"), wsIDs); err != nil {
 		if msg, ok := inputError(err); ok {
-			s.accountPage(w, r, http.StatusBadRequest, map[string]any{"Error": msg})
+			s.renderApprovalError(w, r, msg)
 			return
 		}
 		s.fail(w, err)
 		return
 	}
-	http.Redirect(w, r, "/account?invite_created=1#contribute-invites", http.StatusSeeOther)
+	http.Redirect(w, r, approvalReturnPath(r, "invite_created=1", "contribute-invites"), http.StatusSeeOther)
 }
 
 func (s *Server) revokeContributeInvite(w http.ResponseWriter, r *http.Request) {
@@ -874,11 +893,11 @@ func (s *Server) revokeContributeInvite(w http.ResponseWriter, r *http.Request) 
 	}
 	if err := s.st.RevokeContributeInvite(id, me(r)); err != nil {
 		if msg, ok := inputError(err); ok {
-			s.accountPage(w, r, http.StatusBadRequest, map[string]any{"Error": msg})
+			s.renderApprovalError(w, r, msg)
 			return
 		}
 		s.fail(w, err)
 		return
 	}
-	http.Redirect(w, r, "/account?invite_revoked=1#contribute-invites", http.StatusSeeOther)
+	http.Redirect(w, r, approvalReturnPath(r, "invite_revoked=1", "contribute-invites"), http.StatusSeeOther)
 }

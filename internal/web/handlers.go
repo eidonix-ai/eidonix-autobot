@@ -332,10 +332,30 @@ func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
 	}
 	maint := s.st.MaintenanceMode(ws.ID)
 	live := s.liveJobSummary(ws.ID)
+	revToks, _ := s.st.ActiveReviewerTokens([]int64{ws.ID})
+	pRev, _ := s.st.PendingReviewerRequests([]int64{ws.ID}, me(r).IsAdmin)
+	pInf, _ := s.st.PendingInferenceRequests([]int64{ws.ID}, me(r).IsAdmin)
+	pHW, _ := s.st.PendingHardwareRequests([]int64{ws.ID}, me(r).IsAdmin)
+	pendingWS := 0
+	for _, x := range pRev {
+		if x.HasWorkspace(ws.ID) {
+			pendingWS++
+		}
+	}
+	for _, x := range pInf {
+		if x.HasWorkspace(ws.ID) {
+			pendingWS++
+		}
+	}
+	for _, x := range pHW {
+		if x.HasWorkspace(ws.ID) {
+			pendingWS++
+		}
+	}
 	s.render(w, r, http.StatusOK, "workspace.html", map[string]any{
 		"Title": ws.Name, "WS": ws, "Charter": charter, "Members": members, "Events": events, "Machines": machines,
 		"Available": available, "Cases": cases, "CaseCount": caseCount, "Res": summarize(machines),
-		"Maintenance": maint, "LiveJobs": live,
+		"Maintenance": maint, "LiveJobs": live, "FrontierReviewers": len(revToks), "PendingDonations": pendingWS,
 		"ChatModels": countKind(available, false), "DecisionModels": countKind(available, true), "Search": searchers})
 }
 

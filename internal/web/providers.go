@@ -394,6 +394,30 @@ func (s *Server) providersPage(w http.ResponseWriter, r *http.Request, status in
 	if r.URL.Query().Has("trusted") {
 		data["Notice"] = "Saved."
 	}
+	if r.URL.Query().Has("approved") {
+		data["Notice"] = "Frontier reviewer approved — their MCP client is now active for the selected workspaces."
+	}
+	if r.URL.Query().Has("rejected") {
+		data["Notice"] = "Frontier reviewer request rejected."
+	}
+	if r.URL.Query().Has("inf_approved") {
+		data["Notice"] = "Inference donation approved — provider created, models enabled, and lent to the selected workspaces."
+	}
+	if r.URL.Query().Has("inf_rejected") {
+		data["Notice"] = "Inference donation rejected and credentials wiped."
+	}
+	if r.URL.Query().Has("hw_approved") {
+		data["Notice"] = "Test hardware approved — the donor's connector will automatically come online for the selected workspaces."
+	}
+	if r.URL.Query().Has("hw_rejected") {
+		data["Notice"] = "Test hardware donation rejected and token wiped."
+	}
+	if r.URL.Query().Has("invite_created") {
+		data["Notice"] = "Shareable repo-scoped join link created."
+	}
+	if r.URL.Query().Has("invite_revoked") {
+		data["Notice"] = "Shareable join link revoked."
+	}
 
 	myViews := make([]providerRowView, 0, len(list))
 	totalInFlight := 0
@@ -411,26 +435,53 @@ func (s *Server) providersPage(w http.ResponseWriter, r *http.Request, status in
 
 	routing, activeReviewers := s.buildWorkspaceRouting(me(r), allByID)
 
-	// Pending community donations count for a quick jump link to /account.
-	wss, _ := s.st.Workspaces(me(r))
+	// Pending community donations & shareable repo-scoped join links right on /providers!
+	wss, err := s.st.Workspaces(me(r))
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
 	wsIDs := make([]int64, 0, len(wss))
 	for _, ws := range wss {
 		wsIDs = append(wsIDs, ws.ID)
 	}
-	pRev, _ := s.st.PendingReviewerRequests(wsIDs, me(r).IsAdmin)
-	pInf, _ := s.st.PendingInferenceRequests(wsIDs, me(r).IsAdmin)
-	pHW, _ := s.st.PendingHardwareRequests(wsIDs, me(r).IsAdmin)
+	pRev, err := s.st.PendingReviewerRequests(wsIDs, me(r).IsAdmin)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	pInf, err := s.st.PendingInferenceRequests(wsIDs, me(r).IsAdmin)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	pHW, err := s.st.PendingHardwareRequests(wsIDs, me(r).IsAdmin)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	invites, err := s.st.ContributeInvites(me(r).ID, me(r).IsAdmin)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
 
-	data["Title"] = "Providers & Routing"
+	data["Title"] = "Providers & Donations"
 	data["Wide"] = true
 	data["Providers"] = myViews
 	data["Others"] = otherViews
 	data["Presets"] = presets
+	data["Workspaces"] = wss
 	data["WorkspaceRouting"] = routing
 	data["TotalProviders"] = len(myViews) + len(otherViews)
 	data["TotalInFlight"] = totalInFlight
 	data["ActiveReviewers"] = activeReviewers
+	data["PendingReviewerRequests"] = pRev
+	data["PendingInferenceRequests"] = pInf
+	data["PendingHardwareRequests"] = pHW
 	data["PendingDonations"] = len(pRev) + len(pInf) + len(pHW)
+	data["ContributeInvites"] = invites
+	data["SiteURL"] = s.publicSiteURL(r)
 	if me(r).IsAdmin {
 		hosts, err := s.st.TrustedHosts()
 		if err != nil {

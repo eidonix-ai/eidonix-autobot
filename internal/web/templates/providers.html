@@ -1,21 +1,22 @@
+{{define "head"}}<script src="/static/contribute.js" defer></script>{{end}}
 {{define "content"}}
 <div class="prov-header">
   <div>
-    <h1>Providers &amp; Resource Routing</h1>
-    <p class="muted">See live inference load, which models and workspaces each provider serves, and where each repository's workflows are routed.</p>
+    <h1>Providers, Hardware &amp; Donations</h1>
+    <p class="muted">Manage inference providers, approve incoming community donations (frontier reviewers, inference endpoints/tunnels, and GPU test machines), and create repo-scoped join links.</p>
   </div>
   <div class="prov-header-actions">
     {{if .PendingDonations}}
-    <a href="/account#reviewer-requests" class="rev-pill warn">{{.PendingDonations}} pending donation{{if gt .PendingDonations 1}}s{{end}} &rarr;</a>
+    <a href="#donations" class="rev-pill warn">{{.PendingDonations}} pending approval{{if gt .PendingDonations 1}}s{{end}} &darr;</a>
     {{end}}
-    <a href="/account#contribute-invites" class="button secondary">Shareable Contribute Links</a>
+    <a href="#contribute-invites" class="button secondary">Join Links</a>
     <a href="/contribute" class="button secondary">Public Contribute Hub</a>
   </div>
 </div>
 
 <div class="prov-kpis" aria-label="Live fleet overview">
   <div class="panel prov-kpi">
-    <span class="muted">Configured Providers</span>
+    <span class="muted">Inference Providers</span>
     <strong>{{.TotalProviders}}</strong>
   </div>
   <div class="panel prov-kpi">
@@ -27,10 +28,139 @@
     <strong>{{.ActiveReviewers}}</strong>
   </div>
   <div class="panel prov-kpi">
-    <span class="muted">Workspaces Mapped</span>
-    <strong>{{len .WorkspaceRouting}}</strong>
+    <span class="muted">Pending Approvals</span>
+    <strong>{{.PendingDonations}}</strong>
   </div>
 </div>
+
+{{if .PendingDonations}}
+<section id="donations" class="prov-section">
+  <div class="prov-sec-head">
+    <h2>Pending Community Donations ({{.PendingDonations}})</h2>
+    <span class="muted">Approving automatically activates the donor's token/provider/machine and assigns it to the checked workspaces below.</span>
+  </div>
+
+  {{if .PendingInferenceRequests}}
+  <div class="panel prov-table-panel spaced">
+    <h3>Inference Donations — Direct HTTPS &amp; Outbound Connector Tunnels ({{len .PendingInferenceRequests}})</h3>
+    <div class="scroll">
+    <table class="list prov-table">
+    <thead><tr><th>Donor</th><th>Name &amp; mode</th><th>Endpoint / Tunnel</th><th>Allowed models</th><th>Max conc.</th><th>Assign workspaces &amp; decide</th></tr></thead>
+    <tbody>
+    {{range .PendingInferenceRequests}}
+    <tr>
+      <td><code>@{{.DonorDiscord}}</code>{{if not .CreditPublic}}<br><span class="rev-pill muted">Anonymous</span>{{end}}<br><span class="muted">{{tsShort .CreatedAt}}</span></td>
+      <td><strong>{{.Name}}</strong><br>{{if eq .Mode "tunnel"}}<span class="rev-pill info">Outbound tunnel</span>{{else}}<span class="rev-pill">Direct HTTPS</span>{{end}}</td>
+      <td>{{if eq .Mode "tunnel"}}<code>{{.TokenPrefix}}…</code><div class="prov-sub">autobot-connector proxy</div>{{else}}<code>{{.Endpoint}}</code><div class="prov-sub">API key: {{if .HasKey}}encrypted{{else}}none{{end}}</div>{{end}}</td>
+      <td><code>{{.Models}}</code>{{if .Note}}<div class="prov-sub">{{.Note}}</div>{{end}}</td>
+      <td>{{.MaxConcurrent}}</td>
+      <td>
+        <form method="post" action="/account/inference-requests/{{.ID}}/approve">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="from" value="/providers">
+          <div class="approve-ws-list">
+            {{$req := .}}
+            {{range $.Workspaces}}{{if $req.HasWorkspace .ID}}
+            <label class="approve-ws-opt"><input type="checkbox" name="workspace_ids" value="{{.ID}}" checked> {{.Name}}</label>
+            {{end}}{{end}}
+          </div>
+          <input type="hidden" name="max_concurrent" value="{{.MaxConcurrent}}">
+          <button>Approve &amp; Assign</button>
+        </form>
+        <form method="post" action="/account/inference-requests/{{.ID}}/reject" class="spaced">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="from" value="/providers">
+          <button class="danger">Reject</button>
+        </form>
+      </td>
+    </tr>
+    {{end}}
+    </tbody>
+    </table>
+    </div>
+  </div>
+  {{end}}
+
+  {{if .PendingHardwareRequests}}
+  <div class="panel prov-table-panel spaced">
+    <h3>Test Hardware Donations — Isolated Docker Connector ({{len .PendingHardwareRequests}})</h3>
+    <div class="scroll">
+    <table class="list prov-table">
+    <thead><tr><th>Donor</th><th>Machine name</th><th>Token prefix</th><th>Hardware specs</th><th>Assign workspaces &amp; decide</th></tr></thead>
+    <tbody>
+    {{range .PendingHardwareRequests}}
+    <tr>
+      <td><code>@{{.DonorDiscord}}</code>{{if not .CreditPublic}}<br><span class="rev-pill muted">Anonymous</span>{{end}}<br><span class="muted">{{tsShort .CreatedAt}}</span></td>
+      <td><strong>{{.Name}}</strong></td>
+      <td><code>{{.TokenPrefix}}…</code></td>
+      <td>{{if .Notes}}{{.Notes}}{{else}}<span class="muted">—</span>{{end}}</td>
+      <td>
+        <form method="post" action="/account/hardware-requests/{{.ID}}/approve">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="from" value="/providers">
+          <div class="approve-ws-list">
+            {{$req := .}}
+            {{range $.Workspaces}}{{if $req.HasWorkspace .ID}}
+            <label class="approve-ws-opt"><input type="checkbox" name="workspace_ids" value="{{.ID}}" checked> {{.Name}}</label>
+            {{end}}{{end}}
+          </div>
+          <button>Approve &amp; Assign</button>
+        </form>
+        <form method="post" action="/account/hardware-requests/{{.ID}}/reject" class="spaced">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="from" value="/providers">
+          <button class="danger">Reject</button>
+        </form>
+      </td>
+    </tr>
+    {{end}}
+    </tbody>
+    </table>
+    </div>
+  </div>
+  {{end}}
+
+  {{if .PendingReviewerRequests}}
+  <div class="panel prov-table-panel spaced">
+    <h3>Frontier PR Reviewer Requests — MCP ({{len .PendingReviewerRequests}})</h3>
+    <div class="scroll">
+    <table class="list prov-table">
+    <thead><tr><th>Donor</th><th>Agreed model</th><th>Prefix</th><th>Note</th><th>Assign workspaces &amp; decide</th></tr></thead>
+    <tbody>
+    {{range .PendingReviewerRequests}}
+    <tr>
+      <td><code>@{{.ReviewerDiscord}}</code>{{if not .CreditPublic}}<br><span class="rev-pill muted">Anonymous</span>{{end}}<br><span class="muted">{{tsShort .CreatedAt}}</span></td>
+      <td><code>{{.ReviewerModel}}</code></td>
+      <td><code>{{.Prefix}}…</code></td>
+      <td>{{if .Note}}{{.Note}}{{else}}<span class="muted">—</span>{{end}}</td>
+      <td>
+        <form method="post" action="/account/reviewer-requests/{{.ID}}/approve">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="from" value="/providers">
+          <div class="approve-ws-list">
+            {{$req := .}}
+            {{range $.Workspaces}}{{if $req.HasWorkspace .ID}}
+            <label class="approve-ws-opt"><input type="checkbox" name="workspace_ids" value="{{.ID}}" checked> {{.Name}}</label>
+            {{end}}{{end}}
+          </div>
+          <input type="hidden" name="ttl_days" value="90">
+          <button>Approve &amp; Assign</button>
+        </form>
+        <form method="post" action="/account/reviewer-requests/{{.ID}}/reject" class="spaced">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="from" value="/providers">
+          <button class="danger">Reject</button>
+        </form>
+      </td>
+    </tr>
+    {{end}}
+    </tbody>
+    </table>
+    </div>
+  </div>
+  {{end}}
+</section>
+{{end}}
 
 {{if .WorkspaceRouting}}
 <section class="prov-section">
@@ -168,7 +298,7 @@
   </div>
   </div>
   {{else}}
-  <p class="muted">You have no providers yet. Add one below.</p>
+  <p class="muted">You have no providers yet. Add one below or approve a community inference donation above.</p>
   {{end}}
 </section>
 
@@ -216,6 +346,66 @@
   </div>
 </section>
 {{end}}
+
+<section id="contribute-invites" class="prov-section">
+  <div class="prov-sec-head">
+    <h2>Shareable Repo-Scoped Join Links</h2>
+    <span class="muted">Share a link pre-scoped to specific workspaces. Incoming Frontier Reviews, Inference (Direct or Tunnel), and Test Hardware submissions land in Pending Approvals above.</span>
+  </div>
+  <div class="prov-manage-grid">
+    <div class="panel">
+      <h3>Active Join Links</h3>
+      {{if .ContributeInvites}}
+      <div class="scroll">
+      <table class="list prov-table">
+      <thead><tr><th>Label &amp; repos</th><th>Join link</th><th></th></tr></thead>
+      <tbody>
+      {{range .ContributeInvites}}
+      <tr>
+        <td>
+          <strong>{{if .Label}}{{.Label}}{{else}}Scoped invite{{end}}</strong>
+          <div class="prov-sub">{{.WorkspaceName}}</div>
+        </td>
+        <td>
+          <code id="inv-{{.ID}}">{{$.SiteURL}}/c/{{.Slug}}</code>
+          <div class="prov-sub"><button type="button" class="secondary contrib-copy" data-copy="inv-{{.ID}}">Copy link</button></div>
+        </td>
+        <td>
+          <form method="post" action="/account/contribute-invites/{{.ID}}/revoke">
+            <input type="hidden" name="csrf" value="{{$.CSRF}}">
+            <input type="hidden" name="from" value="/providers">
+            <button class="danger prov-btn-sm">Revoke</button>
+          </form>
+        </td>
+      </tr>
+      {{end}}
+      </tbody>
+      </table>
+      </div>
+      {{else}}
+      <p class="muted">No scoped join links yet. Create one to invite donors to a specific subset of repositories.</p>
+      {{end}}
+    </div>
+
+    <div class="panel">
+      <h3>Create a Join Link</h3>
+      <form method="post" action="/account/contribute-invites" class="stack">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="from" value="/providers">
+        <label>Link label (optional) <input name="label" placeholder="e.g. Flare Community" maxlength="80" autocomplete="off"></label>
+        <fieldset class="contrib-fieldset">
+          <legend>Repositories included in this join link</legend>
+          <div class="contrib-repo-grid">
+            {{range .Workspaces}}
+            <label class="contrib-repo-opt"><input type="checkbox" name="workspace_ids" value="{{.ID}}" checked> <span>{{.Name}}</span></label>
+            {{end}}
+          </div>
+        </fieldset>
+        <button>Create join link</button>
+      </form>
+    </div>
+  </div>
+</section>
 
 <div class="prov-manage-grid">
   <section class="panel">
