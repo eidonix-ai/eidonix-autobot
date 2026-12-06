@@ -83,6 +83,37 @@ func mcpReviewerToolDefinitions() []map[string]any {
 				"note":            strProp("Optional short status note shown in the Autobot web UI (up to 200 chars)"),
 			}, "state"),
 		},
+		{
+			"name":        "read_review_file",
+			"description": "Read a repository file at the exact head_sha of a review job you currently hold (no local git clone needed). Use this to verify callees, enum definitions, headers, and surrounding invariants before accepting or dropping any finding.",
+			"inputSchema": schema(map[string]any{
+				"job_id":     intProp("Review job ID currently claimed by this token"),
+				"claim_id":   strProp("Claim ID returned by claim_review_job"),
+				"path":       strProp("Repository-relative file path (e.g. csrc/kernels/attention.cu)"),
+				"start_line": intProp("Optional 1-based start line (default 1)"),
+				"end_line":   intProp("Optional 1-based inclusive end line (default start_line + 399; max 600 lines per call)"),
+			}, "job_id", "path"),
+		},
+		{
+			"name":        "search_review_code",
+			"description": "Search repository files at the exact head_sha of a review job you currently hold using extended regex grep (no local git clone needed). Returns path:line:text matches.",
+			"inputSchema": schema(map[string]any{
+				"job_id":      intProp("Review job ID currently claimed by this token"),
+				"claim_id":    strProp("Claim ID returned by claim_review_job"),
+				"pattern":     strProp("Extended regular expression pattern (single line, up to 500 chars)"),
+				"pathspec":    strProp("Optional path or glob filter (e.g. 'src/' or '*.py')"),
+				"ignore_case": map[string]any{"type": "boolean", "description": "Case-insensitive search if true"},
+			}, "job_id", "pattern"),
+		},
+		{
+			"name":        "list_review_files",
+			"description": "List repository files at the exact head_sha of a review job you currently hold (optionally filtered by directory prefix).",
+			"inputSchema": schema(map[string]any{
+				"job_id":   intProp("Review job ID currently claimed by this token"),
+				"claim_id": strProp("Claim ID returned by claim_review_job"),
+				"prefix":   strProp("Optional directory/path prefix filter (e.g. 'include/flashinfer/')"),
+			}, "job_id"),
+		},
 	}
 }
 
@@ -433,4 +464,207 @@ func (s *Server) mcpReportWorkerStatus(auth *mcpAuth, rawArgs json.RawMessage) (
 		res["cooldown_until"] = tok.CooldownUntil.UTC().Format(time.RFC3339)
 	}
 	return res, nil
+}
+
+// resolveClaimedReviewRepo verifies that auth.tok actively holds the claim on jobID (matching
+// claimID if provided) and returns the job, its workspace, its pinned commit SHA, and the local
+// read-only git mirror handle. Never allows reading arbitrary workspaces or commits.
+func (s *Server) resolveClaimedReviewRepo(ctx context.Context, auth *mcpAuth, jobID int64, claimID string) (*store.ReviewJob, *store.Workspace, string, interface {
+	ReadFile(context.Context, string, string) (string, error)
+	Grep(context.Context, string, string, string, bool) (string, error)
+	ListFiles(context.Context, string) ([]string, error)
+	Resolve(context.Context, string) (string, error)
+}, error) {
+	if jobID <= 0 {
+		return nil, nil, "", nil, errors.New("job_id is required")
+	}
+	if s.repos == nil {
+		return nil, nil, "", nil, errors.New("repository mirror is unavailable on this server")
+	}
+	wss, err := s.mcpReviewerWorkspaces(auth, "")
+	if err != nil {
+		return nil, nil, "", nil, err
+	}
+	_, byID := workspaceIDsOf(wss)
+	job, err := s.st.ReviewJobByID(jobID)
+	if err != nil {
+		return nil, nil, "", nil, err
+	}
+	ws := byID[job.WorkspaceID]
+	if ws == nil {
+		return nil, nil, "", nil, errors.New("this reviewer token is not authorized for that review job's workspace")
+	}
+	if job.Status != "claimed" || job.ClaimedToken != auth.tok.ID {
+		return nil, nil, "", nil, fmt.Errorf("review job #%d is not currently claimed by this token (status: %s)", jobID, job.Status)
+	}
+	claimID = strings.TrimSpace(claimID)
+	if claimID != "" && job.ClaimID != "" && job.ClaimID != claimID {
+		return nil, nil, "", nil, fmt.Errorf("claim_id mismatch for review job #%d", jobID)
+	}
+	sha := strings.TrimSpace(job.HeadSHA)
+	if sha == "" && job.ItemNumber > 0 {
+		if d, derr := s.st.ItemIndex(ws.ID).Read(job.ItemNumber); derr == nil && d != nil {
+			sha = strings.TrimSpace(d.HeadSHA)
+		}
+	}
+	if sha == "" {
+		return nil, nil, "", nil, fmt.Errorf("review job #%d has no pinned head_sha to inspect", jobID)
+	}
+	token := ""
+	if ghID, gerr := s.st.GitHub(ws.ID); gerr == nil && ghID != nil {
+		token = ghID.Token
+	}
+	r := s.repos.Repo(ws.ID, token)
+	if full, rerr := r.Resolve(ctx, sha); rerr == nil && full != "" {
+		sha = full
+	}
+	return job, ws, sha, r, nil
+}
+
+func (s *Server) mcpReadReviewFile(ctx context.Context, auth *mcpAuth, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		JobID     int64  `json:"job_id"`
+		ClaimID   string `json:"claim_id"`
+		Path      string `json:"path"`
+		StartLine int    `json:"start_line"`
+		EndLine   int    `json:"end_line"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, fmt.Errorf("invalid arguments: %w", err)
+	}
+	args.Path = strings.TrimSpace(args.Path)
+	if args.Path == "" {
+		return nil, errors.New("path is required")
+	}
+	job, ws, sha, r, err := s.resolveClaimedReviewRepo(ctx, auth, args.JobID, args.ClaimID)
+	if err != nil {
+		return nil, err
+	}
+	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	content, err := r.ReadFile(rctx, sha, args.Path)
+	if err != nil {
+		return nil, err
+	}
+	allLines := strings.Split(content, "\n")
+	totalLines := len(allLines)
+	start := args.StartLine
+	if start < 1 {
+		start = 1
+	}
+	if start > totalLines {
+		return map[string]any{
+			"job_id":      job.ID,
+			"workspace":   ws.Name,
+			"head_sha":    sha,
+			"path":        args.Path,
+			"total_lines": totalLines,
+			"content":     "",
+			"note":        fmt.Sprintf("start_line %d is past end of file (%d lines)", start, totalLines),
+		}, nil
+	}
+	end := args.EndLine
+	if end < start {
+		end = start + 399
+	}
+	if end-start+1 > 600 {
+		end = start + 599
+	}
+	if end > totalLines {
+		end = totalLines
+	}
+	var b strings.Builder
+	for i := start; i <= end; i++ {
+		fmt.Fprintf(&b, "%d: %s\n", i, allLines[i-1])
+	}
+	return map[string]any{
+		"job_id":      job.ID,
+		"workspace":   ws.Name,
+		"head_sha":    sha,
+		"path":        args.Path,
+		"start_line":  start,
+		"end_line":    end,
+		"total_lines": totalLines,
+		"truncated":   end < totalLines,
+		"content":     b.String(),
+	}, nil
+}
+
+func (s *Server) mcpSearchReviewCode(ctx context.Context, auth *mcpAuth, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		JobID      int64  `json:"job_id"`
+		ClaimID    string `json:"claim_id"`
+		Pattern    string `json:"pattern"`
+		Pathspec   string `json:"pathspec"`
+		IgnoreCase bool   `json:"ignore_case"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, fmt.Errorf("invalid arguments: %w", err)
+	}
+	args.Pattern = strings.TrimSpace(args.Pattern)
+	if args.Pattern == "" {
+		return nil, errors.New("pattern is required")
+	}
+	job, ws, sha, r, err := s.resolveClaimedReviewRepo(ctx, auth, args.JobID, args.ClaimID)
+	if err != nil {
+		return nil, err
+	}
+	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	out, err := r.Grep(rctx, sha, args.Pattern, strings.TrimSpace(args.Pathspec), args.IgnoreCase)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"job_id":    job.ID,
+		"workspace": ws.Name,
+		"head_sha":  sha,
+		"pattern":   args.Pattern,
+		"pathspec":  strings.TrimSpace(args.Pathspec),
+		"matches":   out,
+	}, nil
+}
+
+func (s *Server) mcpListReviewFiles(ctx context.Context, auth *mcpAuth, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		JobID   int64  `json:"job_id"`
+		ClaimID string `json:"claim_id"`
+		Prefix  string `json:"prefix"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, fmt.Errorf("invalid arguments: %w", err)
+	}
+	job, ws, sha, r, err := s.resolveClaimedReviewRepo(ctx, auth, args.JobID, args.ClaimID)
+	if err != nil {
+		return nil, err
+	}
+	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	files, err := r.ListFiles(rctx, sha)
+	if err != nil {
+		return nil, err
+	}
+	prefix := strings.TrimPrefix(strings.TrimSpace(args.Prefix), "/")
+	var matched []string
+	const maxList = 500
+	truncated := false
+	for _, f := range files {
+		if prefix != "" && !strings.HasPrefix(f, prefix) {
+			continue
+		}
+		if len(matched) >= maxList {
+			truncated = true
+			break
+		}
+		matched = append(matched, f)
+	}
+	return map[string]any{
+		"job_id":    job.ID,
+		"workspace": ws.Name,
+		"head_sha":  sha,
+		"prefix":    prefix,
+		"count":     len(matched),
+		"truncated": truncated,
+		"files":     matched,
+	}, nil
 }

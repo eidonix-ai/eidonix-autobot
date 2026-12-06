@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -139,12 +140,31 @@ func (s *Store) OpenReviewJob(job ReviewJob) (*ReviewJob, error) {
 
 // ReviewJobFor returns the external-review job for one workflow run step, or ErrNotFound.
 func (s *Store) ReviewJobFor(runID int64, nodeID string) (*ReviewJob, error) {
-	return scanReviewJob(s.db.QueryRow(reviewJobSelect+` WHERE j.run_id = ? AND j.node_id = ?`, runID, nodeID))
+	return scanReviewJob(s.ro().QueryRow(reviewJobSelect+` WHERE j.run_id = ? AND j.node_id = ?`, runID, nodeID))
 }
 
 // ReviewJobByID returns a single review job by ID, or ErrNotFound.
 func (s *Store) ReviewJobByID(id int64) (*ReviewJob, error) {
-	return scanReviewJob(s.db.QueryRow(reviewJobSelect+` WHERE j.id = ?`, id))
+	return scanReviewJob(s.ro().QueryRow(reviewJobSelect+` WHERE j.id = ?`, id))
+}
+
+// prJobObsolete reports whether a PR review job has been superseded because the PR is no longer
+// open or moved to a newer head_sha in the local item index.
+func prJobObsolete(q querier, j *ReviewJob) (bool, string) {
+	if j == nil || j.ItemKind != "pr" || j.ItemNumber <= 0 || j.HeadSHA == "" {
+		return false, ""
+	}
+	var curSHA, curState string
+	if err := q.QueryRow(`SELECT head_sha, state FROM items WHERE workspace_id = ? AND number = ?`, j.WorkspaceID, j.ItemNumber).Scan(&curSHA, &curState); err != nil {
+		return false, ""
+	}
+	if curState != "" && curState != "open" {
+		return true, "PR #" + strconv.Itoa(j.ItemNumber) + " is now " + curState
+	}
+	if curSHA != "" && !strings.EqualFold(curSHA, j.HeadSHA) {
+		return true, "PR #" + strconv.Itoa(j.ItemNumber) + " moved to a newer commit (" + shortSHA(curSHA) + " vs " + shortSHA(j.HeadSHA) + ")"
+	}
+	return false, ""
 }
 
 func (s *Store) releaseExpiredReviewLeases(q querier, ts int64) error {
@@ -169,7 +189,10 @@ func (s *Store) ListReviewJobs(workspaceID int64, status string, limit int) ([]R
 // workspaces). Expired leases are automatically returned to open first.
 func (s *Store) ListReviewJobsForWorkspaces(workspaceIDs []int64, status string, limit int) ([]ReviewJob, error) {
 	ts := now()
-	_ = s.releaseExpiredReviewLeases(s.db, ts)
+	var hasExpired bool
+	if s.ro().QueryRow(`SELECT EXISTS (SELECT 1 FROM review_jobs WHERE status = 'claimed' AND lease_expires > 0 AND lease_expires <= ?)`, ts).Scan(&hasExpired) == nil && hasExpired {
+		_ = s.releaseExpiredReviewLeases(s.db, ts)
+	}
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
@@ -198,7 +221,7 @@ func (s *Store) ListReviewJobsForWorkspaces(workspaceIDs []int64, status string,
 		return nil, invalid("Unknown status filter; use open, active, claimed, completed, timed_out, cancelled, or all.")
 	}
 	args = append(args, limit)
-	rows, err := s.db.Query(reviewJobSelect+` WHERE `+strings.Join(where, " AND ")+` ORDER BY j.created_at ASC, j.id ASC LIMIT ?`, args...)
+	rows, err := s.ro().Query(reviewJobSelect+` WHERE `+strings.Join(where, " AND ")+` ORDER BY j.created_at ASC, j.id ASC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -298,6 +321,10 @@ func (s *Store) ClaimReviewJobInWorkspaces(workspaceIDs []int64, jobID int64, to
 			return nil, invalid("Review job #%d has expired.", jobID)
 		} else if !ModelAllowedForJob(j.AllowedModels, freshTok.ReviewerModel) {
 			return nil, invalid("Review job #%d requires model matching %q (this token is agreed for %q).", jobID, j.AllowedModels, freshTok.ReviewerModel)
+		} else if obs, reason := prJobObsolete(tx, j); obs {
+			_, _ = tx.Exec(`UPDATE review_jobs SET status = 'cancelled', finished_at = ? WHERE id = ? AND status = 'open'`, ts, j.ID)
+			_ = tx.Commit()
+			return nil, invalid("%s; review job #%d has been cancelled so you don't waste tokens on obsolete code.", reason, jobID)
 		} else {
 			candidate = j
 		}
@@ -307,19 +334,33 @@ func (s *Store) ClaimReviewJobInWorkspaces(workspaceIDs []int64, jobID int64, to
 		if err != nil {
 			return nil, err
 		}
+		var openList []ReviewJob
 		for rows.Next() {
 			j, err := scanReviewJob(rows)
 			if err != nil {
 				rows.Close()
 				return nil, err
 			}
+			openList = append(openList, *j)
+		}
+		rows.Close()
+		var cancelledAny bool
+		for i := range openList {
+			j := &openList[i]
+			if obs, _ := prJobObsolete(tx, j); obs {
+				_, _ = tx.Exec(`UPDATE review_jobs SET status = 'cancelled', finished_at = ? WHERE id = ? AND status = 'open'`, ts, j.ID)
+				cancelledAny = true
+				continue
+			}
 			if ModelAllowedForJob(j.AllowedModels, freshTok.ReviewerModel) {
 				candidate = j
 				break
 			}
 		}
-		rows.Close()
 		if candidate == nil {
+			if cancelledAny {
+				_ = tx.Commit()
+			}
 			return nil, ErrNotFound
 		}
 	}
@@ -481,56 +522,74 @@ func (s *Store) SubmitReviewJob(jobID int64, claimID string, tok *APIToken, summ
 	if !tok.AllowsWorkspace(j.WorkspaceID) {
 		return nil, invalid("This reviewer token is not authorized for that workspace.")
 	}
+	claimID = strings.TrimSpace(claimID)
 	switch j.Status {
 	case "cancelled":
 		return nil, invalid("This review job was cancelled (the PR was updated, closed, or the run was stopped).")
 	case "timed_out":
 		return nil, invalid("This review job already timed out.")
 	case "completed":
-		return nil, invalid("This review job was already completed.")
+		// Idempotent retry: if the client lost the HTTP response and retried submit_review_job
+		// with the same token and claim_id, return the already-completed job as success.
+		if j.ClaimedToken == tok.ID && (claimID == "" || j.ClaimID == "" || j.ClaimID == claimID) {
+			return j, nil
+		}
+		return nil, invalid("This review job was already completed by another reviewer.")
 	case "open":
-		return nil, invalid("Claim this review job first with claim_review_job before submitting.")
+		// Late-submission grace: if the contributor's lease expired and returned the job to open
+		// but NOBODY else claimed it yet, accept their completed review rather than wasting their tokens.
+		if j.ExpiresAt.Unix() <= ts {
+			return nil, invalid("This review job has expired.")
+		}
+		if !ModelAllowedForJob(j.AllowedModels, tok.ReviewerModel) {
+			return nil, invalid("Review job #%d requires model matching %q (this token is agreed for %q).", jobID, j.AllowedModels, tok.ReviewerModel)
+		}
 	case "claimed":
 		if j.ClaimedToken != tok.ID {
 			return nil, invalid("This review job is currently claimed by another reviewer.")
 		}
-		claimID = strings.TrimSpace(claimID)
 		if claimID != "" && j.ClaimID != "" && j.ClaimID != claimID {
 			return nil, invalid("Claim ID mismatch: your lease on review job #%d was superseded by a newer claim.", jobID)
 		}
-		if j.LeaseExpires.Unix() > 0 && j.LeaseExpires.Unix() <= ts {
-			_ = s.releaseExpiredReviewLeases(tx, ts)
-			_ = tx.Commit()
-			return nil, invalid("Your claim lease expired before submission; call claim_review_job again if it is still open.")
+		if j.ExpiresAt.Unix() <= ts {
+			return nil, invalid("This review job has expired.")
 		}
+		// Note: if lease_expires <= ts but nobody else has reclaimed the job yet, accept the
+		// completed review cleanly so the contributor's frontier tokens are never wasted!
 	}
 
 	// Guard against submitting an obsolete review after a newer commit was pushed to the PR.
-	if j.ItemKind == "pr" && j.ItemNumber > 0 && j.HeadSHA != "" {
-		var curSHA, curState string
-		if err := tx.QueryRow(`SELECT head_sha, state FROM items WHERE workspace_id = ? AND number = ?`, j.WorkspaceID, j.ItemNumber).Scan(&curSHA, &curState); err == nil {
-			if curState != "" && curState != "open" {
-				_, _ = tx.Exec(`UPDATE review_jobs SET status = 'cancelled', finished_at = ? WHERE id = ?`, ts, jobID)
-				_ = tx.Commit()
-				return nil, invalid("PR #%d is now %s; this review job has been cancelled.", j.ItemNumber, curState)
-			}
-			if curSHA != "" && !strings.EqualFold(curSHA, j.HeadSHA) {
-				_, _ = tx.Exec(`UPDATE review_jobs SET status = 'cancelled', finished_at = ? WHERE id = ?`, ts, jobID)
-				_ = tx.Commit()
-				return nil, invalid("PR #%d moved to a newer commit (%s); this review for %s has been cancelled.", j.ItemNumber, shortSHA(curSHA), shortSHA(j.HeadSHA))
-			}
-		}
+	if obs, reason := prJobObsolete(tx, j); obs {
+		_, _ = tx.Exec(`UPDATE review_jobs SET status = 'cancelled', finished_at = ? WHERE id = ?`, ts, jobID)
+		_ = tx.Commit()
+		return nil, invalid("%s; this review job has been cancelled.", reason)
 	}
 
 	submittedDiscord := ""
 	if tok.CreditPublic {
 		submittedDiscord = tok.ReviewerDiscord
 	}
-	res, err := tx.Exec(`UPDATE review_jobs
-		SET status = 'completed', submitted_by = ?, submitted_discord = ?, submitted_model = ?,
-		    summary = ?, report = ?, finished_at = ?
-		WHERE id = ? AND status = 'claimed' AND claimed_token = ? AND (? = '' OR claim_id = ?)`,
-		tok.UserID, submittedDiscord, tok.ReviewerModel, summary, report, ts, jobID, tok.ID, claimID, claimID)
+	var res sql.Result
+	if j.Status == "open" {
+		cid := claimID
+		if cid == "" {
+			cid = newClaimID()
+		}
+		res, err = tx.Exec(`UPDATE review_jobs
+			SET status = 'completed', claim_id = ?, claimed_by = ?, claimed_token = ?,
+			    claimed_discord = ?, claimed_model = ?, claimed_at = ?, lease_expires = ?,
+			    submitted_by = ?, submitted_discord = ?, submitted_model = ?,
+			    summary = ?, report = ?, finished_at = ?
+			WHERE id = ? AND status = 'open'`,
+			cid, tok.UserID, tok.ID, tok.ReviewerDiscord, tok.ReviewerModel, ts, ts,
+			tok.UserID, submittedDiscord, tok.ReviewerModel, summary, report, ts, jobID)
+	} else {
+		res, err = tx.Exec(`UPDATE review_jobs
+			SET status = 'completed', submitted_by = ?, submitted_discord = ?, submitted_model = ?,
+			    summary = ?, report = ?, finished_at = ?
+			WHERE id = ? AND status = 'claimed' AND claimed_token = ? AND (? = '' OR claim_id = ?)`,
+			tok.UserID, submittedDiscord, tok.ReviewerModel, summary, report, ts, jobID, tok.ID, claimID, claimID)
+	}
 	if err != nil {
 		return nil, err
 	}

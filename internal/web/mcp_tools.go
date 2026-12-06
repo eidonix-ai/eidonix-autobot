@@ -220,8 +220,14 @@ func (s *Server) callMCPTool(ctx context.Context, auth *mcpAuth, name string, ra
 			return s.mcpReleaseReviewJob(auth, rawArgs)
 		case "report_worker_status":
 			return s.mcpReportWorkerStatus(auth, rawArgs)
+		case "read_review_file":
+			return s.mcpReadReviewFile(ctx, auth, rawArgs)
+		case "search_review_code":
+			return s.mcpSearchReviewCode(ctx, auth, rawArgs)
+		case "list_review_files":
+			return s.mcpListReviewFiles(ctx, auth, rawArgs)
 		default:
-			return nil, fmt.Errorf("reviewer-scoped tokens may only call review-worker tools (list_review_jobs, claim_review_job, heartbeat_review_job, submit_review_job, release_review_job, report_worker_status); %q is not permitted", name)
+			return nil, fmt.Errorf("reviewer-scoped tokens may only call review-worker tools (list_review_jobs, claim_review_job, heartbeat_review_job, submit_review_job, release_review_job, report_worker_status, read_review_file, search_review_code, list_review_files); %q is not permitted", name)
 		}
 	}
 	switch name {

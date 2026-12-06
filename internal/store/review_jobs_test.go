@@ -186,3 +186,107 @@ func TestReviewerTokensAndReviewJobsLifecycle(t *testing.T) {
 		t.Fatalf("expected pinned reviewer token to be revoked after DeleteWorkspace, got err=%v", err)
 	}
 }
+
+func TestReviewJobResilienceAgainstTokenWaste(t *testing.T) {
+	st := open(t)
+	admin, err := st.CreateUser("admin", "Admin", "password12345", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := st.CreateWorkspace("org/resilient", admin, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokA, _, err := st.CreateReviewerAPIToken(admin, "", ws.ID, "alice", "gemini-4-neon", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokB, _, err := st.CreateReviewerAPIToken(admin, "", ws.ID, "bob", "gemini-4-neon", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pre-claim stale-PR guard: if PR #10 moved to a new head_sha in items BEFORE claim,
+	//    ClaimReviewJob must auto-cancel job10 and skip straight to fresh PR #11 without wasting tokens.
+	if err := st.SaveItem(ws.ID, Item{Number: 10, Kind: "pr", State: "open", Title: "Moved PR"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`UPDATE items SET head_sha = 'newsha999' WHERE workspace_id = ? AND number = 10`, ws.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveItem(ws.ID, Item{Number: 11, Kind: "pr", State: "open", Title: "Fresh PR"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`UPDATE items SET head_sha = 'freshsha1' WHERE workspace_id = ? AND number = 11`, ws.ID); err != nil {
+		t.Fatal(err)
+	}
+	run10, err := st.StartWorkflowRun(WorkflowRun{WorkspaceID: ws.ID, Kind: "pr", EventNode: "ev", Item: 10, HeadSHA: "oldsha000", Graph: `{}`}, []string{"ev", "ext1"}, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job10, err := st.OpenReviewJob(ReviewJob{WorkspaceID: ws.ID, RunID: run10, NodeID: "ext1", ItemKind: "pr", ItemNumber: 10, HeadSHA: "oldsha000", Instruction: "stale", ExpiresAt: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run11, err := st.StartWorkflowRun(WorkflowRun{WorkspaceID: ws.ID, Kind: "pr", EventNode: "ev", Item: 11, HeadSHA: "freshsha1", Graph: `{}`}, []string{"ev", "ext1"}, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job11, err := st.OpenReviewJob(ReviewJob{WorkspaceID: ws.ID, RunID: run11, NodeID: "ext1", ItemKind: "pr", ItemNumber: 11, HeadSHA: "freshsha1", Instruction: "fresh", ExpiresAt: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := st.ClaimReviewJob(ws.ID, 0, tokA, 15)
+	if err != nil || claimed.ID != job11.ID {
+		t.Fatalf("expected ClaimReviewJob to skip stale PR #10 and claim fresh job #%d, got %+v err=%v", job11.ID, claimed, err)
+	}
+	got10, err := st.ReviewJobByID(job10.ID)
+	if err != nil || got10.Status != "cancelled" {
+		t.Fatalf("expected stale job #%d to be auto-cancelled before claim, got %+v err=%v", job10.ID, got10, err)
+	}
+
+	// 2. Late submission grace (still claimed past lease_expires, nobody else reclaimed): MUST SUCCEED.
+	if _, err := st.db.Exec(`UPDATE review_jobs SET lease_expires = ? WHERE id = ?`, now()-30, job11.ID); err != nil {
+		t.Fatal(err)
+	}
+	done11, err := st.SubmitReviewJob(job11.ID, claimed.ClaimID, tokA, "summary 11", "full verified report 11", "gemini-4-neon")
+	if err != nil || done11.Status != "completed" {
+		t.Fatalf("late submission when nobody else reclaimed must succeed, got %+v err=%v", done11, err)
+	}
+
+	// 3. Idempotent retry of submit_review_job after a dropped response: MUST SUCCEED for same token+claim_id,
+	//    and MUST FAIL for a different reviewer token.
+	retry11, err := st.SubmitReviewJob(job11.ID, claimed.ClaimID, tokA, "summary 11", "full verified report 11", "gemini-4-neon")
+	if err != nil || retry11.Status != "completed" {
+		t.Fatalf("idempotent retry for same token+claim_id must succeed, got %+v err=%v", retry11, err)
+	}
+	if _, err := st.SubmitReviewJob(job11.ID, claimed.ClaimID, tokB, "hijack", "hijack", "gemini-4-neon"); err == nil {
+		t.Fatalf("different reviewer token must not succeed on already-completed job")
+	}
+
+	// 4. Late submission grace even after another poller released the expired lease back to 'open'
+	//    (as long as nobody else claimed it yet!): MUST SUCCEED instead of wasting tokens.
+	run12, err := st.StartWorkflowRun(WorkflowRun{WorkspaceID: ws.ID, Kind: "pr", EventNode: "ev", Item: 12, HeadSHA: "sha12", Graph: `{}`}, []string{"ev", "ext1"}, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job12, err := st.OpenReviewJob(ReviewJob{WorkspaceID: ws.ID, RunID: run12, NodeID: "ext1", ItemKind: "pr", ItemNumber: 12, HeadSHA: "sha12", Instruction: "review 12", ExpiresAt: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c12, err := st.ClaimReviewJob(ws.ID, job12.ID, tokA, 15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`UPDATE review_jobs SET lease_expires = ? WHERE id = ?`, now()-30, job12.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Another worker polls ListReviewJobs, releasing job12 back to 'open'.
+	if _, err := st.ListReviewJobs(ws.ID, "open", 10); err != nil {
+		t.Fatal(err)
+	}
+	done12, err := st.SubmitReviewJob(job12.ID, c12.ClaimID, tokA, "summary 12", "late but unclaimed report 12", "gemini-4-neon")
+	if err != nil || done12.Status != "completed" || done12.SubmittedDiscord != "alice" {
+		t.Fatalf("late submission on unclaimed open job must succeed, got %+v err=%v", done12, err)
+	}
+}

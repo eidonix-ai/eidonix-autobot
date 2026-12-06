@@ -1,13 +1,16 @@
 package web
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/eidonix-ai/autobot/internal/repo"
 	"github.com/eidonix-ai/autobot/internal/store"
 )
 
@@ -150,5 +153,81 @@ func TestProvidersContributorManagementAndJoinLinkLeaderboard(t *testing.T) {
 		if at.ID == tokPub.ID {
 			t.Fatalf("revoked token %d still appears in ActiveReviewerTokens", tokPub.ID)
 		}
+	}
+}
+
+func TestReviewerMCPCodeInspectionTools(t *testing.T) {
+	e := newEnv(t)
+	admin := e.user("admin", true)
+	ws, err := e.st.CreateWorkspace("o/r", admin, "bot", "gh-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, head := localSource(t)
+	e.ui.UseRepos(filepath.Join(e.dir, "test.db"))
+	e.ui.repos.BaseURL = base
+	if err := e.ui.repos.Sync(context.Background(), ws.ID, "o/r", "gh-tok", repo.Pulls{}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, rawA, err := e.st.CreateReviewerAPIToken(admin, "", ws.ID, "alice", "gemini-4-neon", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rawB, err := e.st.CreateReviewerAPIToken(admin, "", ws.ID, "bob", "gemini-4-neon", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := e.st.StartWorkflowRun(store.WorkflowRun{
+		WorkspaceID: ws.ID, Kind: "pr", EventNode: "ev", Item: 7, HeadSHA: head, Graph: `{}`,
+	}, []string{"ev", "ext1"}, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := e.st.OpenReviewJob(store.ReviewJob{
+		WorkspaceID: ws.ID, RunID: runID, NodeID: "ext1", NodeName: "External Review",
+		ItemKind: "pr", ItemNumber: 7, HeadSHA: head, Title: "Test PR",
+		Instruction: "Review", Goal: "Goal", LeaseMinutes: 20, ExpiresAt: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unclaimed job must refuse code inspection.
+	if isErr, _, _ := mcpToolCall(t, e.srv, rawA, "read_review_file", map[string]any{"job_id": job.ID, "path": "main.go"}); !isErr {
+		t.Fatalf("expected unclaimed job to reject read_review_file")
+	}
+
+	// Claim job with Alice -> packet advertises code_tools -> Alice can read/search/list at head_sha.
+	cErr, cRes, cRaw := mcpToolCall(t, e.srv, rawA, "claim_review_job", map[string]any{})
+	if cErr || cRes["claimed"] != true {
+		t.Fatalf("claim_review_job failed: err=%v raw=%s", cErr, cRaw)
+	}
+	if !strings.Contains(fmt.Sprint(cRes["code_tools"]), "read_review_file") {
+		t.Fatalf("expected claim packet to advertise code_tools, got %+v", cRes["code_tools"])
+	}
+	claimID := fmt.Sprint(cRes["claim_id"])
+
+	// Bob (not the claimant) must be refused.
+	if isErr, _, _ := mcpToolCall(t, e.srv, rawB, "read_review_file", map[string]any{"job_id": job.ID, "claim_id": claimID, "path": "main.go"}); !isErr {
+		t.Fatalf("non-claimant reviewer must not read repo files for another reviewer's job")
+	}
+	// Wrong claim_id must be refused.
+	if isErr, _, _ := mcpToolCall(t, e.srv, rawA, "read_review_file", map[string]any{"job_id": job.ID, "claim_id": "clm_wrong", "path": "main.go"}); !isErr {
+		t.Fatalf("mismatched claim_id must be rejected")
+	}
+
+	// Alice reads main.go, greps for "package main", and lists files.
+	rErr, rRes, rRaw := mcpToolCall(t, e.srv, rawA, "read_review_file", map[string]any{"job_id": job.ID, "claim_id": claimID, "path": "main.go"})
+	if rErr || !strings.Contains(fmt.Sprint(rRes["content"]), "1: package main") {
+		t.Fatalf("read_review_file failed: err=%v res=%+v raw=%s", rErr, rRes, rRaw)
+	}
+	sErr, sRes, sRaw := mcpToolCall(t, e.srv, rawA, "search_review_code", map[string]any{"job_id": job.ID, "claim_id": claimID, "pattern": "package main"})
+	if sErr || !strings.Contains(fmt.Sprint(sRes["matches"]), "main.go:1:package main") {
+		t.Fatalf("search_review_code failed: err=%v res=%+v raw=%s", sErr, sRes, sRaw)
+	}
+	lErr, lRes, lRaw := mcpToolCall(t, e.srv, rawA, "list_review_files", map[string]any{"job_id": job.ID, "claim_id": claimID})
+	if lErr || !strings.Contains(fmt.Sprint(lRes["files"]), "main.go") {
+		t.Fatalf("list_review_files failed: err=%v res=%+v raw=%s", lErr, lRes, lRaw)
 	}
 }
