@@ -140,20 +140,39 @@ var publicModelOptions = []publicModelOption{
 }
 
 // publicWorkspacesFor returns non-private workspaces, optionally filtered to an active invite link.
+// Checks cold repo facts in parallel with a tight timeout so join links never stall sequentially.
 func (s *Server) publicWorkspacesFor(ctx context.Context, inv *store.ContributeInvite) []store.Workspace {
 	all, err := s.st.AllWorkspaces()
 	if err != nil {
 		return nil
 	}
-	var out []store.Workspace
+	var cands []store.Workspace
 	for _, ws := range all {
 		if inv != nil && !inv.AllowsWorkspace(ws.ID) {
 			continue
 		}
-		if s.facts(ctx, &ws).private {
-			continue
+		cands = append(cands, ws)
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+	isPub := make([]bool, len(cands))
+	fctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for i := range cands {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			isPub[idx] = !s.facts(fctx, &cands[idx]).private
+		}(i)
+	}
+	wg.Wait()
+	var out []store.Workspace
+	for i, ws := range cands {
+		if isPub[i] {
+			out = append(out, ws)
 		}
-		out = append(out, ws)
 	}
 	return out
 }
@@ -207,6 +226,66 @@ func (s *Server) contributeInviteRedirect(w http.ResponseWriter, r *http.Request
 		return
 	}
 	http.Redirect(w, r, "/contribute?invite="+url.QueryEscape(slug), http.StatusFound)
+}
+
+func (s *Server) contributeInviteLeaderboardRedirect(w http.ResponseWriter, r *http.Request) {
+	if !s.allowPublicGet(w, r) {
+		return
+	}
+	slug := strings.TrimSpace(r.PathValue("slug"))
+	if _, err := s.st.LookupContributeInvite(slug); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	http.Redirect(w, r, "/contribute/leaderboard?invite="+url.QueryEscape(slug), http.StatusFound)
+}
+
+func (s *Server) contributeLeaderboardPage(w http.ResponseWriter, r *http.Request) {
+	if !s.allowPublicGet(w, r) {
+		return
+	}
+	inv, ok := s.resolveContributeInvite(r)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	data := map[string]any{
+		"Title": "Contributor Leaderboard",
+	}
+	var (
+		wss []store.Workspace
+		lb  *store.Leaderboard
+	)
+	if inv != nil {
+		wss = s.publicWorkspacesFor(r.Context(), inv)
+		wsIDs := make([]int64, 0, len(wss))
+		for _, ws := range wss {
+			wsIDs = append(wsIDs, ws.ID)
+		}
+		var err error
+		lb, err = s.st.ContributorLeaderboard(wsIDs, s.clockNow())
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		if len(lb.Entries) > 0 {
+			n := len(lb.Entries)
+			if n > 3 {
+				n = 3
+			}
+			data["Podium"] = lb.Entries[:n]
+		}
+	}
+	attachInviteData(data, inv)
+	u, csrf := s.optionalUser(r)
+	data["PublicWorkspaces"] = wss
+	data["Leaderboard"] = lb
+	data["LoggedIn"] = u != nil
+	if u != nil {
+		data["Me"] = u
+		data["CSRF"] = csrf
+	}
+	s.render(w, r, http.StatusOK, "contribute_leaderboard.html", data)
 }
 
 func (s *Server) workspaceHasLiveExternalReview(ws *store.Workspace) bool {

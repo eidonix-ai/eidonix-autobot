@@ -11,7 +11,7 @@ import (
 // Setting returns an instance setting, or ErrNotFound when it was never set.
 func (s *Store) Setting(key string) (string, error) {
 	var v string
-	err := s.db.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
+	err := s.ro().QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
 	}

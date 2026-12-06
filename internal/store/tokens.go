@@ -101,6 +101,17 @@ func (t APIToken) AllowsWorkspace(workspaceID int64) bool {
 	return t.WorkspaceID == 0 || t.WorkspaceID == workspaceID
 }
 
+// EffectiveWorkspaceIDs returns the explicit workspace IDs bound to the token, or nil if global.
+func (t APIToken) EffectiveWorkspaceIDs() []int64 {
+	if len(t.WorkspaceIDs) > 0 {
+		return t.WorkspaceIDs
+	}
+	if t.WorkspaceID > 0 {
+		return []int64{t.WorkspaceID}
+	}
+	return nil
+}
+
 func parseWorkspaceIDList(raw string) []int64 {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -376,13 +387,87 @@ func (s *Store) RevokeAPIToken(userID, tokenID int64) error {
 	return nil
 }
 
+// CanManageReviewerToken reports whether actor may revoke tok given actor's workspace membership set.
+// Admins and the token's creator may always revoke it; a non-admin workspace maintainer may revoke
+// a reviewer token only if it is scoped to explicit workspace(s) and they belong to every one of them.
+func CanManageReviewerToken(actor *User, tok *APIToken, memberWS map[int64]bool) bool {
+	if actor == nil || tok == nil || !tok.IsReviewer() {
+		return false
+	}
+	if actor.IsAdmin || tok.UserID == actor.ID {
+		return true
+	}
+	ids := tok.EffectiveWorkspaceIDs()
+	if len(ids) == 0 {
+		return false
+	}
+	for _, id := range ids {
+		if !memberWS[id] {
+			return false
+		}
+	}
+	return true
+}
+
+// RevokeReviewerToken revokes an active reviewer-scoped API token and immediately releases any
+// in-flight review_jobs leases held by that token back to 'open'.
+func (s *Store) RevokeReviewerToken(actor *User, tokenID int64) error {
+	if actor == nil {
+		return invalid("Sign in to revoke reviewer tokens.")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	tok, err := scanAPIToken(tx.QueryRow(apiTokenSelect+` WHERE t.id = ?`, tokenID))
+	if err != nil {
+		return err
+	}
+	if !tok.IsReviewer() || !tok.RevokedAt.IsZero() {
+		return ErrNotFound
+	}
+	if !actor.IsAdmin && tok.UserID != actor.ID {
+		ids := tok.EffectiveWorkspaceIDs()
+		if len(ids) == 0 {
+			return invalid("Only an admin can revoke a global reviewer token.")
+		}
+		for _, wsID := range ids {
+			var member bool
+			if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = ? AND user_id = ?)`, wsID, actor.ID).Scan(&member); err != nil {
+				return err
+			}
+			if !member {
+				return invalid("You do not have access to all workspaces assigned to this reviewer token.")
+			}
+		}
+	}
+	ts := now()
+	res, err := tx.Exec(`UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND scope = 'reviewer' AND revoked_at = 0`, ts, tokenID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	// Release any active review claims held by the revoked token so PR reviews are never stalled.
+	if _, err := tx.Exec(`UPDATE review_jobs
+		SET status = 'open', claim_id = '', claimed_by = NULL, claimed_token = NULL,
+		    claimed_discord = '', claimed_model = '', claimed_at = 0, lease_expires = 0
+		WHERE status = 'claimed' AND claimed_token = ?`, tokenID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // AuthenticateAPIToken verifies a raw bearer token and returns the active token and enabled user.
 func (s *Store) AuthenticateAPIToken(raw string) (*APIToken, *User, error) {
 	raw = strings.TrimSpace(raw)
 	if !strings.HasPrefix(raw, "ab_") || len(raw) < 20 {
 		return nil, nil, ErrNotFound
 	}
-	tok, err := scanAPIToken(s.db.QueryRow(apiTokenSelect+` WHERE t.token_hash = ?`, hashAPIToken(raw)))
+	tok, err := scanAPIToken(s.ro().QueryRow(apiTokenSelect+` WHERE t.token_hash = ?`, hashAPIToken(raw)))
 	if err != nil {
 		return nil, nil, err
 	}

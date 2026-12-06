@@ -1,0 +1,148 @@
+{{define "head"}}<script src="/static/contribute.js" defer></script>{{end}}
+{{define "content"}}
+<nav class="contrib-nav" aria-label="Ways to contribute">
+  <a href="/contribute{{.InviteQuery}}" class="contrib-tab">Frontier Reviews</a>
+  <a href="/contribute/hardware{{.InviteQuery}}" class="contrib-tab">Donate Test Hardware</a>
+  <a href="/contribute/inference{{.InviteQuery}}" class="contrib-tab">Donate Inference</a>
+  {{if .HasInvite}}<a href="/contribute/leaderboard{{.InviteQuery}}" class="contrib-tab active" aria-current="page">Leaderboard</a>{{end}}
+</nav>
+
+{{if not .HasInvite}}
+<div class="contrib-hero">
+  <span class="contrib-kicker">Community Leaderboard</span>
+  <h1>Join link required</h1>
+  <p class="contrib-lead">Community leaderboards are scoped to a specific project join link. Ask your Autobot repository administrators (usually on Discord) for the join link.</p>
+</div>
+{{else}}
+<div class="contrib-hero">
+  <span class="contrib-kicker">{{if .InviteLabel}}{{.InviteLabel}} · {{end}}Community Leaderboard</span>
+  <h1>Top Frontier PR Reviewers</h1>
+  <p class="contrib-lead">Every frontier review catches subtle bugs, regressions, and edge cases before code lands. Huge thanks to everyone pitching in spare capacity from their own clients.</p>
+  {{if .PublicWorkspaces}}
+  <div class="contrib-repos" aria-label="Repositories included in this leaderboard">
+    <span class="muted">Repositories:</span>
+    {{range .PublicWorkspaces}}<span class="contrib-repo-pill">{{.Name}}</span>{{end}}
+  </div>
+  {{end}}
+</div>
+
+{{if .Leaderboard}}
+<div class="prov-kpis" aria-label="Community review totals">
+  <div class="panel prov-kpi">
+    <span class="muted">Frontier Reviews Completed</span>
+    <strong>{{.Leaderboard.TotalReviews}}</strong>
+  </div>
+  <div class="panel prov-kpi">
+    <span class="muted">Completed (Last 7 Days)</span>
+    <strong>{{.Leaderboard.TotalRecent7d}}</strong>
+  </div>
+  <div class="panel prov-kpi">
+    <span class="muted">Reviewers Online Now</span>
+    <strong>{{.Leaderboard.ActiveReviewersOnline}}</strong>
+    <span class="prov-sub">of {{.Leaderboard.ActiveReviewersTotal}} connected</span>
+  </div>
+  <div class="panel prov-kpi">
+    <span class="muted">Participating Repos</span>
+    <strong>{{len .PublicWorkspaces}}</strong>
+  </div>
+</div>
+
+{{if .Podium}}
+<section class="prov-section">
+  <div class="lb-podium" aria-label="Top three reviewers">
+    {{range .Podium}}
+    <article class="panel lb-podium-card lb-rank-{{.Rank}}">
+      <div class="lb-podium-top">
+        <span class="lb-medal">{{if eq .Rank 1}}#1 Gold{{else if eq .Rank 2}}#2 Silver{{else}}#3 Bronze{{end}}</span>
+        <span class="rev-pill {{.TierTone}}">{{.Tier}}</span>
+      </div>
+      <h2 class="lb-handle">@{{.Discord}}</h2>
+      <div class="lb-big-score">
+        <strong>{{.TotalReviews}}</strong>
+        <span class="muted">review{{if ne .TotalReviews 1}}s{{end}}{{if .Recent7d}} · +{{.Recent7d}} this week{{end}}</span>
+      </div>
+      <div class="prov-chip-row">
+        {{range .Models}}<span class="prov-chip"><code>{{.}}</code></span>{{end}}
+        {{if .ActiveClaims}}<span class="rev-pill busy">Reviewing ({{.ActiveClaims}})</span>{{else if .Online}}<span class="rev-pill ok">Online</span>{{end}}
+      </div>
+    </article>
+    {{end}}
+  </div>
+</section>
+{{end}}
+
+<section class="prov-section">
+  <div class="prov-sec-head">
+    <h2>Standings</h2>
+    <a href="/contribute{{.InviteQuery}}" class="button secondary">Join as a Reviewer</a>
+  </div>
+  {{if .Leaderboard.Entries}}
+  <div class="panel prov-table-panel">
+    <div class="scroll">
+    <table class="list prov-table">
+    <thead><tr><th>Rank</th><th>Contributor</th><th>Badge</th><th>Total Reviews</th><th>Last 7 Days</th><th>Models</th><th>Status</th><th>Last Review</th></tr></thead>
+    <tbody>
+    {{range .Leaderboard.Entries}}
+    <tr>
+      <td><strong class="lb-rank-num">#{{.Rank}}</strong></td>
+      <td><strong><code>@{{.Discord}}</code></strong></td>
+      <td><span class="rev-pill {{.TierTone}}">{{.Tier}}</span></td>
+      <td><strong>{{.TotalReviews}}</strong></td>
+      <td>{{if .Recent7d}}+{{.Recent7d}}{{else}}<span class="muted">0</span>{{end}}</td>
+      <td><div class="prov-chip-row">{{range .Models}}<span class="prov-chip"><code>{{.}}</code></span>{{end}}</div></td>
+      <td>{{if .ActiveClaims}}<span class="rev-pill busy">Reviewing ({{.ActiveClaims}})</span>{{else if .Online}}<span class="rev-pill ok">Online</span>{{else}}<span class="rev-pill muted">Idle</span>{{end}}</td>
+      <td>{{if not .LastReviewAt.IsZero}}<span class="muted">{{tsShort .LastReviewAt}}</span>{{else}}<span class="muted">—</span>{{end}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+    </table>
+    </div>
+  </div>
+  {{else}}
+  <div class="panel lb-empty">
+    <h3>The board is wide open!</h3>
+    <p class="muted">No frontier reviews have completed yet for these repositories. Connect your reviewer client and claim the first review to take the #1 spot.</p>
+    <p class="spaced"><a href="/contribute{{.InviteQuery}}" class="button">Set up Frontier Reviews</a></p>
+  </div>
+  {{end}}
+
+  {{if .Leaderboard.AnonymousReviews}}
+  <p class="hint spaced">+ <strong>{{.Leaderboard.AnonymousReviews}}</strong> additional frontier review{{if ne .Leaderboard.AnonymousReviews 1}}s{{end}}{{if .Leaderboard.AnonymousRecent7d}} ({{.Leaderboard.AnonymousRecent7d}} in the last 7 days){{end}} contributed by community members who opted out of public credit.</p>
+  {{end}}
+</section>
+
+{{if .Leaderboard.OnDeck}}
+<section class="prov-section">
+  <div class="prov-sec-head">
+    <h2>On Deck — Connected Reviewers ({{len .Leaderboard.OnDeck}})</h2>
+    <span class="muted">Approved contributors ready to claim upcoming pull requests.</span>
+  </div>
+  <div class="contrib-admin-strip">
+    {{range .Leaderboard.OnDeck}}
+    <div class="panel contrib-admin-card">
+      <div class="contrib-admin-head">
+        <strong><code>@{{.Discord}}</code></strong>
+        {{if .ActiveClaims}}<span class="rev-pill busy">Reviewing ({{.ActiveClaims}})</span>{{else if .Online}}<span class="rev-pill ok">Online</span>{{else}}<span class="rev-pill muted">Ready</span>{{end}}
+      </div>
+      <div class="prov-chip-row">
+        {{range .Models}}<span class="prov-chip"><code>{{.}}</code></span>{{end}}
+      </div>
+    </div>
+    {{end}}
+  </div>
+</section>
+{{end}}
+
+<section class="panel spaced">
+  <h3>Reviewer Badges</h3>
+  <div class="lb-tier-grid">
+    <div class="lb-tier-item"><span class="rev-pill ok">First Review</span><span class="muted">1+ completed reviews</span></div>
+    <div class="lb-tier-item"><span class="rev-pill info">Bug Hunter</span><span class="muted">5+ completed reviews</span></div>
+    <div class="lb-tier-item"><span class="rev-pill ok">Code Guardian</span><span class="muted">15+ completed reviews</span></div>
+    <div class="lb-tier-item"><span class="rev-pill gold">Frontier Legend</span><span class="muted">50+ completed reviews</span></div>
+  </div>
+  <p class="hint spaced">Privacy: Only contributors who opt in to public credit appear by handle. Anonymous contributors are counted toward overall community totals without exposing their usernames.</p>
+</section>
+{{end}}
+{{end}}
+{{end}}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 )
@@ -650,4 +651,282 @@ func (s *Store) ActiveClaimCountsByToken() (map[int64]int, error) {
 		out[id] = n
 	}
 	return out, rows.Err()
+}
+
+// ReviewerTokenStats summarizes completed review volume for one reviewer API token.
+type ReviewerTokenStats struct {
+	TotalCompleted  int
+	Recent7d        int
+	Recent24h       int
+	LastCompletedAt time.Time
+}
+
+// ReviewerStatsByToken aggregates completed review counts per reviewer token ID across
+// workspaceIDs (empty = all workspaces). Read-only against s.ro().
+func (s *Store) ReviewerStatsByToken(workspaceIDs []int64) (map[int64]ReviewerTokenStats, error) {
+	ts := now()
+	cut7d := ts - 7*86400
+	cut24h := ts - 86400
+	var (
+		query string
+		args  []any
+	)
+	args = append(args, cut7d, cut24h)
+	if len(workspaceIDs) > 0 {
+		qs := make([]string, len(workspaceIDs))
+		for i, id := range workspaceIDs {
+			qs[i] = "?"
+			args = append(args, id)
+		}
+		query = `SELECT claimed_token, COUNT(*),
+			SUM(CASE WHEN finished_at >= ? THEN 1 ELSE 0 END),
+			SUM(CASE WHEN finished_at >= ? THEN 1 ELSE 0 END),
+			MAX(finished_at)
+			FROM review_jobs
+			WHERE status = 'completed' AND claimed_token IS NOT NULL AND workspace_id IN (` + strings.Join(qs, ",") + `)
+			GROUP BY claimed_token`
+	} else {
+		query = `SELECT claimed_token, COUNT(*),
+			SUM(CASE WHEN finished_at >= ? THEN 1 ELSE 0 END),
+			SUM(CASE WHEN finished_at >= ? THEN 1 ELSE 0 END),
+			MAX(finished_at)
+			FROM review_jobs
+			WHERE status = 'completed' AND claimed_token IS NOT NULL
+			GROUP BY claimed_token`
+	}
+	rows, err := s.ro().Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]ReviewerTokenStats{}
+	for rows.Next() {
+		var tokID, lastAt int64
+		var st ReviewerTokenStats
+		if err := rows.Scan(&tokID, &st.TotalCompleted, &st.Recent7d, &st.Recent24h, &lastAt); err != nil {
+			return nil, err
+		}
+		if lastAt > 0 {
+			st.LastCompletedAt = time.Unix(lastAt, 0)
+		}
+		out[tokID] = st
+	}
+	return out, rows.Err()
+}
+
+// LeaderboardEntry represents one public-credit community reviewer on a join-link leaderboard.
+type LeaderboardEntry struct {
+	Rank         int
+	Discord      string
+	TotalReviews int
+	Recent7d     int
+	Recent24h    int
+	Models       []string
+	ActiveClaims int
+	Online       bool
+	LastReviewAt time.Time
+	Tier         string // Frontier Legend, Code Guardian, Bug Hunter, First Review, On Deck
+	TierTone     string // gold, ok, info, muted
+}
+
+// Leaderboard is the public community review scoreboard scoped to an invite link's repositories.
+// Contributors who opted out of public credit (credit_public = 0) are never named and are only
+// counted in AnonymousReviews / AnonymousRecent7d.
+type Leaderboard struct {
+	Entries               []LeaderboardEntry // ranked contributors with >= 1 completed review
+	OnDeck                []LeaderboardEntry // approved public-credit reviewers with 0 completed reviews yet
+	TotalReviews          int
+	TotalRecent7d         int
+	AnonymousReviews      int
+	AnonymousRecent7d     int
+	ActiveReviewersOnline int
+	ActiveReviewersTotal  int
+}
+
+func leaderboardTier(total int) (string, string) {
+	switch {
+	case total >= 50:
+		return "Frontier Legend", "gold"
+	case total >= 15:
+		return "Code Guardian", "ok"
+	case total >= 5:
+		return "Bug Hunter", "info"
+	case total >= 1:
+		return "First Review", "ok"
+	default:
+		return "On Deck", "muted"
+	}
+}
+
+// ContributorLeaderboard computes the public-safe community reviewer leaderboard for workspaceIDs.
+// Fail-closed: returns an empty leaderboard if workspaceIDs is empty.
+func (s *Store) ContributorLeaderboard(workspaceIDs []int64, nowT time.Time) (*Leaderboard, error) {
+	lb := &Leaderboard{}
+	if len(workspaceIDs) == 0 {
+		return lb, nil
+	}
+	if nowT.IsZero() {
+		nowT = time.Now()
+	}
+	ts := nowT.Unix()
+	cut7d := ts - 7*86400
+	cut24h := ts - 86400
+
+	qs := make([]string, len(workspaceIDs))
+	args := make([]any, 0, len(workspaceIDs))
+	for i, id := range workspaceIDs {
+		qs[i] = "?"
+		args = append(args, id)
+	}
+	rows, err := s.ro().Query(`SELECT j.submitted_discord, j.submitted_model, j.finished_at, COALESCE(t.credit_public, 1)
+		FROM review_jobs j LEFT JOIN api_tokens t ON t.id = j.claimed_token
+		WHERE j.status = 'completed' AND j.workspace_id IN (`+strings.Join(qs, ",")+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	type agg struct {
+		discord  string
+		total    int
+		recent7d int
+		recent24 int
+		lastAt   int64
+		models   map[string]bool
+		claims   int
+		online   bool
+	}
+	byKey := map[string]*agg{}
+	for rows.Next() {
+		var disc, model string
+		var finishedAt int64
+		var creditPub bool
+		if err := rows.Scan(&disc, &model, &finishedAt, &creditPub); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		lb.TotalReviews++
+		is7d := finishedAt >= cut7d
+		is24h := finishedAt >= cut24h
+		if is7d {
+			lb.TotalRecent7d++
+		}
+		disc = strings.TrimPrefix(strings.TrimSpace(disc), "@")
+		if disc == "" || !creditPub {
+			lb.AnonymousReviews++
+			if is7d {
+				lb.AnonymousRecent7d++
+			}
+			continue
+		}
+		key := strings.ToLower(disc)
+		a := byKey[key]
+		if a == nil {
+			a = &agg{discord: disc, models: map[string]bool{}}
+			byKey[key] = a
+		}
+		a.total++
+		if is7d {
+			a.recent7d++
+		}
+		if is24h {
+			a.recent24++
+		}
+		if finishedAt > a.lastAt {
+			a.lastAt = finishedAt
+		}
+		if m := strings.TrimSpace(model); m != "" {
+			a.models[m] = true
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	// Overlay live presence & models from active reviewer tokens scoped to these workspaces.
+	activeToks, err := s.ActiveReviewerTokens(workspaceIDs)
+	if err != nil {
+		return nil, err
+	}
+	claimCounts, _ := s.ActiveClaimCountsByToken()
+	lb.ActiveReviewersTotal = len(activeToks)
+	for _, t := range activeToks {
+		claims := claimCounts[t.ID]
+		fresh := (!t.WorkerUpdatedAt.IsZero() && nowT.Sub(t.WorkerUpdatedAt) <= 15*time.Minute) ||
+			(!t.LastUsedAt.IsZero() && nowT.Sub(t.LastUsedAt) <= 15*time.Minute)
+		online := claims > 0 || (fresh && t.WorkerState != "exhausted" && t.WorkerState != "cooldown")
+		if online {
+			lb.ActiveReviewersOnline++
+		}
+		if !t.CreditPublic {
+			continue // Never expose anonymous reviewers by handle on the public board!
+		}
+		disc := strings.TrimPrefix(strings.TrimSpace(t.ReviewerDiscord), "@")
+		if disc == "" {
+			continue
+		}
+		key := strings.ToLower(disc)
+		a := byKey[key]
+		if a == nil {
+			a = &agg{discord: disc, models: map[string]bool{}}
+			byKey[key] = a
+		}
+		a.claims += claims
+		if online {
+			a.online = true
+		}
+		if m := strings.TrimSpace(t.ReviewerModel); m != "" {
+			a.models[m] = true
+		}
+	}
+
+	for _, a := range byKey {
+		models := make([]string, 0, len(a.models))
+		for m := range a.models {
+			models = append(models, m)
+		}
+		sort.Strings(models)
+		tier, tone := leaderboardTier(a.total)
+		ent := LeaderboardEntry{
+			Discord:      a.discord,
+			TotalReviews: a.total,
+			Recent7d:     a.recent7d,
+			Recent24h:    a.recent24,
+			Models:       models,
+			ActiveClaims: a.claims,
+			Online:       a.online,
+			Tier:         tier,
+			TierTone:     tone,
+		}
+		if a.lastAt > 0 {
+			ent.LastReviewAt = time.Unix(a.lastAt, 0)
+		}
+		if a.total > 0 {
+			lb.Entries = append(lb.Entries, ent)
+		} else {
+			lb.OnDeck = append(lb.OnDeck, ent)
+		}
+	}
+	sort.Slice(lb.Entries, func(i, j int) bool {
+		if lb.Entries[i].TotalReviews != lb.Entries[j].TotalReviews {
+			return lb.Entries[i].TotalReviews > lb.Entries[j].TotalReviews
+		}
+		if lb.Entries[i].Recent7d != lb.Entries[j].Recent7d {
+			return lb.Entries[i].Recent7d > lb.Entries[j].Recent7d
+		}
+		if !lb.Entries[i].LastReviewAt.Equal(lb.Entries[j].LastReviewAt) {
+			return lb.Entries[i].LastReviewAt.After(lb.Entries[j].LastReviewAt)
+		}
+		return strings.ToLower(lb.Entries[i].Discord) < strings.ToLower(lb.Entries[j].Discord)
+	})
+	for i := range lb.Entries {
+		lb.Entries[i].Rank = i + 1
+	}
+	sort.Slice(lb.OnDeck, func(i, j int) bool {
+		if lb.OnDeck[i].Online != lb.OnDeck[j].Online {
+			return lb.OnDeck[i].Online
+		}
+		return strings.ToLower(lb.OnDeck[i].Discord) < strings.ToLower(lb.OnDeck[j].Discord)
+	})
+	return lb, nil
 }

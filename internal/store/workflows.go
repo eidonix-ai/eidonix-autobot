@@ -23,7 +23,7 @@ var ErrStaleWorkflow = errors.New("the workflow changed since it was loaded")
 func (s *Store) Workflow(workspaceID int64, kind string) (*StoredWorkflow, error) {
 	var w StoredWorkflow
 	var at int64
-	err := s.db.QueryRow(`SELECT w.graph, w.version, w.live, `+authorName+`, w.updated_at FROM workflows w
+	err := s.ro().QueryRow(`SELECT w.graph, w.version, w.live, `+authorName+`, w.updated_at FROM workflows w
 		LEFT JOIN users u ON u.id = w.updated_by WHERE w.workspace_id = ? AND w.kind = ?`, workspaceID, kind).
 		Scan(&w.Graph, &w.Version, &w.Live, &w.UpdatedBy, &at)
 	if errors.Is(err, sql.ErrNoRows) {

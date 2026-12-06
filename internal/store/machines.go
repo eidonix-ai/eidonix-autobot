@@ -90,12 +90,12 @@ func (s *Store) MachineByToken(token string) (*Machine, error) {
 	if !strings.HasPrefix(token, "abm_") {
 		return nil, ErrNotFound
 	}
-	return scanMachine(s.db.QueryRow(`SELECT `+machineCols+` FROM machines WHERE token_hash = ? AND revoked = 0`, hashToken64(token)))
+	return scanMachine(s.ro().QueryRow(`SELECT `+machineCols+` FROM machines WHERE token_hash = ? AND revoked = 0`, hashToken64(token)))
 }
 
 // Machine looks a machine up by id.
 func (s *Store) Machine(id int64) (*Machine, error) {
-	return scanMachine(s.db.QueryRow(`SELECT `+machineCols+` FROM machines WHERE id = ?`, id))
+	return scanMachine(s.ro().QueryRow(`SELECT `+machineCols+` FROM machines WHERE id = ?`, id))
 }
 
 // MachineForWorkspace looks up an active (non-revoked) machine accessible to workspaceID (either
@@ -305,12 +305,12 @@ func (s *Store) queue(m *Machine, script, ref, commit string, private, session b
 
 // Run looks a test run up by id.
 func (s *Store) Run(id int64) (*TestRun, error) {
-	return scanRun(s.db.QueryRow(`SELECT `+runCols+runFrom+` WHERE r.id = ?`, id))
+	return scanRun(s.ro().QueryRow(`SELECT `+runCols+runFrom+` WHERE r.id = ?`, id))
 }
 
 // Runs lists a machine's most recent runs, newest first, without their output.
 func (s *Store) Runs(machineID int64, limit int) ([]TestRun, error) {
-	rows, err := s.db.Query(`SELECT `+strings.Replace(runCols, "r.output", "''", 1)+runFrom+
+	rows, err := s.ro().Query(`SELECT `+strings.Replace(runCols, "r.output", "''", 1)+runFrom+
 		` WHERE r.machine_id = ? ORDER BY r.id DESC LIMIT ?`, machineID, limit)
 	if err != nil {
 		return nil, err
@@ -329,7 +329,7 @@ func (s *Store) Runs(machineID int64, limit int) ([]TestRun, error) {
 
 // RunState is a run's state, whether its stop was asked for, and its summary, without its output.
 func (s *Store) RunState(id int64) (state string, cancel bool, summary string, err error) {
-	err = s.db.QueryRow(`SELECT state, cancel, summary FROM test_runs WHERE id = ?`, id).Scan(&state, &cancel, &summary)
+	err = s.ro().QueryRow(`SELECT state, cancel, summary FROM test_runs WHERE id = ?`, id).Scan(&state, &cancel, &summary)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -338,7 +338,7 @@ func (s *Store) RunState(id int64) (state string, cancel bool, summary string, e
 
 // ActiveRun returns the machine's queued or running run, or ErrNotFound.
 func (s *Store) ActiveRun(machineID int64) (*TestRun, error) {
-	return scanRun(s.db.QueryRow(`SELECT `+runCols+runFrom+` WHERE r.machine_id = ? AND r.state IN ('queued', 'running')
+	return scanRun(s.ro().QueryRow(`SELECT `+runCols+runFrom+` WHERE r.machine_id = ? AND r.state IN ('queued', 'running')
 		ORDER BY r.id LIMIT 1`, machineID))
 }
 

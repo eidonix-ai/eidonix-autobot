@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/eidonix-ai/autobot/internal/decisions"
 	"github.com/eidonix-ai/autobot/internal/netguard"
@@ -87,6 +88,24 @@ func (s *Server) providerList(w http.ResponseWriter, r *http.Request) {
 	s.providersPage(w, r, http.StatusOK, nil)
 }
 
+func (s *Server) revokeReviewerToken(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	err = s.st.RevokeReviewerToken(me(r), id)
+	if msg, ok := inputError(err); ok {
+		s.providersPage(w, r, http.StatusForbidden, map[string]any{"Error": msg})
+		return
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.fail(w, err)
+		return
+	}
+	http.Redirect(w, r, "/providers?revoked_reviewer=1#reviewers", http.StatusSeeOther)
+}
+
 type providerRowView struct {
 	*store.Provider
 	Models        []string
@@ -144,6 +163,41 @@ type workspaceRoutingView struct {
 	SearchNames    []string
 	Machines       []wsMachinePill
 	ExternalBlocks int
+}
+
+type reviewerTokenAdminView struct {
+	TokenID         int64
+	Discord         string // real contributor handle (admins always see who owns the token)
+	CreditPublic    bool
+	Model           string
+	Prefix          string
+	Client          string
+	Scope           string
+	State           string
+	Tone            string
+	QuotaText       string
+	ResetText       string
+	LastSeen        string
+	ActiveClaims    int
+	ReviewsTotal    int
+	Reviews7d       int
+	Reviews24h      int
+	LastCompletedAt time.Time
+	CreatedAt       time.Time
+	ExpiresAt       time.Time
+	CanRevoke       bool
+}
+
+type contributorSummaryView struct {
+	Discord         string
+	CreditPublic    bool
+	Models          []string
+	TokenCount      int
+	ActiveClaims    int
+	Online          bool
+	ReviewsTotal    int
+	Reviews7d       int
+	LastCompletedAt time.Time
 }
 
 func providerKindLabel(kind string) string {
@@ -421,6 +475,9 @@ func (s *Server) providersPage(w http.ResponseWriter, r *http.Request, status in
 	if r.URL.Query().Has("invite_revoked") {
 		data["Notice"] = "Shareable join link revoked."
 	}
+	if r.URL.Query().Has("revoked_reviewer") {
+		data["Notice"] = "Contributor reviewer token revoked and any in-flight claims returned to the queue."
+	}
 
 	myViews := make([]providerRowView, 0, len(list))
 	totalInFlight := 0
@@ -469,6 +526,139 @@ func (s *Server) providersPage(w http.ResponseWriter, r *http.Request, status in
 		return
 	}
 
+	// Active Frontier Reviewer tokens + per-token and per-contributor review statistics for admins/maintainers.
+	var filterWSIDs []int64
+	if !me(r).IsAdmin {
+		filterWSIDs = wsIDs
+	}
+	activeRevToks, err := s.st.ActiveReviewerTokens(filterWSIDs)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	revStats, err := s.st.ReviewerStatsByToken(filterWSIDs)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	claimCounts, _ := s.st.ActiveClaimCountsByToken()
+	memberWS := map[int64]bool{}
+	for _, id := range wsIDs {
+		memberWS[id] = true
+	}
+	nowT := s.clockNow()
+	revTokenViews := make([]reviewerTokenAdminView, 0, len(activeRevToks))
+	type contribAgg struct {
+		discord  string
+		pub      bool
+		models   map[string]bool
+		toks     int
+		claims   int
+		online   bool
+		total    int
+		recent7d int
+		lastAt   time.Time
+	}
+	contribByKey := map[string]*contribAgg{}
+	totalCompletedReviews := 0
+	for i := range activeRevToks {
+		t := activeRevToks[i]
+		st := revStats[t.ID]
+		claims := claimCounts[t.ID]
+		sv := formatReviewerStatus(t, claims, nowT)
+		scope := t.WorkspaceName
+		if scope == "" {
+			scope = "All workspaces"
+		}
+		rv := reviewerTokenAdminView{
+			TokenID:         t.ID,
+			Discord:         t.ReviewerDiscord,
+			CreditPublic:    t.CreditPublic,
+			Model:           t.ReviewerModel,
+			Prefix:          t.Prefix,
+			Client:          t.WorkerClient,
+			Scope:           scope,
+			State:           sv.State,
+			Tone:            sv.Tone,
+			QuotaText:       sv.QuotaText,
+			ResetText:       sv.ResetText,
+			LastSeen:        sv.LastSeen,
+			ActiveClaims:    claims,
+			ReviewsTotal:    st.TotalCompleted,
+			Reviews7d:       st.Recent7d,
+			Reviews24h:      st.Recent24h,
+			LastCompletedAt: st.LastCompletedAt,
+			CreatedAt:       t.CreatedAt,
+			ExpiresAt:       t.ExpiresAt,
+			CanRevoke:       store.CanManageReviewerToken(me(r), &t, memberWS),
+		}
+		revTokenViews = append(revTokenViews, rv)
+		totalCompletedReviews += st.TotalCompleted
+
+		key := strings.ToLower(strings.TrimSpace(t.ReviewerDiscord))
+		if key == "" {
+			key = fmt.Sprintf("token-%d", t.ID)
+		}
+		ca := contribByKey[key]
+		if ca == nil {
+			ca = &contribAgg{discord: t.ReviewerDiscord, pub: t.CreditPublic, models: map[string]bool{}}
+			contribByKey[key] = ca
+		}
+		if t.CreditPublic {
+			ca.pub = true
+		}
+		ca.toks++
+		ca.claims += claims
+		ca.total += st.TotalCompleted
+		ca.recent7d += st.Recent7d
+		if st.LastCompletedAt.After(ca.lastAt) {
+			ca.lastAt = st.LastCompletedAt
+		}
+		if sv.Tone == "ok" || sv.Tone == "busy" {
+			ca.online = true
+		}
+		if t.ReviewerModel != "" {
+			ca.models[t.ReviewerModel] = true
+		}
+	}
+	sort.Slice(revTokenViews, func(i, j int) bool {
+		if revTokenViews[i].ReviewsTotal != revTokenViews[j].ReviewsTotal {
+			return revTokenViews[i].ReviewsTotal > revTokenViews[j].ReviewsTotal
+		}
+		if revTokenViews[i].ActiveClaims != revTokenViews[j].ActiveClaims {
+			return revTokenViews[i].ActiveClaims > revTokenViews[j].ActiveClaims
+		}
+		return strings.ToLower(revTokenViews[i].Discord) < strings.ToLower(revTokenViews[j].Discord)
+	})
+	contribSummaries := make([]contributorSummaryView, 0, len(contribByKey))
+	for _, ca := range contribByKey {
+		models := make([]string, 0, len(ca.models))
+		for m := range ca.models {
+			models = append(models, m)
+		}
+		sort.Strings(models)
+		contribSummaries = append(contribSummaries, contributorSummaryView{
+			Discord:         ca.discord,
+			CreditPublic:    ca.pub,
+			Models:          models,
+			TokenCount:      ca.toks,
+			ActiveClaims:    ca.claims,
+			Online:          ca.online,
+			ReviewsTotal:    ca.total,
+			Reviews7d:       ca.recent7d,
+			LastCompletedAt: ca.lastAt,
+		})
+	}
+	sort.Slice(contribSummaries, func(i, j int) bool {
+		if contribSummaries[i].ReviewsTotal != contribSummaries[j].ReviewsTotal {
+			return contribSummaries[i].ReviewsTotal > contribSummaries[j].ReviewsTotal
+		}
+		if contribSummaries[i].Online != contribSummaries[j].Online {
+			return contribSummaries[i].Online
+		}
+		return strings.ToLower(contribSummaries[i].Discord) < strings.ToLower(contribSummaries[j].Discord)
+	})
+
 	data["Title"] = "Providers & Donations"
 	data["Wide"] = true
 	data["Providers"] = myViews
@@ -478,13 +668,17 @@ func (s *Server) providersPage(w http.ResponseWriter, r *http.Request, status in
 	data["WorkspaceRouting"] = routing
 	data["TotalProviders"] = len(myViews) + len(otherViews)
 	data["TotalInFlight"] = totalInFlight
-	data["ActiveReviewers"] = activeReviewers
+	data["ActiveReviewers"] = len(revTokenViews)
+	data["TotalCompletedReviews"] = totalCompletedReviews
+	data["ReviewerTokens"] = revTokenViews
+	data["ContributorSummaries"] = contribSummaries
 	data["PendingReviewerRequests"] = pRev
 	data["PendingInferenceRequests"] = pInf
 	data["PendingHardwareRequests"] = pHW
 	data["PendingDonations"] = len(pRev) + len(pInf) + len(pHW)
 	data["ContributeInvites"] = invites
 	data["SiteURL"] = s.publicSiteURL(r)
+	_ = activeReviewers
 	if me(r).IsAdmin {
 		hosts, err := s.st.TrustedHosts()
 		if err != nil {

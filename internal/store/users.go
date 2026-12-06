@@ -109,7 +109,7 @@ func (s *Store) CreateUser(username, displayName, password string, admin bool) (
 // HasUsers reports whether any user exists. Users are never deleted, so once true it stays true.
 func (s *Store) HasUsers() (bool, error) {
 	var has bool
-	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM users)`).Scan(&has)
+	err := s.ro().QueryRow(`SELECT EXISTS (SELECT 1 FROM users)`).Scan(&has)
 	return has, err
 }
 
@@ -136,17 +136,17 @@ func (s *Store) CreateFirstAdmin(username, displayName, password string) (*User,
 
 // User looks a user up by id.
 func (s *Store) User(id int64) (*User, error) {
-	return scanUser(s.db.QueryRow(`SELECT `+userCols+` FROM users u WHERE u.id = ?`, id))
+	return scanUser(s.ro().QueryRow(`SELECT `+userCols+` FROM users u WHERE u.id = ?`, id))
 }
 
 // UserByUsername looks a user up by username, ignoring case.
 func (s *Store) UserByUsername(username string) (*User, error) {
-	return scanUser(s.db.QueryRow(`SELECT `+userCols+` FROM users u WHERE u.username = ?`, strings.TrimSpace(username)))
+	return scanUser(s.ro().QueryRow(`SELECT `+userCols+` FROM users u WHERE u.username = ?`, strings.TrimSpace(username)))
 }
 
 // Users lists every user by username.
 func (s *Store) Users() ([]User, error) {
-	rows, err := s.db.Query(`SELECT ` + userCols + ` FROM users u ORDER BY u.username`)
+	rows, err := s.ro().Query(`SELECT ` + userCols + ` FROM users u ORDER BY u.username`)
 	if err != nil {
 		return nil, err
 	}

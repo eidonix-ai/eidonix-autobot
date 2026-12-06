@@ -1,0 +1,154 @@
+package web
+
+import (
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/eidonix-ai/autobot/internal/store"
+)
+
+func TestProvidersContributorManagementAndJoinLinkLeaderboard(t *testing.T) {
+	e := newEnv(t)
+	admin := e.user("admin", true)
+	ws1, err := e.st.CreateWorkspace("org/repo1", admin, "bot", "gh-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := e.st.CreateWorkspace("org/repo2", admin, "bot", "gh-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, err := e.st.CreateContributeInvite(admin, "Community Pool", []int64{ws1.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create and approve two reviewers on ws1 (one public, one anonymous) and one on ws2.
+	rPub, _, err := e.st.CreateReviewerRequestWithCredit([]int64{ws1.ID}, "public_hero", "gemini-4-neon", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokPub, err := e.st.ApproveReviewerRequestMulti(rPub.ID, admin, []int64{ws1.ID}, 90)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rAnon, _, err := e.st.CreateReviewerRequestWithCredit([]int64{ws1.ID}, "hidden_ninja", "gpt-6.2-astra", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokAnon, err := e.st.ApproveReviewerRequestMulti(rAnon.ID, admin, []int64{ws1.ID}, 90)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rOther, _, err := e.st.CreateReviewerRequestWithCredit([]int64{ws2.ID}, "other_repo_rev", "gemini-4-neon", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.ApproveReviewerRequestMulti(rOther.ID, admin, []int64{ws2.ID}, 90); err != nil {
+		t.Fatal(err)
+	}
+
+	// Complete 1 review by public_hero and 1 by hidden_ninja on ws1.
+	for i, pr := range []int{11, 12} {
+		runID, err := e.st.StartWorkflowRun(store.WorkflowRun{
+			WorkspaceID: ws1.ID, Kind: "pr", EventNode: "ev", Item: pr, HeadSHA: "sha", Graph: `{}`,
+		}, []string{"ev", "ext1"}, admin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.st.OpenReviewJob(store.ReviewJob{
+			WorkspaceID: ws1.ID, RunID: runID, NodeID: "ext1", NodeName: "External Review",
+			ItemKind: "pr", ItemNumber: pr, HeadSHA: "sha", Title: "PR",
+			Instruction: "inst", Goal: "goal", LeaseMinutes: 30, ExpiresAt: time.Now().Add(2 * time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		activeTok := tokPub
+		if i == 1 {
+			activeTok = tokAnon
+		}
+		j, err := e.st.ClaimReviewJob(ws1.ID, 0, activeTok, 30)
+		if err != nil || j == nil {
+			t.Fatalf("claim failed: %v", err)
+		}
+		if _, err := e.st.SubmitReviewJob(j.ID, j.ClaimID, activeTok, "summary", "report body", activeTok.ReviewerModel); err != nil {
+			t.Fatalf("submit failed: %v", err)
+		}
+	}
+
+	anon := e.browser()
+
+	// 1. Uninvited /contribute/leaderboard must NOT leak contributor handles.
+	code, body := anon.get("/contribute/leaderboard")
+	if code != http.StatusOK || !strings.Contains(body, "Join link required") {
+		t.Fatalf("expected join link gate on /contribute/leaderboard: code=%d", code)
+	}
+	if strings.Contains(body, "public_hero") || strings.Contains(body, "hidden_ninja") {
+		t.Fatalf("uninvited leaderboard leaked contributor handles")
+	}
+
+	// 2. Invalid slug must 404.
+	if code, _ := anon.get("/c/nonexistent-slug/leaderboard"); code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown slug leaderboard, got %d", code)
+	}
+
+	// 3. Valid /c/{slug}/leaderboard redirects to /contribute/leaderboard?invite={slug}.
+	resp, err := anon.c.Get(e.srv.URL + "/c/" + inv.Slug + "/leaderboard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	loc := resp.Header.Get("Location")
+	if resp.StatusCode != http.StatusFound || loc != "/contribute/leaderboard?invite="+inv.Slug {
+		t.Fatalf("expected redirect to /contribute/leaderboard?invite=%s, got code=%d loc=%q", inv.Slug, resp.StatusCode, loc)
+	}
+
+	// 4. Scoped leaderboard shows public_hero, aggregates anonymous count, NEVER leaks hidden_ninja or out-of-scope other_repo_rev.
+	code, body = anon.get(loc)
+	if code != http.StatusOK {
+		t.Fatalf("leaderboard GET failed: code=%d", code)
+	}
+	if !strings.Contains(body, "@public_hero") || !strings.Contains(body, "First Review") {
+		t.Fatalf("expected @public_hero with First Review badge on leaderboard")
+	}
+	if strings.Contains(body, "hidden_ninja") {
+		t.Fatalf("public leaderboard leaked anonymous contributor handle!")
+	}
+	if strings.Contains(body, "other_repo_rev") {
+		t.Fatalf("public leaderboard leaked reviewer from outside invite workspace scope!")
+	}
+	if !strings.Contains(body, "opted out of public credit") {
+		t.Fatalf("expected anonymous summary count on leaderboard")
+	}
+
+	// 5. Admin /providers page displays contributor tokens (including real handle + Anonymous badge for admins) and supports revoking.
+	cAdmin := e.signIn("admin")
+	code, body = cAdmin.get("/providers")
+	if code != http.StatusOK {
+		t.Fatalf("GET /providers failed: %d", code)
+	}
+	for _, want := range []string{"@public_hero", "@hidden_ninja", "Anonymous publicly", tokPub.Prefix, "/c/" + inv.Slug + "/leaderboard"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected %q on admin /providers page", want)
+		}
+	}
+	revCode, revLoc, _ := cAdmin.post(fmt.Sprintf("/providers/reviewers/%d/revoke", tokPub.ID), url.Values{
+		"csrf": {cAdmin.csrf()},
+	})
+	if revCode != http.StatusSeeOther || revLoc != "/providers?revoked_reviewer=1#reviewers" {
+		t.Fatalf("expected 303 redirect after revoking reviewer token, got code=%d loc=%q", revCode, revLoc)
+	}
+	activeAfter, err := e.st.ActiveReviewerTokens(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range activeAfter {
+		if at.ID == tokPub.ID {
+			t.Fatalf("revoked token %d still appears in ActiveReviewerTokens", tokPub.ID)
+		}
+	}
+}

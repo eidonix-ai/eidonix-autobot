@@ -94,6 +94,31 @@ func (s *Server) refreshRepoFacts(ctx context.Context, ws *store.Workspace) repo
 	return f
 }
 
+// warmRepoFacts pre-populates the GitHub visibility cache for every workspace in parallel at
+// server startup so the first visitor to a join link or case API never waits on cold GitHub RTTs.
+func (s *Server) warmRepoFacts() {
+	if s.gh == nil {
+		return
+	}
+	wss, err := s.st.AllWorkspaces()
+	if err != nil || len(wss) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, ws := range wss {
+		wsCopy := ws
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer survive("warm repo facts", nil)
+			s.refreshRepoFacts(ctx, &wsCopy)
+		}()
+	}
+	wg.Wait()
+}
+
 // signedIn returns the signed-in user, or nil, without sending anyone to the sign-in page.
 func (s *Server) signedIn(r *http.Request) *store.User {
 	c, err := r.Cookie(cookieName)

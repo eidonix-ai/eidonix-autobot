@@ -447,7 +447,7 @@ func (s *Store) IndexSet(ws int64, key, value string) error {
 
 // AllWorkspaces lists every workspace, whoever may see it.
 func (s *Store) AllWorkspaces() ([]Workspace, error) {
-	rows, err := s.db.Query(`SELECT id, name, created_at FROM workspaces ORDER BY name`)
+	rows, err := s.ro().Query(`SELECT id, name, created_at FROM workspaces ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}

@@ -183,6 +183,10 @@ func New(st *store.Store, gh GitHub) (*Server, error) {
 	s.routes()
 	netguard.SetTunnel(s.infTunnel)
 	s.MigrateWorkflows() // blocks' tags are their names now: older workflows are brought up to date
+	go func() {
+		defer survive("startup warm repo facts", nil)
+		s.warmRepoFacts()
+	}()
 	return s, nil
 }
 
@@ -195,12 +199,15 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /login", s.loginPage)
 	s.mux.HandleFunc("POST /login", s.login)
 	s.mux.HandleFunc("GET /c/{slug}", s.contributeInviteRedirect)
+	s.mux.HandleFunc("GET /c/{slug}/leaderboard", s.contributeInviteLeaderboardRedirect)
 	s.mux.HandleFunc("GET /contribute", s.contributePage)
 	s.mux.HandleFunc("POST /contribute", s.submitContribute)
 	s.mux.HandleFunc("GET /contribute/hardware", s.contributeHardwarePage)
 	s.mux.HandleFunc("POST /contribute/hardware", s.submitContributeHardware)
 	s.mux.HandleFunc("GET /contribute/inference", s.contributeInferencePage)
 	s.mux.HandleFunc("POST /contribute/inference", s.submitContributeInference)
+	s.mux.HandleFunc("GET /contribute/leaderboard", s.contributeLeaderboardPage)
+	s.mux.Handle("POST /providers/reviewers/{id}/revoke", s.auth(s.revokeReviewerToken))
 	s.mux.Handle("POST /logout", s.auth(s.logout))
 	s.mux.Handle("GET /account", s.auth(s.account))
 	s.mux.Handle("POST /account/password", s.auth(s.changePassword))

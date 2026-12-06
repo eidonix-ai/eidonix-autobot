@@ -4,6 +4,7 @@
   <a href="/contribute{{.InviteQuery}}" class="contrib-tab">Frontier Reviews</a>
   <a href="/contribute/hardware{{.InviteQuery}}" class="contrib-tab">Donate Test Hardware</a>
   <a href="/contribute/inference{{.InviteQuery}}" class="contrib-tab active" aria-current="page">Donate Inference</a>
+  {{if .HasInvite}}<a href="/contribute/leaderboard{{.InviteQuery}}" class="contrib-tab">Leaderboard</a>{{end}}
 </nav>
 
 <div class="contrib-hero">

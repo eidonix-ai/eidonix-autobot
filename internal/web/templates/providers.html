@@ -9,8 +9,8 @@
     {{if .PendingDonations}}
     <a href="#donations" class="rev-pill warn">{{.PendingDonations}} pending approval{{if gt .PendingDonations 1}}s{{end}} &darr;</a>
     {{end}}
+    <a href="#reviewers" class="button secondary">Contributors &amp; Tokens</a>
     <a href="#contribute-invites" class="button secondary">Join Links</a>
-    <a href="/contribute" class="button secondary">Public Contribute Hub</a>
   </div>
 </div>
 
@@ -26,6 +26,7 @@
   <div class="panel prov-kpi">
     <span class="muted">Frontier MCP Reviewers</span>
     <strong>{{.ActiveReviewers}}</strong>
+    <span class="prov-sub">{{.TotalCompletedReviews}} completed review{{if ne .TotalCompletedReviews 1}}s{{end}}</span>
   </div>
   <div class="panel prov-kpi">
     <span class="muted">Pending Approvals</span>
@@ -252,6 +253,83 @@
 </section>
 {{end}}
 
+<section id="reviewers" class="prov-section">
+  <div class="prov-sec-head">
+    <h2>Frontier Contributors &amp; Reviewer Tokens ({{len .ReviewerTokens}})</h2>
+    <span class="muted">See who is actively reviewing PRs, how many reviews each contributor has completed, and revoke tokens anytime.</span>
+  </div>
+  {{if .ContributorSummaries}}
+  <div class="contrib-admin-strip" aria-label="Per-contributor review totals">
+    {{range .ContributorSummaries}}
+    <div class="panel contrib-admin-card">
+      <div class="contrib-admin-head">
+        <strong><code>@{{.Discord}}</code></strong>
+        {{if .ActiveClaims}}<span class="rev-pill busy">Reviewing ({{.ActiveClaims}})</span>{{else if .Online}}<span class="rev-pill ok">Online</span>{{else}}<span class="rev-pill muted">Idle</span>{{end}}
+      </div>
+      <div class="contrib-admin-nums">
+        <span><strong>{{.ReviewsTotal}}</strong> review{{if ne .ReviewsTotal 1}}s{{end}}</span>
+        <span class="muted">· {{.Reviews7d}} in 7d</span>
+        <span class="muted">· {{.TokenCount}} token{{if ne .TokenCount 1}}s{{end}}</span>
+      </div>
+      <div class="prov-chip-row">
+        {{range .Models}}<span class="prov-chip"><code>{{.}}</code></span>{{end}}
+        {{if not .CreditPublic}}<span class="prov-chip tone-warn">Anonymous publicly</span>{{end}}
+      </div>
+    </div>
+    {{end}}
+  </div>
+  {{end}}
+  {{if .ReviewerTokens}}
+  <div class="panel prov-table-panel spaced">
+    <div class="scroll">
+    <table class="list prov-table">
+    <thead><tr><th>Contributor</th><th>Model &amp; client</th><th>Token</th><th>Assigned workspaces</th><th>Live status</th><th>Reviews</th><th></th></tr></thead>
+    <tbody>
+    {{range .ReviewerTokens}}
+    <tr>
+      <td>
+        <strong><code>@{{.Discord}}</code></strong>
+        {{if not .CreditPublic}}<div class="prov-sub"><span class="rev-pill muted">Anonymous publicly</span></div>{{end}}
+      </td>
+      <td>
+        <code>{{.Model}}</code>
+        {{if .Client}}<div class="prov-sub">{{.Client}}</div>{{end}}
+      </td>
+      <td>
+        <code>{{.Prefix}}…</code>
+        <div class="prov-sub">Added {{tsShort .CreatedAt}}{{if not .ExpiresAt.IsZero}} · exp {{tsShort .ExpiresAt}}{{end}}</div>
+      </td>
+      <td><span class="prov-sub">{{.Scope}}</span></td>
+      <td>
+        <span class="rev-pill {{.Tone}}">{{.State}}</span>
+        {{if .QuotaText}}<div class="prov-sub">{{.QuotaText}}</div>{{end}}
+        {{if .LastSeen}}<div class="prov-sub">Seen {{.LastSeen}}</div>{{end}}
+      </td>
+      <td>
+        <strong>{{.ReviewsTotal}}</strong> total
+        <div class="prov-sub">{{.Reviews7d}} (7d){{if not .LastCompletedAt.IsZero}} · last {{tsShort .LastCompletedAt}}{{end}}</div>
+      </td>
+      <td>
+        {{if .CanRevoke}}
+        <form method="post" action="/providers/reviewers/{{.TokenID}}/revoke">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <button class="danger prov-btn-sm">Revoke</button>
+        </form>
+        {{else}}
+        <span class="muted">—</span>
+        {{end}}
+      </td>
+    </tr>
+    {{end}}
+    </tbody>
+    </table>
+    </div>
+  </div>
+  {{else}}
+  <p class="muted">No active frontier reviewer tokens yet. Share a join link below to invite contributors.</p>
+  {{end}}
+</section>
+
 <section class="prov-section">
   <div class="prov-sec-head">
     <h2>Your Providers</h2>
@@ -368,7 +446,10 @@
         </td>
         <td>
           <code id="inv-{{.ID}}">{{$.SiteURL}}/c/{{.Slug}}</code>
-          <div class="prov-sub"><button type="button" class="secondary contrib-copy" data-copy="inv-{{.ID}}">Copy link</button></div>
+          <div class="prov-sub contrib-link-actions">
+            <button type="button" class="secondary contrib-copy" data-copy="inv-{{.ID}}">Copy link</button>
+            <a href="/c/{{.Slug}}/leaderboard" class="button secondary prov-btn-sm">Leaderboard</a>
+          </div>
         </td>
         <td>
           <form method="post" action="/account/contribute-invites/{{.ID}}/revoke">

@@ -746,3 +746,27 @@ dialog.mr-modal::backdrop { background: rgba(0, 0, 0, 0.58); backdrop-filter: bl
 .mr-modal-presets button:hover { border-color: var(--accent); color: var(--accent); }
 .mr-modal-body textarea { min-height: 5.5rem; resize: vertical; }
 .mr-modal-foot { display: flex; justify-content: flex-end; gap: 0.55rem; padding: 0.75rem 1.15rem; border-top: 1px solid var(--line); background: var(--bg); }
+
+/* Contributor activity cards & gamified leaderboard */
+.contrib-admin-strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: 0.75rem; }
+.contrib-admin-card { display: grid; gap: 0.45rem; padding: 0.85rem 1rem; }
+.contrib-admin-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+.contrib-admin-nums { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.35rem; font-size: 0.88rem; }
+.contrib-link-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin-top: 0.35rem; }
+
+.rev-pill.gold { background: rgba(210, 153, 34, 0.18); color: #e3b341; border-color: rgba(210, 153, 34, 0.55); }
+.lb-podium { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 0.85rem; }
+.lb-podium-card { display: grid; gap: 0.55rem; padding: 1.05rem 1.15rem; border-width: 1px; }
+.lb-podium-card.lb-rank-1 { border-color: rgba(227, 179, 65, 0.65); background: linear-gradient(180deg, rgba(227, 179, 65, 0.08), var(--panel)); }
+.lb-podium-card.lb-rank-2 { border-color: rgba(177, 186, 196, 0.5); }
+.lb-podium-card.lb-rank-3 { border-color: rgba(205, 127, 50, 0.5); }
+.lb-podium-top { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+.lb-medal { font-size: 0.78rem; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
+.lb-rank-1 .lb-medal { color: #e3b341; }
+.lb-handle { margin: 0; font-size: 1.2rem; word-break: break-word; }
+.lb-big-score { display: flex; align-items: baseline; gap: 0.45rem; }
+.lb-big-score strong { font-size: 1.8rem; line-height: 1; font-variant-numeric: tabular-nums; }
+.lb-rank-num { font-variant-numeric: tabular-nums; font-size: 0.95rem; }
+.lb-empty { text-align: center; padding: 1.8rem 1.2rem; }
+.lb-tier-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 0.6rem; margin-top: 0.5rem; }
+.lb-tier-item { display: flex; align-items: center; gap: 0.5rem; padding: 0.45rem 0.65rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 0.84rem; }

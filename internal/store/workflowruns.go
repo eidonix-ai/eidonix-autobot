@@ -153,13 +153,13 @@ func (s *Store) SetStepAgentRun(run int64, node string, agentRun int64) error {
 // WorkflowOfAgentRun is the workflow run an agent run is a step of, if it is one.
 func (s *Store) WorkflowOfAgentRun(agentRun int64) (int64, bool) {
 	var id int64
-	err := s.db.QueryRow(`SELECT run_id FROM workflow_steps WHERE agent_run = ? ORDER BY run_id DESC LIMIT 1`, agentRun).Scan(&id)
+	err := s.ro().QueryRow(`SELECT run_id FROM workflow_steps WHERE agent_run = ? ORDER BY run_id DESC LIMIT 1`, agentRun).Scan(&id)
 	return id, err == nil
 }
 
 // WorkflowRun returns one run, or ErrNotFound.
 func (s *Store) WorkflowRun(id int64) (*WorkflowRun, error) {
-	return scanWorkflowRun(s.db.QueryRow(workflowRunSelect+` WHERE w.id = ?`, id))
+	return scanWorkflowRun(s.ro().QueryRow(workflowRunSelect+` WHERE w.id = ?`, id))
 }
 
 const workflowRunSelect = `SELECT w.id, w.workspace_id, w.kind, w.event_node, w.item, w.head_sha, w.trigger_data, w.dry_run, w.graph, w.status, w.note, ` + authorName + `, COALESCE(w.started_by, 0),
@@ -189,7 +189,7 @@ func scanWorkflowRun(row scanner) (*WorkflowRun, error) {
 }
 
 func (s *Store) queryWorkflowRuns(where string, args ...any) ([]WorkflowRun, error) {
-	rows, err := s.db.Query(workflowRunSelect+` WHERE `+where, args...)
+	rows, err := s.ro().Query(workflowRunSelect+` WHERE `+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +225,7 @@ func (s *Store) WorkflowRunsOfItem(workspaceID int64, item, limit int) ([]Workfl
 
 // WorkflowSteps returns a run's steps by node id.
 func (s *Store) WorkflowSteps(run int64) (map[string]WorkflowStep, error) {
-	rows, err := s.db.Query(`SELECT node_id, status, port, output, error, agent_run, started_at, finished_at FROM workflow_steps WHERE run_id = ?`, run)
+	rows, err := s.ro().Query(`SELECT node_id, status, port, output, error, agent_run, started_at, finished_at FROM workflow_steps WHERE run_id = ?`, run)
 	if err != nil {
 		return nil, err
 	}
