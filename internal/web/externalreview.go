@@ -185,6 +185,55 @@ func (s *Server) buildReviewJobPacket(ctx context.Context, ws *store.Workspace, 
 			if len(d.Labels) > 0 {
 				pkt["labels"] = d.Labels
 			}
+			if len(d.Discussion) > 0 {
+				const (
+					maxComments      = 30
+					maxCommentBytes  = 32 * 1024
+					maxSingleComment = 4 * 1024
+				)
+				start := 0
+				if len(d.Discussion) > maxComments {
+					start = len(d.Discussion) - maxComments
+				}
+				comments := make([]map[string]any, 0, len(d.Discussion)-start)
+				totalBytes := 0
+				for _, c := range d.Discussion[start:] {
+					body := strings.TrimSpace(c.Body)
+					if body == "" {
+						continue
+					}
+					if len(body) > maxSingleComment {
+						body = strings.ToValidUTF8(body[:maxSingleComment], "") + "\n... [comment truncated]"
+					}
+					if totalBytes+len(body) > maxCommentBytes {
+						pkt["comments_truncated"] = true
+						break
+					}
+					totalBytes += len(body)
+					row := map[string]any{
+						"kind":        c.Kind,
+						"author":      c.Author,
+						"association": c.Association,
+						"body":        body,
+					}
+					if c.ReviewState != "" {
+						row["review_state"] = c.ReviewState
+					}
+					if c.Path != "" {
+						row["path"] = c.Path
+						if c.Line > 0 {
+							row["line"] = c.Line
+						}
+					}
+					if !c.Created.IsZero() {
+						row["created_at"] = c.Created.UTC().Format(time.RFC3339)
+					}
+					comments = append(comments, row)
+				}
+				if len(comments) > 0 {
+					pkt["pr_comments"] = comments
+				}
+			}
 			indexMatchesHead := job.HeadSHA == "" || d.HeadSHA == "" || shaMatches(d.HeadSHA, job.HeadSHA)
 			if len(d.Files) > 0 && indexMatchesHead {
 				fList := make([]map[string]any, 0, len(d.Files))
