@@ -47,7 +47,7 @@
   {{if .Filtered}}<a href="{{.WS.Path}}/workflow-runs">Clear</a>{{end}}
 </form>
 <ul class="runlist" id="runs-list" data-live data-live-list>
-{{range .Rows}}<li>
+{{range .Rows}}<li data-key="run-{{.ID}}">
   <div class="l1">{{if eq .Kind "discord"}}{{if .ItemURL}}<a href="{{.ItemURL}}">Discord</a>{{else}}<span>Discord</span>{{end}}{{else}}<a href="{{.ItemURL}}">#{{.Item}}</a>{{end}} <span class="title">{{.Title}}</span>{{if .Dry}} <span class="tag">dry run</span>{{end}}{{if and (eq .Kind "pull request") .ItemClosed}} <span class="tag">{{.ItemState}}</span>{{end}}
     <span class="end"><span class="nowrap"><span class="dot {{.Dot}}"></span> {{.Status}}</span>{{if eq .State "queued"}}<form method="post" action="{{$.WS.Path}}/workflow-runs/{{.ID}}/bypass"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="from" value="list"><button class="link">Bypass queue</button></form>{{else if and (not .Dry) (or (eq .State "failed") (eq .State "stopped"))}}<form method="post" action="{{$.WS.Path}}/workflow-runs/{{.ID}}/resume"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="from" value="list"><button class="link">Resume</button></form>{{end}} <a href="{{$.WS.Path}}/workflow-runs/{{.ID}}">Run</a></span></div>
   <div class="l2 muted">{{if .Author}}{{if eq .Kind "discord"}}From{{else}}Author{{end}} {{.Author}} · {{end}}{{.Block}} · Started <span title="{{ts .Started}}">{{tsShort .Started}}</span> by {{.By}}{{if .Took}} · {{.Took}}{{end}}</div>
@@ -59,7 +59,7 @@
 <div class="scroll"><table class="list dense runs">
 <thead><tr><th>Block</th><th>Item</th><th>Model</th><th>Status</th><th>Started</th><th>By</th><th>Took</th></tr></thead>
 <tbody id="runs-tests" data-live data-live-list>
-{{range .Tests}}<tr>
+{{range .Tests}}<tr data-key="test-{{.ID}}">
   <td><a href="{{$.WS.Path}}/agent-runs/{{.ID}}">{{.Block}}</a></td>
   <td>{{if .Item}}#{{.Item}}{{else}}<span class="muted">none</span>{{end}}</td>
   <td class="muted">{{.Model}}</td>

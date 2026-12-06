@@ -2073,14 +2073,19 @@ func TestPRConflictLeavesHeadSHAEmptyNoCaseAndRespectsCommentOptOut(t *testing.T
 		t.Fatalf("PR Conflict + DiscordDM must NOT open a case file on unreviewed PR #90; got err=%v", err)
 	}
 
-	// 3. Verify BlockersHTML drawer populates cleanly for Changes Requested scorecards.
+	// 3. Verify BlockersHTML drawer populates cleanly for Changes Requested scorecards,
+	// and ValuePropURL includes the required .html suffix for published /p/<uuid>.html pages.
 	card := e.ui.buildMergeCard(ws, store.MergeReadyItem{
 		WorkspaceID: ws.ID, Number: 91, Title: "Blocked PR", Author: "alice", HeadSHA: "sha91", ReviewedSHA: "sha91",
-		ReviewSummary: "### Recommendation: Changes Requested\n\n- **Blockers:** 1 · **Should fix:** 0 · **Subtract / Simplify:** 1 · **Nits:** 0",
-		ReviewReport:  "### Recommendation: Changes Requested\n\n## Blockers\n- **Data race on shutdown** in `drain.rs:42`\n\n## Should Fix\nNone.\n\n## Subtract / Simplify\n- Inline helper.\n",
+		ValuePropPageUUID: "6f43690a-0186-491c-8e50-f7e773d44b57",
+		ReviewSummary:     "### Recommendation: Changes Requested\n\n- **Blockers:** 1 · **Should fix:** 0 · **Subtract / Simplify:** 1 · **Nits:** 0",
+		ReviewReport:      "### Recommendation: Changes Requested\n\n## Blockers\n- **Data race on shutdown** in `drain.rs:42`\n\n## Should Fix\nNone.\n\n## Subtract / Simplify\n- Inline helper.\n",
 	}, workflow.ModelRef{}, wsTestInfo{})
 	if card.BlockersCount != 1 || !strings.Contains(string(card.BlockersHTML), "Data race on shutdown") {
 		t.Fatalf("expected BlockersCount=1 and BlockersHTML populated; got count=%d html=%q", card.BlockersCount, card.BlockersHTML)
+	}
+	if card.ValuePropURL != "/p/6f43690a-0186-491c-8e50-f7e773d44b57.html" {
+		t.Fatalf("expected ValuePropURL with .html suffix, got %q", card.ValuePropURL)
 	}
 
 	// 4. Unknown mergeability (mergeable=nil, state="unknown") must NEVER classify as Pending CI Approval

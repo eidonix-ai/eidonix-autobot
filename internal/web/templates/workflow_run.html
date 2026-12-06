@@ -2,9 +2,10 @@
 {{define "content"}}
 <p class="crumbs"><a href="/">Workspaces</a> / <a href="{{.WS.Path}}">{{.WS.Name}}</a> / <a href="{{.WS.Path}}/workflows/{{.Run.Kind}}">Workflows</a> /</p>
 <h1>{{.Heading}}{{if .Run.DryRun}} <span class="muted">dry run</span>{{end}}</h1>
-<div id="run-status" data-live>
-<p class="status"><span class="dot {{if eq .Run.Status "running"}}busy{{else if eq .Run.Status "done"}}on{{else}}off{{end}}"></span>
+<div id="run-status">
+<p class="status" id="run-status-line" data-live><span class="dot {{if eq .Run.Status "running"}}busy{{else if eq .Run.Status "done"}}on{{else}}off{{end}}"></span>
   {{if eq .Run.Status "running"}}Running{{else if eq .Run.Status "queued"}}{{.QueueText}}{{else if eq .Run.Status "done"}}Finished{{else if eq .Run.Status "stopped"}}Stopped{{else}}Failed{{end}} · started {{ts .Run.StartedAt}} by {{.Run.StartedBy}}{{if eq .Run.Status "stopped"}} · stopped by {{.Run.StoppedBy}} {{ts .Run.StoppedAt}}{{end}}</p>
+<div id="run-actions" data-live>
 {{with .DryCase}}<p><a href="{{$.WS.Path}}/dry-cases/{{$.Run.ID}}">Case file (dry run)</a></p>{{end}}
 {{with .LFACasePath}}<p><a href="{{.}}">Case file</a></p>{{end}}
 {{if or (eq .Run.Status "running") (eq .Run.Status "queued")}}<div class="row">
@@ -22,6 +23,7 @@
     <button>Resume from failed step</button>
   </form>
 </div>{{end}}
+</div>
 </div>
 <section class="panel"><h2>The event</h2><pre class="verdict">{{.Run.Note}}</pre></section>
 <section class="panel"><h2>Steps</h2>

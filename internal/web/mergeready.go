@@ -1580,7 +1580,7 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 
 	valURL := ""
 	if it.ValuePropPageUUID != "" {
-		valURL = "/p/" + it.ValuePropPageUUID
+		valURL = "/p/" + it.ValuePropPageUUID + ".html"
 	} else if strings.TrimSpace(it.ValueProp) != "" {
 		valURL = fmt.Sprintf("%s/cases/%d/value-proposition", ws.Path(), it.Number)
 	}
