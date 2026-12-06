@@ -152,6 +152,15 @@ func (s *Store) releaseExpiredReviewLeases(q querier, ts int64) error {
 // status ("open", "claimed", "active" = open+claimed, "completed", "all"). Expired leases are
 // automatically returned to open first.
 func (s *Store) ListReviewJobs(workspaceID int64, status string, limit int) ([]ReviewJob, error) {
+	if workspaceID > 0 {
+		return s.ListReviewJobsForWorkspaces([]int64{workspaceID}, status, limit)
+	}
+	return s.ListReviewJobsForWorkspaces(nil, status, limit)
+}
+
+// ListReviewJobsForWorkspaces lists review jobs scoped to workspaceIDs (empty slice = all
+// workspaces). Expired leases are automatically returned to open first.
+func (s *Store) ListReviewJobsForWorkspaces(workspaceIDs []int64, status string, limit int) ([]ReviewJob, error) {
 	ts := now()
 	_ = s.releaseExpiredReviewLeases(s.db, ts)
 	if limit <= 0 || limit > 100 {
@@ -159,9 +168,13 @@ func (s *Store) ListReviewJobs(workspaceID int64, status string, limit int) ([]R
 	}
 	where := []string{"1=1"}
 	var args []any
-	if workspaceID > 0 {
-		where = append(where, "j.workspace_id = ?")
-		args = append(args, workspaceID)
+	if len(workspaceIDs) > 0 {
+		placeholders := make([]string, len(workspaceIDs))
+		for i, id := range workspaceIDs {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		where = append(where, "j.workspace_id IN ("+strings.Join(placeholders, ",")+")")
 	}
 	switch strings.ToLower(strings.TrimSpace(status)) {
 	case "", "open":
@@ -198,12 +211,33 @@ func (s *Store) ListReviewJobs(workspaceID int64, status string, limit int) ([]R
 // job in workspaceID for the given reviewer API token. Returns ErrNotFound when no eligible job is
 // available.
 func (s *Store) ClaimReviewJob(workspaceID, jobID int64, tok *APIToken, leaseMinutes int) (*ReviewJob, error) {
+	return s.ClaimReviewJobInWorkspaces([]int64{workspaceID}, jobID, tok, leaseMinutes)
+}
+
+// ClaimReviewJobInWorkspaces atomically claims either a specific jobID (when > 0) or the oldest
+// eligible open job across workspaceIDs for the given reviewer API token. Returns ErrNotFound when
+// no eligible job is available.
+func (s *Store) ClaimReviewJobInWorkspaces(workspaceIDs []int64, jobID int64, tok *APIToken, leaseMinutes int) (*ReviewJob, error) {
 	if tok == nil || !tok.IsReviewer() {
 		return nil, invalid("Claiming review jobs requires a reviewer-scoped MCP token.")
 	}
-	if !tok.AllowsWorkspace(workspaceID) {
-		return nil, invalid("This reviewer token is not authorized for that workspace.")
+	var allowed []int64
+	for _, id := range workspaceIDs {
+		if id > 0 && tok.AllowsWorkspace(id) {
+			allowed = append(allowed, id)
+		}
 	}
+	if len(allowed) == 0 {
+		return nil, invalid("This reviewer token is not authorized for any requested workspace.")
+	}
+	placeholders := make([]string, len(allowed))
+	wsArgs := make([]any, len(allowed))
+	for i, id := range allowed {
+		placeholders[i] = "?"
+		wsArgs[i] = id
+	}
+	inClause := "(" + strings.Join(placeholders, ",") + ")"
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
@@ -217,7 +251,8 @@ func (s *Store) ClaimReviewJob(workspaceID, jobID int64, tok *APIToken, leaseMin
 
 	var candidate *ReviewJob
 	if jobID > 0 {
-		j, err := scanReviewJob(tx.QueryRow(reviewJobSelect+` WHERE j.id = ? AND j.workspace_id = ?`, jobID, workspaceID))
+		qArgs := append([]any{jobID}, wsArgs...)
+		j, err := scanReviewJob(tx.QueryRow(reviewJobSelect+` WHERE j.id = ? AND j.workspace_id IN `+inClause, qArgs...))
 		if err != nil {
 			return nil, err
 		}
@@ -234,7 +269,8 @@ func (s *Store) ClaimReviewJob(workspaceID, jobID int64, tok *APIToken, leaseMin
 			candidate = j
 		}
 	} else {
-		rows, err := tx.Query(reviewJobSelect+` WHERE j.workspace_id = ? AND j.status = 'open' AND j.expires_at > ? ORDER BY j.created_at ASC, j.id ASC`, workspaceID, ts)
+		qArgs := append(append([]any{}, wsArgs...), ts)
+		rows, err := tx.Query(reviewJobSelect+` WHERE j.workspace_id IN `+inClause+` AND j.status = 'open' AND j.expires_at > ? ORDER BY j.created_at ASC, j.id ASC`, qArgs...)
 		if err != nil {
 			return nil, err
 		}

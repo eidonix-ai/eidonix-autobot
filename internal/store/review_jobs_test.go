@@ -29,9 +29,9 @@ func TestReviewerTokensAndReviewJobsLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Reviewer token requires workspace, Discord handle, and agreed model.
-	if _, _, err := st.CreateReviewerAPIToken(member, "", 0, "alice_dc", "claude-opus-5.5", 30); err == nil {
-		t.Fatalf("expected error when workspace_id=0 for reviewer token")
+	// Reviewer token requires Discord handle and agreed model; workspace_id=0 allows multi-repo access.
+	if tokAll, _, err := st.CreateReviewerAPIToken(member, "", 0, "multi_dc", "claude-opus-5.5", 30); err != nil || tokAll.WorkspaceID != 0 || !tokAll.AllowsWorkspace(ws.ID) {
+		t.Fatalf("expected multi-workspace reviewer token to succeed: tok=%+v err=%v", tokAll, err)
 	}
 	if _, _, err := st.CreateReviewerAPIToken(member, "", ws.ID, "", "claude-opus-5.5", 30); err == nil {
 		t.Fatalf("expected error when reviewer_discord is blank")

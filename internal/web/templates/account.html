@@ -26,6 +26,10 @@
 <div class="notice">
   <p><strong>New token ({{.CreatedMeta.Name}} · {{.CreatedMeta.Scope}}{{if .CreatedMeta.IsReviewer}} · @{{.CreatedMeta.ReviewerDiscord}} · {{.CreatedMeta.ReviewerModel}}{{end}}):</strong></p>
   <pre class="code">{{.CreatedToken}}</pre>
+  {{if .CreatedAgyAddCmd}}
+  <p class="hint">One-line setup for Antigravity CLI (<code>agy</code>):</p>
+  <pre class="code">{{.CreatedAgyAddCmd}}</pre>
+  {{end}}
   <p class="hint">Copy this MCP client configuration (shown once):</p>
   <pre class="code">{{.CreatedSnippet}}</pre>
   {{if .CreatedCronSnippet}}
@@ -60,13 +64,14 @@
 {{end}}
 
 <h3 id="reviewer-tokens" class="spaced">External Reviewer MCP Token</h3>
-<p class="hint">Issue a tightly sandboxed <code>reviewer</code> MCP token for a trusted contributor running their own local client (such as <code>agy</code> on a cron loop) under their own account. Reviewer tokens are locked to one workspace, one Discord handle, and one agreed model, and can ONLY call <code>list_review_jobs</code>, <code>claim_review_job</code>, <code>heartbeat_review_job</code>, <code>submit_review_job</code>, and <code>release_review_job</code>.</p>
+<p class="hint">Issue a tightly sandboxed <code>reviewer</code> MCP token for a trusted contributor running their own local client (such as <code>agy</code> on a cron loop) under their own account. Reviewer tokens are bound to one Discord handle and one agreed model (across all workspaces you have access to, or pinned to a single workspace), and can ONLY call <code>list_review_jobs</code>, <code>claim_review_job</code>, <code>heartbeat_review_job</code>, <code>submit_review_job</code>, and <code>release_review_job</code>.</p>
 <form method="post" action="/account/tokens" class="stack spaced">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <input type="hidden" name="scope" value="reviewer">
-  <label>Workspace
-    <select name="workspace_id" required>
-      {{range .Workspaces}}<option value="{{.ID}}">{{.Name}}</option>{{else}}<option value="">No accessible workspaces</option>{{end}}
+  <label>Workspace access
+    <select name="workspace_id">
+      <option value="0" selected>All workspaces you have access to</option>
+      {{range .Workspaces}}<option value="{{.ID}}">{{.Name}}</option>{{end}}
     </select>
   </label>
   <label>Reviewer Discord username <input name="reviewer_discord" value="{{.Form.Get "reviewer_discord"}}" placeholder="e.g. D-Rock" maxlength="64" required autocomplete="off"></label>

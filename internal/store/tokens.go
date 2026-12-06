@@ -70,9 +70,6 @@ func (t APIToken) CanLive() bool {
 
 // AllowsWorkspace reports whether the token may access workspaceID (given user auth already passed).
 func (t APIToken) AllowsWorkspace(workspaceID int64) bool {
-	if t.IsReviewer() {
-		return t.WorkspaceID > 0 && t.WorkspaceID == workspaceID
-	}
 	return t.WorkspaceID == 0 || t.WorkspaceID == workspaceID
 }
 
@@ -104,9 +101,6 @@ func (s *Store) createAPIToken(user *User, name, scope string, workspaceID int64
 	reviewerDiscord = strings.TrimPrefix(strings.TrimSpace(reviewerDiscord), "@")
 	reviewerModel = strings.TrimSpace(reviewerModel)
 	if scope == TokenScopeReviewer {
-		if workspaceID <= 0 {
-			return nil, "", invalid("Reviewer tokens must be scoped to a specific workspace.")
-		}
 		if reviewerDiscord == "" || utf8.RuneCountInString(reviewerDiscord) > 64 || strings.ContainsFunc(reviewerDiscord, unicode.IsControl) {
 			return nil, "", invalid("Enter the reviewer's Discord username (up to 64 characters).")
 		}

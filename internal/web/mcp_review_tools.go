@@ -25,17 +25,18 @@ func mcpReviewerToolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "list_review_jobs",
-			"description": "List external review jobs in your authorized workspace (defaults to open jobs). Useful for checking queue depth before claiming.",
+			"description": "List external review jobs across your authorized workspace(s) (defaults to open jobs). Useful for checking queue depth before claiming.",
 			"inputSchema": schema(map[string]any{
-				"workspace": strProp("Optional workspace name (owner/repo); reviewer tokens automatically default to their bound workspace"),
+				"workspace": strProp("Optional workspace filter (owner/repo); omit to inspect all workspaces authorized for this token"),
 				"status":    strProp("Status filter: open (default), active, claimed, completed, timed_out, cancelled, or all"),
 				"limit":     intProp("Max jobs to return (default 50, max 100)"),
 			}),
 		},
 		{
 			"name":        "claim_review_job",
-			"description": "Atomically claim the next open external review job (or a specific job_id) matching your token's agreed model, returning the full self-contained review packet (instruction, goal, charter, touched files, diff, and lease expiry).",
+			"description": "Atomically claim the next open external review job (or a specific job_id) across your authorized workspace(s) matching your token's agreed model, returning the full self-contained review packet (instruction, goal, charter, touched files, diff, and lease expiry).",
 			"inputSchema": schema(map[string]any{
+				"workspace":     strProp("Optional workspace filter (owner/repo); omit to claim the oldest eligible open job across all authorized workspaces"),
 				"job_id":        intProp("Optional specific review job ID to claim; omit to claim the oldest eligible open job"),
 				"lease_minutes": intProp("Optional lease duration in minutes (5..120; defaults to the block's configured lease)"),
 			}),
@@ -68,31 +69,41 @@ func mcpReviewerToolDefinitions() []map[string]any {
 	}
 }
 
-func (s *Server) mcpReviewerWorkspace(auth *mcpAuth) (*store.Workspace, error) {
-	if auth.tok.WorkspaceID <= 0 {
-		return nil, errors.New("this reviewer token is not bound to a workspace")
-	}
-	ws, err := s.st.WorkspaceByID(auth.tok.WorkspaceID)
+// mcpReviewerWorkspaces returns all workspaces a reviewer-scoped token may access: either its
+// single pinned workspace or all workspaces the token's issuing user has access to.
+func (s *Server) mcpReviewerWorkspaces(auth *mcpAuth, filterName string) ([]store.Workspace, error) {
+	allowed, err := s.st.Workspaces(auth.user)
 	if err != nil {
-		return nil, fmt.Errorf("workspace for reviewer token not found: %w", err)
+		return nil, err
 	}
-	if !auth.user.IsAdmin {
-		allowed, err := s.st.Workspaces(auth.user)
-		if err != nil {
-			return nil, err
+	var out []store.Workspace
+	filter := strings.TrimSpace(filterName)
+	for _, w := range allowed {
+		if !auth.tok.AllowsWorkspace(w.ID) {
+			continue
 		}
-		ok := false
-		for _, w := range allowed {
-			if w.ID == ws.ID {
-				ok = true
-				break
-			}
+		if filter != "" && !strings.EqualFold(w.Name, filter) {
+			continue
 		}
-		if !ok {
-			return nil, fmt.Errorf("token issuer no longer has access to workspace %q", ws.Name)
-		}
+		out = append(out, w)
 	}
-	return ws, nil
+	if len(out) == 0 {
+		if filter != "" {
+			return nil, fmt.Errorf("this reviewer token is not authorized for workspace %q", filter)
+		}
+		return nil, errors.New("this reviewer token has no accessible workspaces")
+	}
+	return out, nil
+}
+
+func workspaceIDsOf(wss []store.Workspace) ([]int64, map[int64]*store.Workspace) {
+	ids := make([]int64, 0, len(wss))
+	byID := make(map[int64]*store.Workspace, len(wss))
+	for i := range wss {
+		ids = append(ids, wss[i].ID)
+		byID[wss[i].ID] = &wss[i]
+	}
+	return ids, byID
 }
 
 func (s *Server) mcpListReviewJobs(auth *mcpAuth, rawArgs json.RawMessage) (any, error) {
@@ -104,23 +115,26 @@ func (s *Server) mcpListReviewJobs(auth *mcpAuth, rawArgs json.RawMessage) (any,
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, fmt.Errorf("invalid arguments: %w", err)
 	}
-	var ws *store.Workspace
-	var err error
+	var (
+		wss  []store.Workspace
+		err  error
+		wsID []int64
+	)
 	if auth.tok.IsReviewer() {
-		ws, err = s.mcpReviewerWorkspace(auth)
+		wss, err = s.mcpReviewerWorkspaces(auth, args.Workspace)
 		if err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(args.Workspace) != "" && !strings.EqualFold(strings.TrimSpace(args.Workspace), ws.Name) {
-			return nil, fmt.Errorf("this reviewer token is locked to workspace %q", ws.Name)
-		}
+		wsID, _ = workspaceIDsOf(wss)
 	} else {
-		ws, err = s.mcpWorkspace(auth, args.Workspace)
-		if err != nil {
-			return nil, err
+		ws, werr := s.mcpWorkspace(auth, args.Workspace)
+		if werr != nil {
+			return nil, werr
 		}
+		wss = []store.Workspace{*ws}
+		wsID = []int64{ws.ID}
 	}
-	jobs, err := s.st.ListReviewJobs(ws.ID, args.Status, args.Limit)
+	jobs, err := s.st.ListReviewJobsForWorkspaces(wsID, args.Status, args.Limit)
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +142,7 @@ func (s *Server) mcpListReviewJobs(auth *mcpAuth, rawArgs json.RawMessage) (any,
 	for _, j := range jobs {
 		row := map[string]any{
 			"job_id":         j.ID,
-			"workspace":      ws.Name,
+			"workspace":      j.WorkspaceName,
 			"node_name":      j.NodeName,
 			"item_kind":      j.ItemKind,
 			"item_number":    j.ItemNumber,
@@ -155,10 +169,17 @@ func (s *Server) mcpListReviewJobs(auth *mcpAuth, rawArgs json.RawMessage) (any,
 		}
 		items = append(items, row)
 	}
+	wsNames := make([]string, len(wss))
+	for i, w := range wss {
+		wsNames[i] = w.Name
+	}
 	res := map[string]any{
-		"workspace": ws.Name,
-		"count":     len(items),
-		"jobs":      items,
+		"workspaces": wsNames,
+		"count":      len(items),
+		"jobs":       items,
+	}
+	if len(wsNames) == 1 {
+		res["workspace"] = wsNames[0]
 	}
 	if auth.tok.IsReviewer() {
 		res["reviewer_discord"] = auth.tok.ReviewerDiscord
@@ -169,28 +190,43 @@ func (s *Server) mcpListReviewJobs(auth *mcpAuth, rawArgs json.RawMessage) (any,
 
 func (s *Server) mcpClaimReviewJob(ctx context.Context, auth *mcpAuth, rawArgs json.RawMessage) (any, error) {
 	var args struct {
-		JobID        int64 `json:"job_id"`
-		LeaseMinutes int   `json:"lease_minutes"`
+		Workspace    string `json:"workspace"`
+		JobID        int64  `json:"job_id"`
+		LeaseMinutes int    `json:"lease_minutes"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, fmt.Errorf("invalid arguments: %w", err)
 	}
-	ws, err := s.mcpReviewerWorkspace(auth)
+	wss, err := s.mcpReviewerWorkspaces(auth, args.Workspace)
 	if err != nil {
 		return nil, err
 	}
-	job, err := s.st.ClaimReviewJob(ws.ID, args.JobID, auth.tok, args.LeaseMinutes)
+	ids, byID := workspaceIDsOf(wss)
+	wsNames := make([]string, len(wss))
+	for i, w := range wss {
+		wsNames[i] = w.Name
+	}
+	job, err := s.st.ClaimReviewJobInWorkspaces(ids, args.JobID, auth.tok, args.LeaseMinutes)
 	if errors.Is(err, store.ErrNotFound) {
+		if args.JobID > 0 {
+			return nil, fmt.Errorf("review job #%d was not found in your authorized workspaces", args.JobID)
+		}
 		return map[string]any{
 			"claimed":          false,
-			"workspace":        ws.Name,
+			"workspaces":       wsNames,
 			"reviewer_discord": auth.tok.ReviewerDiscord,
 			"agreed_model":     auth.tok.ReviewerModel,
-			"message":          "No open review jobs are currently available for your workspace and agreed model.",
+			"message":          "No open review jobs are currently available across your authorized workspaces for your agreed model.",
 		}, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	ws := byID[job.WorkspaceID]
+	if ws == nil {
+		if ws, err = s.st.WorkspaceByID(job.WorkspaceID); err != nil {
+			return nil, err
+		}
 	}
 	pkt := s.buildReviewJobPacket(ctx, ws, job)
 	pkt["claimed"] = true
@@ -208,8 +244,17 @@ func (s *Server) mcpHeartbeatReviewJob(auth *mcpAuth, rawArgs json.RawMessage) (
 	if args.JobID <= 0 {
 		return nil, errors.New("job_id is required")
 	}
-	if _, err := s.mcpReviewerWorkspace(auth); err != nil {
+	wss, err := s.mcpReviewerWorkspaces(auth, "")
+	if err != nil {
 		return nil, err
+	}
+	_, byID := workspaceIDsOf(wss)
+	existing, err := s.st.ReviewJobByID(args.JobID)
+	if err != nil {
+		return nil, err
+	}
+	if byID[existing.WorkspaceID] == nil {
+		return nil, errors.New("this reviewer token is not authorized for that review job's workspace")
 	}
 	job, err := s.st.HeartbeatReviewJob(args.JobID, auth.tok, args.ExtendMinutes)
 	if err != nil {
@@ -217,6 +262,7 @@ func (s *Server) mcpHeartbeatReviewJob(auth *mcpAuth, rawArgs json.RawMessage) (
 	}
 	return map[string]any{
 		"job_id":           job.ID,
+		"workspace":        job.WorkspaceName,
 		"status":           job.Status,
 		"lease_expires_at": job.LeaseExpires.UTC().Format(time.RFC3339),
 		"job_expires_at":   job.ExpiresAt.UTC().Format(time.RFC3339),
@@ -236,9 +282,18 @@ func (s *Server) mcpSubmitReviewJob(auth *mcpAuth, rawArgs json.RawMessage) (any
 	if args.JobID <= 0 {
 		return nil, errors.New("job_id is required")
 	}
-	ws, err := s.mcpReviewerWorkspace(auth)
+	wss, err := s.mcpReviewerWorkspaces(auth, "")
 	if err != nil {
 		return nil, err
+	}
+	_, byID := workspaceIDsOf(wss)
+	existing, err := s.st.ReviewJobByID(args.JobID)
+	if err != nil {
+		return nil, err
+	}
+	ws := byID[existing.WorkspaceID]
+	if ws == nil {
+		return nil, errors.New("this reviewer token is not authorized for that review job's workspace")
 	}
 	job, err := s.st.SubmitReviewJob(args.JobID, auth.tok, args.Summary, args.Report, args.Model)
 	if err != nil {
@@ -266,16 +321,26 @@ func (s *Server) mcpReleaseReviewJob(auth *mcpAuth, rawArgs json.RawMessage) (an
 	if args.JobID <= 0 {
 		return nil, errors.New("job_id is required")
 	}
-	if _, err := s.mcpReviewerWorkspace(auth); err != nil {
+	wss, err := s.mcpReviewerWorkspaces(auth, "")
+	if err != nil {
 		return nil, err
+	}
+	_, byID := workspaceIDsOf(wss)
+	existing, err := s.st.ReviewJobByID(args.JobID)
+	if err != nil {
+		return nil, err
+	}
+	if byID[existing.WorkspaceID] == nil {
+		return nil, errors.New("this reviewer token is not authorized for that review job's workspace")
 	}
 	job, err := s.st.ReleaseReviewJob(args.JobID, auth.tok)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{
-		"released": true,
-		"job_id":   job.ID,
-		"status":   job.Status,
+		"released":  true,
+		"job_id":    job.ID,
+		"workspace": job.WorkspaceName,
+		"status":    job.Status,
 	}, nil
 }

@@ -822,4 +822,51 @@ func TestExternalReviewMCPWorkerEndToEnd(t *testing.T) {
 	if vals["frontier_external_review.reviewer"] != "alice_dc" || vals["frontier_external_review.model"] != "claude-opus-5.5" {
 		t.Fatalf("expected case tags frontier_external_review.reviewer & frontier_external_review.model; got %+v", vals)
 	}
+
+	// 6. Multi-repo reviewer token (workspace_id=0) claims jobs across all workspaces the issuer
+	//    has access to (o/r and o/r2), while remaining strictly blocked from o/secret!
+	ws2, err := e.st.CreateWorkspace("o/r2", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsSecret, err := e.st.CreateWorkspace("o/secret", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetMembers(ws2.ID, []int64{bob.ID}, derek); err != nil {
+		t.Fatal(err)
+	}
+	_, multiTok, err := e.st.CreateReviewerAPIToken(bob, "", 0, "multi_dc", "gemini-4-neon", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed 1 open job in ws2 (accessible to bob) and 1 in wsSecret (NOT accessible to bob).
+	r2, err := e.st.StartWorkflowRun(store.WorkflowRun{WorkspaceID: ws2.ID, Kind: workflow.PR, EventNode: "ev1", Item: 9, HeadSHA: sha, Graph: `{}`}, []string{"ev1", "ext1"}, derek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j2, err := e.st.OpenReviewJob(store.ReviewJob{WorkspaceID: ws2.ID, RunID: r2, NodeID: "ext1", ItemKind: "pr", ItemNumber: 9, HeadSHA: sha, Title: "PR in repo 2", Instruction: "Review repo 2", ExpiresAt: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rSec, err := e.st.StartWorkflowRun(store.WorkflowRun{WorkspaceID: wsSecret.ID, Kind: workflow.PR, EventNode: "ev1", Item: 1, HeadSHA: sha, Graph: `{}`}, []string{"ev1", "ext1"}, derek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jSec, err := e.st.OpenReviewJob(store.ReviewJob{WorkspaceID: wsSecret.ID, RunID: rSec, NodeID: "ext1", ItemKind: "pr", ItemNumber: 1, HeadSHA: sha, Title: "Secret PR", Instruction: "Secret", ExpiresAt: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mlErr, mlRes, mlRaw := mcpToolCall(t, e.srv, multiTok, "list_review_jobs", map[string]any{})
+	if mlErr || mlRes["count"].(float64) != 1 {
+		t.Fatalf("multi-repo list_review_jobs should see only ws2 job (not wsSecret): err=%v res=%v raw=%s", mlErr, mlRes, mlRaw)
+	}
+	secErr, _, _ := mcpToolCall(t, e.srv, multiTok, "claim_review_job", map[string]any{"job_id": jSec.ID})
+	if !secErr {
+		t.Fatalf("multi-repo reviewer token must NOT claim job from unauthorized workspace o/secret!")
+	}
+	mcErr, mcRes, mcRaw := mcpToolCall(t, e.srv, multiTok, "claim_review_job", map[string]any{})
+	if mcErr || mcRes["claimed"] != true || int64(mcRes["job_id"].(float64)) != j2.ID || mcRes["workspace"] != "o/r2" {
+		t.Fatalf("multi-repo claim_review_job failed: err=%v res=%v raw=%s", mcErr, mcRes, mcRaw)
+	}
 }
