@@ -495,9 +495,6 @@ func (pw *pollWS) see(ctx context.Context, l github.Listed) error {
 	if it.HeadSHA != prev.HeadSHA {
 		news = append(news, "pushes")
 		_ = st.UpdateItemHeadSHA(pw.ws.ID, l.Number, it.HeadSHA)
-		// New commits invalidate the previous Ready-to-Merge decision; remove any active Discord
-		// card immediately so the channel only shows PRs ready for a decision right now.
-		go pw.s.removeMergeForumPost(context.Background(), pw.ws, l.Number, "", "New commits pushed — waiting for re-review")
 	}
 	if it.EditSig != prev.EditSig {
 		news = append(news, "edits")
@@ -537,14 +534,17 @@ func (pw *pollWS) stopClosedItem(kind string, number int, merged bool) {
 		pw.log(kind, number, r.EventNode, "Stopped: "+reason, r.ID)
 	}
 	if kind == workflow.PR {
-		note := "Closed on GitHub"
 		if merged {
 			_ = pw.s.st.MarkItemMerged(pw.ws.ID, number)
-			note = "Merged on GitHub"
 		} else {
 			_ = pw.s.st.MarkItemClosed(pw.ws.ID, number)
 		}
-		go pw.s.removeMergeForumPost(context.Background(), pw.ws, number, "", note)
+		if truns, terr := pw.s.st.ActiveItemRuns(pw.ws.ID, workflow.Testing, number); terr == nil {
+			for _, r := range truns {
+				pw.s.stopWorkflow(r.ID, reason)
+				pw.log(workflow.Testing, number, r.EventNode, "Stopped: "+reason, r.ID)
+			}
+		}
 	}
 }
 

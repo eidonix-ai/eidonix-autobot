@@ -609,6 +609,7 @@ var prTags = []Tag{
 	{"pr:title", "its title", true},
 	{"pr:body", "its description", true},
 	{"pr:author", "its author", true},
+	{"pr:author_discord", "its author's Discord mention (<@userID> when linked, else @github_author) for channel herding pings", true},
 	{"pr:head_sha", "its head commit short SHA", true},
 	{"pr:labels", "its current GitHub labels, comma-separated", true},
 	{"pr:diff", "its diff", true},
@@ -1201,12 +1202,6 @@ func stepWhat(n Node, kind string, d ModelDefaults, models func(ModelRef) string
 		return s.Summary()
 	case ClosePR:
 		s, err := SettingsOf(n, DefaultClosePR())
-		if err != nil {
-			return ""
-		}
-		return s.Summary()
-	case DiscordDM:
-		s, err := SettingsOf(n, DefaultDiscordDM())
 		if err != nil {
 			return ""
 		}

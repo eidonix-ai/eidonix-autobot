@@ -1,7 +1,6 @@
 package web
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
@@ -385,7 +384,6 @@ func (m *mockMergeDiscord) snapshot() []discordRequest {
 }
 
 func TestMergeReadyDashboardAndActions(t *testing.T) {
-	md := startMockMergeDiscord(t)
 	e := newEnv(t)
 	gh := &recordingMergeGH{}
 	e.ui.gh = gh
@@ -393,14 +391,6 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 	derek := e.user("derek", true)
 	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
 	if err != nil {
-		t.Fatal(err)
-	}
-	// Configure Discord bot + Action-Only Merge Queue forum so web merge auto-archives the post.
-	pub, _, _ := ed25519.GenerateKey(nil)
-	if err := e.st.SetDiscordBot(ws, "good-token", hex.EncodeToString(pub), derek); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.st.SetDiscordMergeChannel(ws, "f-merge", "ready-to-merge", "", derek); err != nil {
 		t.Fatal(err)
 	}
 
@@ -723,1290 +713,87 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 	if strings.Contains(afterMerge, "Fix FP8 KV cache alignment") {
 		t.Errorf("merged PR #11 still appeared on /merge-ready")
 	}
-
-	// Wait briefly for background removeMergeForumPost goroutine to delete the Discord thread.
-	deadline := time.Now().Add(2 * time.Second)
-	deleted := false
-	for time.Now().Before(deadline) {
-		for _, r := range md.snapshot() {
-			if r.Method == http.MethodDelete && r.Path == "/channels/th-mr-1" {
-				deleted = true
-			}
-		}
-		if deleted {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !deleted {
-		t.Fatalf("web merge did not delete Discord forum thread th-mr-1; reqs=%+v", md.snapshot())
-	}
 }
 
-func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
+// TestDiscordChannelPostHerdingPing verifies that a Post block configured with
+// Discord + DiscordChannel fires a simple channel message with {pr:author_discord}
+// resolved to a real <@userID> mention, allowed_mentions.parse=["users"], and never
+// auto-opens a bogus case file.
+func TestDiscordChannelPostHerdingPing(t *testing.T) {
 	md := startMockMergeDiscord(t)
 	e := newEnv(t)
 	gh := &recordingMergeGH{}
-	e.ui.gh = gh
-
-	derek := e.user("derek", true)
-	ws1, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ws2, err := e.st.CreateWorkspace("o/r2", derek, "flare-autobot", "tok-good")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	pub, priv, _ := ed25519.GenerateKey(nil)
-	pubHex := hex.EncodeToString(pub)
-	_ = e.st.SetDiscordBot(ws1, "good-token", pubHex, derek)
-	_ = e.st.SetDiscordBot(ws2, "good-token", pubHex, derek) // shared Discord app across repos!
-
-	// Configure fake OpenAI provider for Discord Request Re-Work modal drafting.
-	var modalLLMSeen string
-	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		modalLLMSeen = string(raw)
-		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"Before merging, please fix the speculation buffer nit in `+"`helios/decode.rs`"+`."}}]}`)
-	}))
-	t.Cleanup(llmSrv.Close)
-	prov, err := e.st.CreateProvider(store.ProviderEdit{Name: "LLM", Kind: store.KindOpenAI, Endpoint: llmSrv.URL + "/v1", Key: "k"}, derek)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = e.st.SetProviderModels(prov.ID, []string{"deepseek-4.1-flash-1017", "gemini-4-neon"})
-	_ = e.st.LendProvider(prov, []int64{ws1.ID, ws2.ID}, derek)
-
-	// Configure Action-Only Merge Queue forum via Settings HTTP route.
-	c := e.signIn("derek")
-	if code, _, _ := c.post("/w/o/r/settings/discord/merge-channel", url.Values{
-		"csrf": {c.csrf()}, "merge_channel": {"f-merge"}, "merge_role": {"not-a-snowflake"},
-	}); code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for bad role snowflake, got %d", code)
-	}
-	if code, _, _ := c.post("/w/o/r/settings/discord/merge-channel", url.Values{
-		"csrf": {c.csrf()}, "merge_channel": {"unknown-chan"}, "merge_role": {"999888"},
-	}); code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for unknown channel, got %d", code)
-	}
-	if code, _, _ := c.post("/w/o/r/settings/discord/merge-channel", url.Values{
-		"csrf": {c.csrf()}, "merge_channel": {"f-merge"}, "merge_role": {"999888"},
-	}); code != http.StatusSeeOther {
-		t.Fatalf("expected 303 saving merge forum, got %d", code)
-	}
-	if ch, name, role := e.st.DiscordMergeChannel(ws1.ID); ch != "f-merge" || name != "ready-to-merge" || role != "999888" {
-		t.Fatalf("unexpected DiscordMergeChannel: %q %q %q", ch, name, role)
-	}
-	_ = e.st.SetDiscordMergeChannel(ws2, "f-merge", "ready-to-merge", "999888", derek)
-
-	// Seed PR #21 (Ready To Merge, P1, bug, medium_high risk, fast model, touched files) on ws1.
-	type prSeed2 = struct {
-		title, author, association, headSHA, reviewedSHA string
-		draft                                            bool
-		labels                                           []string
-		explore, summary, risk, riskConf, valueProp      string
-		finalModel, lensModel, superModel                string
-	}
-	c21, runID1, _ := seedPRReview(t, e, ws1, 21, prSeed2{
-		title:       "Add speculative decode fast path",
-		author:      "alice",
-		association: "FIRST_TIME_CONTRIBUTOR",
-		headSHA:     "1111222233334444555566667777888899990000",
-		reviewedSHA: "1111222233334444555566667777888899990000",
-		labels:      []string{"priority:P1", "bug"},
-		explore:     "**Author:** alice (2 merged PRs)\n**Motivation:** Cuts decode latency by 14% on Blackwell speculative decoding.\n",
-		summary:     "### Recommendation: Ready To Merge\n\n- **Blockers:** 0 | **Should Fix:** 0 | **Nits:** 1\n\nCuts decode latency by 14% with full test coverage.\n",
-		risk:        "medium_high",
-		riskConf:    "82%",
-		finalModel:  "deepseek-4.1-flash-1017",
-		superModel:  "gemini-4-neon",
-	})
-	_ = e.st.SaveFiles(ws1.ID, 21, []store.ItemFile{
-		{Path: "helios/decode.rs", Status: "modified", Additions: 35, Deletions: 5},
-		{Path: "tests/test_decode.py", Status: "added", Additions: 7, Deletions: 2},
-	})
-
-	// Dry run must NOT post to Discord.
-	e.ui.notifyMergeReady(t.Context(), &runState{
-		ws:  ws1,
-		run: &store.WorkflowRun{ID: runID1, Kind: workflow.PR, Item: 21, DryRun: true},
-	})
-	for _, r := range md.snapshot() {
-		if r.Method == http.MethodPost && r.Path == "/channels/f-merge/threads" {
-			t.Fatalf("dry run must not open a merge-ready forum post")
-		}
-	}
-
-	// Live run opens one Executive Scorecard Components V2 forum post with matching tags.
-	e.ui.notifyMergeReady(t.Context(), &runState{
-		ws:  ws1,
-		run: &store.WorkflowRun{ID: runID1, Kind: workflow.PR, Item: 21, DryRun: false},
-	})
-	var postReq *discordRequest
-	for i := range md.snapshot() {
-		r := md.snapshot()[i]
-		if r.Method == http.MethodPost && r.Path == "/channels/f-merge/threads" {
-			postReq = &r
-			break
-		}
-	}
-	if postReq == nil {
-		t.Fatalf("expected POST /channels/f-merge/threads; reqs=%+v", md.snapshot())
-	}
-	msgObj, _ := postReq.Body["message"].(map[string]any)
-	if flags, _ := msgObj["flags"].(float64); int(flags) != (1 << 15) {
-		t.Fatalf("expected Components V2 flag 32768, got %v (body=%s)", msgObj["flags"], postReq.Raw)
-	}
-	if _, hasContent := msgObj["content"]; hasContent {
-		t.Fatalf("Components V2 payload must NOT contain legacy content field: %s", postReq.Raw)
-	}
-	if !strings.Contains(postReq.Raw, `"type":17`) || !strings.Contains(postReq.Raw, `"accent_color":2278750`) { // 0x22c55e green for Ready to Merge
-		t.Errorf("expected green Components V2 Container for Ready to Merge, got: %s", postReq.Raw)
-	}
-	for _, want := range []string{
-		"🟢 [Merge] [r] alice · #21",
-		"👤 **alice**",
-		"**Ready to Merge**",
-		"Merge on GitHub",
-		"#partial-pull-merging",
-		"✓ CI Done",
-		"```ansi\\n",
-		`\u001b[1;31mbug\u001b[0m`,
-		`\u001b[1;31mpriority:P1\u001b[0m`,
-		`\u001b[0;37mhelios\u001b[0m`,
-		`\u001b[0;37mtests\u001b[0m`,
-		"First-time contributor",
-		"Cuts decode latency by 14% on Blackwell speculative decoding.",
-		"Reviewed by deepseek-4.1-flash-1017",
-		"🔴 **Merge Risk:** `Medium-High`",
-		"Request Re-Work",
-		"Frontier Review (gemini-4-neon)",
-		"Scorecard",
-		fmt.Sprintf("rw:%d:21:111122223333", ws1.ID),
-		fmt.Sprintf("fr:%d:21:111122223333", ws1.ID),
-		"/w/o/r/merge-ready#pr-21",
-	} {
-		if !strings.Contains(postReq.Raw, want) {
-			t.Errorf("forum post payload missing %q:\n%s", want, postReq.Raw)
-		}
-	}
-	// Verify matching forum tags were applied (repo "r", "ready-to-merge", "medium-high", "P1", "bug" — max 5).
-	for _, wantTag := range []string{`"tag-r"`, `"tag-ready"`, `"tag-high"`, `"tag-p1"`, `"tag-bug"`} {
-		if !strings.Contains(postReq.Raw, wantTag) {
-			t.Errorf("expected forum tag %s, got: %s", wantTag, postReq.Raw)
-		}
-	}
-
-	// Re-running notifyMergeReady with the same (head_sha, final_model, ci_state) must deduplicate.
-	beforeCount := len(md.snapshot())
-	e.ui.notifyMergeReady(t.Context(), &runState{
-		ws:  ws1,
-		run: &store.WorkflowRun{ID: runID1, Kind: workflow.PR, Item: 21, DryRun: false},
-	})
-	if len(md.snapshot()) != beforeCount {
-		t.Fatalf("duplicate notifyMergeReady should be a no-op; delta=%d", len(md.snapshot())-beforeCount)
-	}
-
-	// Simulate Frontier Review (gemini-4-neon) completing Ready on PR #21:
-	// edits the existing starter message in place, flipping accent to Green 0x22c55e!
-	_, runID2, _ := seedPRReview(t, e, ws1, 21, prSeed2{
-		title:       "Add speculative decode fast path",
-		author:      "alice",
-		association: "FIRST_TIME_CONTRIBUTOR",
-		headSHA:     "1111222233334444555566667777888899990000",
-		reviewedSHA: "1111222233334444555566667777888899990000",
-		labels:      []string{"priority:P1", "bug"},
-		summary:     "### Recommendation: Ready To Merge\n\n- **Blockers:** 0 | **Should Fix:** 0 | **Nits:** 0\n\nDeep Neon review confirmed safe.\n",
-		risk:        "medium_high",
-		riskConf:    "82%",
-		finalModel:  "gemini-4-neon",
-		superModel:  "gemini-4-neon",
-	})
-	e.ui.notifyMergeReady(t.Context(), &runState{
-		ws:  ws1,
-		run: &store.WorkflowRun{ID: runID2, Kind: workflow.PR, Item: 21, DryRun: false},
-	})
-	editedInPlace := false
-	for _, r := range md.snapshot() {
-		if r.Method == http.MethodPatch && r.Path == "/channels/th-mr-1/messages/msg-mr-1" {
-			if strings.Contains(r.Raw, `"accent_color":2278750`) && // 0x22c55e green
-				strings.Contains(r.Raw, "Reviewed by gemini-4-neon") &&
-				!strings.Contains(r.Raw, "Frontier Review (gemini-4-neon)") {
-				editedInPlace = true
-			}
-		}
-	}
-	if !editedInPlace {
-		t.Fatalf("Frontier Review did not edit existing forum starter message in place; reqs=%+v", md.snapshot())
-	}
-
-	// Pending CI approval PR (#23) posts a YELLOW (0xf59e0b) action card with "Approve CI on GitHub"!
-	conflictFalse := false
-	cleanTrue := true
-	gh.mu.Lock()
-	gh.gates = map[int]*github.PRGate{
-		23: {Mergeable: &cleanTrue, MergeableState: "clean", CIState: "awaiting_approval", AwaitingApproval: 1, CIURL: "https://github.com/o/r/actions/runs/9001"},
-		24: {Mergeable: &conflictFalse, MergeableState: "dirty", CIState: "awaiting_approval", AwaitingApproval: 1},
-		25: {Mergeable: &cleanTrue, MergeableState: "clean", CIState: "pending", PendingRuns: 1},
-	}
-	gh.mu.Unlock()
-	_, runID23, _ := seedPRReview(t, e, ws1, 23, prSeed2{
-		title:       "Waiting on CI approval",
-		author:      "dave",
-		association: "FIRST_TIME_CONTRIBUTOR",
-		headSHA:     "2323232323232323232323232323232323232323",
-		reviewedSHA: "2323232323232323232323232323232323232323",
-		summary:     "### Recommendation: Ready To Merge\n\nLooks clean.\n",
-		finalModel:  "deepseek-4.1-flash-1017",
-		superModel:  "gemini-4-neon",
-	})
-	before23 := len(md.snapshot())
-	e.ui.notifyMergeReady(t.Context(), &runState{
-		ws:  ws1,
-		run: &store.WorkflowRun{ID: runID23, Kind: workflow.PR, Item: 23, DryRun: false},
-	})
-	foundYellowCI := false
-	for _, r := range md.snapshot()[before23:] {
-		if r.Method == http.MethodPost && r.Path == "/channels/f-merge/threads" {
-			if strings.Contains(r.Raw, "🟡 [Approve CI] [r] dave · #23") &&
-				strings.Contains(r.Raw, `"accent_color":16096779`) && // 0xf59e0b yellow
-				strings.Contains(r.Raw, "Approve CI on GitHub") &&
-				strings.Contains(r.Raw, "/w/o/r/merge-ready?show=awaiting_ci#pr-23") &&
-				strings.Contains(r.Raw, "https://github.com/o/r/pull/23#partial-pull-merging") {
-				foundYellowCI = true
-			}
-		}
-	}
-	if !foundYellowCI {
-		t.Fatalf("Pending CI approval PR #23 did not post yellow card; reqs=%+v", md.snapshot()[before23:])
-	}
-
-	// Merge-conflicted PR (#24) posts a RED (0xef4444) action card with "Ask Author to Rebase"!
-	c24, runID24, _ := seedPRReview(t, e, ws1, 24, prSeed2{
-		title:       "Needs rebase onto main",
-		author:      "ray",
-		association: "CONTRIBUTOR",
-		headSHA:     "2424242424242424242424242424242424242424",
-		reviewedSHA: "2424242424242424242424242424242424242424",
-		summary:     "### Recommendation: Ready To Merge\n\nClean logic.\n",
-		finalModel:  "deepseek-4.1-flash-1017",
-		superModel:  "gemini-4-neon",
-	})
-	before24 := len(md.snapshot())
-	e.ui.notifyMergeReady(t.Context(), &runState{
-		ws:  ws1,
-		run: &store.WorkflowRun{ID: runID24, Kind: workflow.PR, Item: 24, DryRun: false},
-	})
-	foundRedRebase := false
-	for _, r := range md.snapshot()[before24:] {
-		if r.Method == http.MethodPost && r.Path == "/channels/f-merge/threads" {
-			if strings.Contains(r.Raw, "🔴 [Rebase] [r] ray · #24") &&
-				strings.Contains(r.Raw, `"accent_color":15680580`) && // 0xef4444 red
-				strings.Contains(r.Raw, "Ask Author to Rebase") &&
-				strings.Contains(r.Raw, "/w/o/r/merge-ready?show=blocked#pr-24") &&
-				strings.Contains(r.Raw, fmt.Sprintf("rb:%d:24:242424242424", ws1.ID)) {
-				foundRedRebase = true
-			}
-		}
-	}
-	if !foundRedRebase {
-		t.Fatalf("Merge-conflicted PR #24 did not post red Needs Rebase card; reqs=%+v", md.snapshot()[before24:])
-	}
-
-	// PR with CI currently running (#25 pending) must NOT post to Discord yet!
-	_, runID25, _ := seedPRReview(t, e, ws1, 25, prSeed2{
-		title:       "CI currently running",
-		author:      "frank",
-		association: "MEMBER",
-		headSHA:     "2525252525252525252525252525252525252525",
-		reviewedSHA: "2525252525252525252525252525252525252525",
-		summary:     "### Recommendation: Ready To Merge\n\nRunning CI.\n",
-		finalModel:  "deepseek-4.1-flash-1017",
-		superModel:  "gemini-4-neon",
-	})
-	before25 := len(md.snapshot())
-	e.ui.notifyMergeReady(t.Context(), &runState{
-		ws:  ws1,
-		run: &store.WorkflowRun{ID: runID25, Kind: workflow.PR, Item: 25, DryRun: false},
-	})
-	if len(md.snapshot()) != before25 {
-		t.Fatalf("PR #25 with CI currently running should not post to Discord")
-	}
-
-	// Non-ready PR (#22 Changes Requested) must never open a forum post.
-	_, runID22, _ := seedPRReview(t, e, ws1, 22, prSeed2{
-		title:       "Broken change",
-		author:      "eve",
-		association: "NONE",
-		headSHA:     "22223333",
-		reviewedSHA: "22223333",
-		summary:     "### Recommendation: Changes Requested\n\nNeeds work.\n",
-		finalModel:  "deepseek-4.1-flash-1017",
-		superModel:  "gemini-4-neon",
-	})
-	before22 := len(md.snapshot())
-	e.ui.notifyMergeReady(t.Context(), &runState{
-		ws:  ws1,
-		run: &store.WorkflowRun{ID: runID22, Kind: workflow.PR, Item: 22, DryRun: false},
-	})
-	if len(md.snapshot()) != before22 {
-		t.Fatalf("Changes Requested PR #22 should not call Discord")
-	}
-
-	// Helpers for signed Discord interactions (type 3 button click & type 5 modal submit).
-	sendInteraction := func(payloadMap map[string]any) (int, string) {
-		payload, _ := json.Marshal(payloadMap)
-		ts := "1700000000"
-		sig := hex.EncodeToString(ed25519.Sign(priv, append([]byte(ts), payload...)))
-		req, _ := http.NewRequest("POST", e.srv.URL+"/discord/interactions/o/r", bytes.NewReader(payload))
-		req.Header.Set("X-Signature-Ed25519", sig)
-		req.Header.Set("X-Signature-Timestamp", ts)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		b, _ := io.ReadAll(resp.Body)
-		return resp.StatusCode, string(b)
-	}
-	click := func(customID, channelID, perms string, roles []string) (int, string) {
-		return sendInteraction(map[string]any{
-			"type":       3,
-			"channel_id": channelID,
-			"data":       map[string]any{"custom_id": customID},
-			"member": map[string]any{
-				"permissions": perms,
-				"roles":       roles,
-				"user":        map[string]any{"id": "u42", "username": "luke", "global_name": "Luke"},
-			},
-		})
-	}
-	submitModal := func(customID, channelID, inputID, val, perms string, roles []string) (int, string) {
-		return sendInteraction(map[string]any{
-			"type":       5,
-			"channel_id": channelID,
-			"data": map[string]any{
-				"custom_id": customID,
-				"components": []map[string]any{
-					{"type": 1, "components": []map[string]any{
-						{"type": 4, "custom_id": inputID, "value": val},
-					}},
-				},
-			},
-			"member": map[string]any{
-				"permissions": perms,
-				"roles":       roles,
-				"user":        map[string]any{"id": "u42", "username": "luke", "global_name": "Luke"},
-			},
-		})
-	}
-
-	// 1. Non-admin / non-maintainer role is refused ephemerally.
-	code, resp := click(fmt.Sprintf("rw:%d:21:111122223333", ws1.ID), "th-mr-1", "0", []string{"111"})
-	if code != http.StatusOK || !strings.Contains(resp, "Only Discord server admins or the configured maintainer role") {
-		t.Fatalf("non-maintainer click should be rejected: %d %s", code, resp)
-	}
-
-	// 2. Clicking "Frontier Review" ("fr:...") opens a native Discord Modal (type 9) with optional steering!
-	code, resp = click(fmt.Sprintf("fr:%d:21:111122223333", ws1.ID), "th-mr-1", "0", []string{"999888"})
-	if code != http.StatusOK || !strings.Contains(resp, `"type":9`) || !strings.Contains(resp, fmt.Sprintf("frm:%d:21:111122223333", ws1.ID)) || !strings.Contains(resp, `"required":false`) {
-		t.Fatalf("fr click should return type 9 modal: %d %s", code, resp)
-	}
-
-	// 3. Submitting Frontier Review modal ("frm:...") launches steered Super Review and removes the Discord thread!
-	code, resp = submitModal(fmt.Sprintf("frm:%d:21:111122223333", ws1.ID), "th-mr-1", "steering", "Verify FP8 bounds check", "0", []string{"999888"})
-	if code != http.StatusOK || !strings.Contains(resp, "Started Frontier Review for PR #21") || !strings.Contains(resp, "/w/o/r/workflow-runs/") {
-		t.Fatalf("frm modal submit failed: %d %s", code, resp)
-	}
-	// Verify thread th-mr-1 was deleted and dismissed_sha was marked "super:..."
-	deadline := time.Now().Add(2 * time.Second)
-	th1Deleted := false
-	for time.Now().Before(deadline) {
-		for _, r := range md.snapshot() {
-			if r.Method == http.MethodDelete && r.Path == "/channels/th-mr-1" {
-				th1Deleted = true
-			}
-		}
-		if th1Deleted {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !th1Deleted {
-		t.Fatalf("frm modal submit did not delete thread th-mr-1; reqs=%+v", md.snapshot())
-	}
-	vals21, _ := e.st.CaseValues(c21.UUID)
-	if vals21["merge_ready:dismissed_sha"] != "super:1111222233334444555566667777888899990000" {
-		t.Fatalf("expected super dismissed_sha, got %q", vals21["merge_ready:dismissed_sha"])
-	}
-
-	// 4. When Frontier Review finishes Ready (notifyMergeReady), it clears "super:..." and opens a fresh post (th-mr-4)!
-	e.ui.notifyMergeReady(t.Context(), &runState{
-		ws:  ws1,
-		run: &store.WorkflowRun{ID: runID2, Kind: workflow.PR, Item: 21, DryRun: false},
-	})
-	vals21, _ = e.st.CaseValues(c21.UUID)
-	if vals21["merge_ready:forum_post"] != "th-mr-4:msg-mr-4" {
-		t.Fatalf("expected fresh post th-mr-4 after Frontier Review completed, got %q", vals21["merge_ready:forum_post"])
-	}
-
-	// 5. Clicking "Request Re-Work" ("rw:...") opens a native Discord Modal (type 9, required: true)!
-	code, resp = click(fmt.Sprintf("rw:%d:21:111122223333", ws1.ID), "th-mr-4", "8", nil)
-	if code != http.StatusOK || !strings.Contains(resp, `"type":9`) || !strings.Contains(resp, fmt.Sprintf("rwm:%d:21:111122223333", ws1.ID)) || !strings.Contains(resp, `"required":true`) {
-		t.Fatalf("rw click should return type 9 modal: %d %s", code, resp)
-	}
-
-	// 6. Submitting Request Re-Work modal ("rwm:...") replies immediately, drafts via LLM, comments on GitHub, and deletes th-mr-4!
-	fakeComments = nil
-	code, resp = submitModal(fmt.Sprintf("rwm:%d:21:111122223333", ws1.ID), "th-mr-4", "note", "Fix the nit", "8", nil)
-	if code != http.StatusOK || !strings.Contains(resp, "Autobot is drafting and posting the re-work comment on PR #21") {
-		t.Fatalf("rwm modal submit failed: %d %s", code, resp)
-	}
-	deadline = time.Now().Add(2 * time.Second)
-	th4Deleted := false
-	for time.Now().Before(deadline) {
-		for _, r := range md.snapshot() {
-			if r.Method == http.MethodDelete && r.Path == "/channels/th-mr-4" {
-				th4Deleted = true
-			}
-		}
-		if th4Deleted {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !th4Deleted {
-		t.Fatalf("rwm modal submit did not delete thread th-mr-4; reqs=%+v", md.snapshot())
-	}
-	if !strings.Contains(modalLLMSeen, "Fix the nit") {
-		t.Fatalf("rwm did not pass maintainer directive to LLM: %s", modalLLMSeen)
-	}
-	if len(fakeComments) != 1 || !strings.Contains(fakeComments[0], "helios/decode.rs") {
-		t.Fatalf("expected Autobot re-work comment on GitHub, got %+v", fakeComments)
-	}
-	vals21, _ = e.st.CaseValues(c21.UUID)
-	if vals21["merge_ready:dismissed_sha"] != "1111222233334444555566667777888899990000" {
-		t.Fatalf("expected dismissed_sha after rework modal, got %q", vals21["merge_ready:dismissed_sha"])
-	}
-
-	// 6b. Clicking "Ask Author to Rebase" ("rb:...") on PR #24 posts rebase comment as Autobot and deletes th-mr-3!
-	fakeComments = nil
-	code, resp = click(fmt.Sprintf("rb:%d:24:242424242424", ws1.ID), "th-mr-3", "8", nil)
-	if code != http.StatusOK || !strings.Contains(resp, "Asking @ray to rebase PR #24") {
-		t.Fatalf("rb click failed: %d %s", code, resp)
-	}
-	deadline = time.Now().Add(2 * time.Second)
-	th3Deleted := false
-	for time.Now().Before(deadline) {
-		for _, r := range md.snapshot() {
-			if r.Method == http.MethodDelete && r.Path == "/channels/th-mr-3" {
-				th3Deleted = true
-			}
-		}
-		if th3Deleted {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !th3Deleted {
-		t.Fatalf("rb click did not delete thread th-mr-3; reqs=%+v", md.snapshot())
-	}
-	if len(fakeComments) != 1 || !strings.Contains(fakeComments[0], "@ray") || !strings.Contains(fakeComments[0], "rebase onto `main`") {
-		t.Fatalf("expected rebase comment from Discord click, got %+v", fakeComments)
-	}
-	vals24, _ := e.st.CaseValues(c24.UUID)
-	if vals24["rebase_requested_sha"] != "2424242424242424242424242424242424242424" {
-		t.Fatalf("expected rebase_requested_sha on PR #24, got %q", vals24["rebase_requested_sha"])
-	}
-
-	// 7. Cross-repo click MUST be rejected if target workspace uses a DIFFERENT Discord public key!
-	pubOther, _, _ := ed25519.GenerateKey(nil)
-	ws3, _ := e.st.CreateWorkspace("o/secret", derek, "", "")
-	_ = e.st.SetDiscordBot(ws3, "good-token", hex.EncodeToString(pubOther), derek)
-	code, resp = click(fmt.Sprintf("rw:%d:30:303030303030", ws3.ID), "th-ws3", "8", nil)
-	if code != http.StatusOK || !strings.Contains(resp, "does not belong to this Discord application") {
-		t.Fatalf("cross-app click should be rejected: %d %s", code, resp)
-	}
-
-	// 8. When DELETE returns 403 Missing Permissions, removal falls back cleanly to ArchiveThread (PATCH archived=true, locked=true)!
-	c30, _, _ := seedPRReview(t, e, ws2, 30, prSeed2{
-		title:       "Cross-repo fallback archive PR",
-		author:      "carol",
-		association: "CONTRIBUTOR",
-		headSHA:     "3030303030303030303030303030303030303030",
-		reviewedSHA: "3030303030303030303030303030303030303030",
-		summary:     "### Recommendation: Ready To Merge\n\nClean cross-repo PR.\n",
-		risk:        "low",
-		finalModel:  "deepseek-4.1-flash-1017",
-		superModel:  "gemini-4-neon",
-	})
-	_ = e.st.SetCaseValue(c30.UUID, "merge_ready:forum_post", "th-ws2-30:msg-ws2-30", "merge_ready")
-	md.mu.Lock()
-	md.forbidDelete = true
-	md.mu.Unlock()
-	e.ui.archiveMergeForumPostWithNote(t.Context(), ws2, 30, "Merged on GitHub")
-	fallbackArchived := false
-	for _, r := range md.snapshot() {
-		if r.Method == http.MethodPatch && r.Path == "/channels/th-ws2-30" {
-			if a, _ := r.Body["archived"].(bool); a {
-				if l, _ := r.Body["locked"].(bool); l && strings.Contains(r.Raw, `"tag-merged"`) {
-					fallbackArchived = true
-				}
-			}
-		}
-	}
-	if !fallbackArchived {
-		t.Fatalf("expected ArchiveThread fallback on 403 DELETE; reqs=%+v", md.snapshot())
-	}
-
-	// 9. POST /w/o/r2/settings/discord/merge-sync?empty=1 empties old threads and posts Ready PR #30!
-	md.mu.Lock()
-	md.forbidDelete = false
-	md.activeThreads = []map[string]any{
-		{"id": "old-active-1", "parent_id": "f-merge"},
-		{"id": "other-forum-thread", "parent_id": "f-other"},
-	}
-	md.archThreads = []map[string]any{
-		{"id": "old-arch-1", "thread_metadata": map[string]any{"archive_timestamp": "2026-01-01T00:00:00Z"}},
-	}
-	md.mu.Unlock()
-	syncCode, syncLoc, _ := c.post("/w/o/r2/settings/discord/merge-sync", url.Values{
-		"csrf":  {c.csrf()},
-		"empty": {"1"},
-	})
-	if syncCode != http.StatusSeeOther || !strings.Contains(syncLoc, "cleared+2+old+posts") || !strings.Contains(syncLoc, "posted+1+actionable+PRs") {
-		t.Fatalf("POST merge-sync empty=1: status=%d loc=%q", syncCode, syncLoc)
-	}
-	var deletedOldActive, deletedOldArch, touchedOther bool
-	for _, r := range md.snapshot() {
-		if r.Method == http.MethodDelete {
-			switch r.Path {
-			case "/channels/old-active-1":
-				deletedOldActive = true
-			case "/channels/old-arch-1":
-				deletedOldArch = true
-			case "/channels/other-forum-thread":
-				touchedOther = true
-			}
-		}
-	}
-	if !deletedOldActive || !deletedOldArch || touchedOther {
-		t.Fatalf("EmptyForum mismatch: oldActive=%v oldArch=%v touchedOther=%v", deletedOldActive, deletedOldArch, touchedOther)
-	}
-
-	// 10. EmptyForum fails fast with a clear Manage Threads error when Discord returns 403!
-	md.mu.Lock()
-	md.forbidDelete = true
-	md.mu.Unlock()
-	errCode, errLoc, _ := c.post("/w/o/r2/settings/discord/merge-sync", url.Values{
-		"csrf":  {c.csrf()},
-		"empty": {"1"},
-	})
-	if errCode != http.StatusSeeOther || !strings.Contains(errLoc, "discord_error=") || !strings.Contains(errLoc, "Manage+Threads") {
-		t.Fatalf("expected 403 EmptyForum fail-fast error redirect, got status=%d loc=%q", errCode, errLoc)
-	}
-
-	// 11. POST /merge-ready/refresh detects externally merged PR #30 in ~1 ListPulls call,
-	// marks it closed in SQLite, removes its Discord post, and hides it from /merge-ready immediately!
-	md.mu.Lock()
-	md.forbidDelete = false
-	md.mu.Unlock()
-	gh.mu.Lock()
-	gh.listed = []github.Listed{
-		{Number: 30, Kind: workflow.PR, Open: false, Merged: true, HeadSHA: "3030303030303030303030303030303030303030"},
-	}
-	gh.mu.Unlock()
-	refCode, refLoc, _ := c.post("/merge-ready/refresh", url.Values{
-		"csrf": {c.csrf()},
-		"from": {"/merge-ready"},
-	})
-	if refCode != http.StatusSeeOther || !strings.Contains(refLoc, "1+merged") {
-		t.Fatalf("POST /merge-ready/refresh: status=%d loc=%q", refCode, refLoc)
-	}
-	_, afterRefresh := c.get("/merge-ready")
-	if strings.Contains(afterRefresh, "Cross-repo fallback archive PR") {
-		t.Fatalf("merged PR #30 still appeared on /merge-ready after Sync from GitHub")
-	}
-}
-
-func TestMergeReadyDiscordTextChannelFlow(t *testing.T) {
-	md := startMockMergeDiscord(t)
-	e := newEnv(t)
-	gh := &recordingMergeGH{}
-	e.ui.gh = gh
-
-	derek := e.user("derek", true)
-	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub, _, _ := ed25519.GenerateKey(nil)
-	_ = e.st.SetDiscordBot(ws, "good-token", hex.EncodeToString(pub), derek)
-
-	// Select regular #text channel ("t1", type 0) in Settings -> Discord.
-	c := e.signIn("derek")
-	if code, _, _ := c.post("/w/o/r/settings/discord/merge-channel", url.Values{
-		"csrf": {c.csrf()}, "merge_channel": {"t1"}, "merge_role": {""},
-	}); code != http.StatusSeeOther {
-		t.Fatalf("expected 303 saving text merge channel, got %d", code)
-	}
-
-	type prSeed = struct {
-		title, author, association, headSHA, reviewedSHA string
-		draft                                            bool
-		labels                                           []string
-		explore, summary, risk, riskConf, valueProp      string
-		finalModel, lensModel, superModel                string
-	}
-	c41, _, _ := seedPRReview(t, e, ws, 41, prSeed{
-		title:       "Fix rename fallback on mergerfs",
-		author:      "jcartu",
-		association: "CONTRIBUTOR",
-		headSHA:     "4141414141414141414141414141414141414141",
-		reviewedSHA: "4141414141414141414141414141414141414141",
-		labels:      []string{"priority:P2", "bug"},
-		explore:     "**Author:** jcartu (CONTRIBUTOR · 15 merged / 4 closed / 6 open PRs in 180 days, mostly helios and docs · commit authored as foo)\n**Motivation:** Falls back to hard link when RENAME_NOREPLACE fails.\n",
-		summary:     "### Recommendation: Ready To Merge\n\n- **Blockers:** 0 | **Should Fix:** 0 | **Simplify:** 2 | **Nits:** 2\n\nClean fallback.\n",
-		risk:        "low",
-		finalModel:  "gemini-4-neon",
-		superModel:  "gemini-4-neon",
-	})
-
-	// Empty text channel & sync: deletes old messages in t1 and posts card directly to /channels/t1/messages!
-	md.mu.Lock()
-	md.textMessages = []map[string]any{{"id": "old-msg-1"}, {"id": "old-msg-2"}}
-	md.mu.Unlock()
-	code, loc, _ := c.post("/w/o/r/settings/discord/merge-sync", url.Values{
-		"csrf":  {c.csrf()},
-		"empty": {"1"},
-	})
-	if code != http.StatusSeeOther || !strings.Contains(loc, "cleared+2+old+posts") || !strings.Contains(loc, "posted+1+actionable+PRs") {
-		t.Fatalf("text channel empty & sync: status=%d loc=%q", code, loc)
-	}
-	var deletedOld1, deletedOld2, postedTextCard bool
-	for _, r := range md.snapshot() {
-		if r.Method == http.MethodDelete && r.Path == "/channels/t1/messages/old-msg-1" {
-			deletedOld1 = true
-		}
-		if r.Method == http.MethodDelete && r.Path == "/channels/t1/messages/old-msg-2" {
-			deletedOld2 = true
-		}
-		if r.Method == http.MethodPost && r.Path == "/channels/t1/messages" {
-			if strings.Contains(r.Raw, `"flags":32768`) &&
-				strings.Contains(r.Raw, "👤 **jcartu** · Contributor · 15 merged / 4 closed / 6 open PRs in 180 days") &&
-				!strings.Contains(r.Raw, "CONTRIBUTOR ·") &&
-				!strings.Contains(r.Raw, "mostly helios") &&
-				strings.Contains(r.Raw, "Merge on GitHub") {
-				postedTextCard = true
-			}
-		}
-		if r.Method == http.MethodPost && strings.Contains(r.Path, "/threads") {
-			t.Fatalf("text channel must NOT create forum threads: %+v", r)
-		}
-	}
-	if !deletedOld1 || !deletedOld2 || !postedTextCard {
-		t.Fatalf("text channel sync mismatch: del1=%v del2=%v posted=%v reqs=%+v", deletedOld1, deletedOld2, postedTextCard, md.snapshot())
-	}
-
-	// Removing the PR card deletes ONLY /channels/t1/messages/msg-txt-1 — NEVER DELETE /channels/t1!
-	vals, _ := e.st.CaseValues(c41.UUID)
-	if vals["merge_ready:forum_post"] != "t1:msg-txt-1" {
-		t.Fatalf("unexpected saved post pointer: %q", vals["merge_ready:forum_post"])
-	}
-	e.ui.removeMergeForumPost(t.Context(), ws, 41, "t1", "Merged on GitHub")
-	deletedCard := false
-	for _, r := range md.snapshot() {
-		if r.Method == http.MethodDelete && r.Path == "/channels/t1" {
-			t.Fatalf("BUG: removeMergeForumPost must NEVER delete the text channel itself!")
-		}
-		if r.Method == http.MethodDelete && r.Path == "/channels/t1/messages/msg-txt-1" {
-			deletedCard = true
-		}
-	}
-	if !deletedCard {
-		t.Fatalf("expected DELETE /channels/t1/messages/msg-txt-1; reqs=%+v", md.snapshot())
-	}
-
-	// Verify ParseDiscordHandle extracts real handles and ignores placeholders/URLs.
-	cases := []struct{ body, want string }{
-		{"Fixes bug\nDiscord: jcartu\n", "jcartu"},
-		{"- **Discord:** `@Brandonmusic`", "Brandonmusic"},
-		{"Discord handle: Repne Scasb", "Repne Scasb"},
-		{"Discord: N/A", ""},
-		{"Discord: <your handle>", ""},
-		{"Join our Discord: https://discord.gg/abc", ""},
-	}
-	for _, tc := range cases {
-		if got := store.ParseDiscordHandle(tc.body); got != tc.want {
-			t.Errorf("ParseDiscordHandle(%q) = %q, want %q", tc.body, got, tc.want)
-		}
-	}
-	// Save a PR body with "Discord: jcartu_dc" and confirm it renders on the Web Scorecard & Discord card!
-	_ = e.st.SaveItem(ws.ID, store.Item{
-		Number: 41, Kind: "pr", Title: "Fix rename fallback on mergerfs", State: "open",
-		Author: "jcartu", Association: "CONTRIBUTOR", Body: "Fixes mergerfs.\n\nDiscord: jcartu_dc\n",
-		Labels: []string{"priority:P2", "bug"}, Created: time.Now(), Updated: time.Now(),
-	}, nil)
-	_, webHTML := c.get("/merge-ready")
-	if !strings.Contains(webHTML, "Discord: jcartu_dc") {
-		t.Errorf("GET /merge-ready missing parsed Discord handle badge")
-	}
-	it41, err := e.st.MergeReadyPR(ws.ID, 41)
-	if err != nil || it41.AuthorDiscord != "jcartu_dc" {
-		t.Fatalf("expected AuthorDiscord=jcartu_dc, got %q (err=%v)", it41.AuthorDiscord, err)
-	}
-	msg41 := e.ui.mergeReadyDiscordMessage(ws, e.ui.buildMergeCard(ws, *it41, workflow.ModelRef{}, wsTestInfo{}), "")
-	rawMsg41, _ := json.Marshal(msg41)
-	for _, want := range []string{
-		"### [r #41: Fix rename fallback on mergerfs](https://github.com/o/r/pull/41)",
-		"👤 **jcartu** · @jcartu_dc · Contributor",
-	} {
-		if !strings.Contains(string(rawMsg41), want) {
-			t.Fatalf("Discord card missing %q: %s", want, rawMsg41)
-		}
-	}
-	// Verify the ANSI tag row sits right below the top title link (before Ready to Merge).
-	rawStr41 := string(rawMsg41)
-	if !(strings.Index(rawStr41, "### [r #41:") < strings.Index(rawStr41, "```ansi") && strings.Index(rawStr41, "```ansi") < strings.Index(rawStr41, "**Ready to Merge**")) {
-		t.Fatalf("expected ```ansi tag row immediately below top title link: %s", rawStr41)
-	}
-	// When guild member search resolves jcartu_dc -> u-jcartu-99, upsert renders clickable <@u-jcartu-99> pill right after GitHub username!
-	beforeResolve := len(md.snapshot())
-	okBool := true
-	if status, uerr := e.ui.upsertMergeForumPost(t.Context(), ws, *it41, &github.PRGate{Mergeable: &okBool, MergeableState: "clean", CIState: "passed"}, false); uerr != nil || status != "created" {
-		t.Fatalf("upsertMergeForumPost with resolved member: status=%q err=%v", status, uerr)
-	}
-	foundClickableMention := false
-	for _, r := range md.snapshot()[beforeResolve:] {
-		if r.Method == http.MethodPost && r.Path == "/channels/t1/messages" && strings.Contains(r.Raw, `👤 **jcartu** · \u003c@u-jcartu-99\u003e · Contributor`) {
-			foundClickableMention = true
-		}
-	}
-	if !foundClickableMention {
-		t.Fatalf("expected clickable <@u-jcartu-99> mention pill right after GitHub handle in Discord payload; reqs=%+v", md.snapshot()[beforeResolve:])
-	}
-
-	// Verify #text channel strict top-to-bottom sorting: Green (Ready to Merge) -> Yellow (Needs CI) -> Red (Needs Rebase),
-	// AND in-place slot reordering when statuses change (0 deletes, 0 new messages).
-	e.ui.removeMergeForumPost(t.Context(), ws, 41, "t1", "reset")
-	c50, _, _ := seedPRReview(t, e, ws, 50, prSeed{
-		title:       "Conflicted PR should sit at bottom",
-		author:      "red_dev",
-		association: "CONTRIBUTOR",
-		headSHA:     "5050505050505050505050505050505050505050",
-		reviewedSHA: "5050505050505050505050505050505050505050",
-		labels:      []string{"performance", "documentation", "enhancement"},
-		summary:     "### Recommendation: Ready To Merge\n\nNeeds rebase.\n",
-		risk:        "low",
-		finalModel:  "deepseek-4.1-flash-1017",
-	})
-	c51, _, _ := seedPRReview(t, e, ws, 51, prSeed{
-		title:       "Awaiting CI PR should sit in middle",
-		author:      "yellow_dev",
-		association: "CONTRIBUTOR",
-		headSHA:     "5151515151515151515151515151515151515151",
-		reviewedSHA: "5151515151515151515151515151515151515151",
-		labels:      []string{"area:api", "model:deepseek-v4"},
-		summary:     "### Recommendation: Ready To Merge\n\nAwaiting CI.\n",
-		risk:        "medium",
-		finalModel:  "deepseek-4.1-flash-1017",
-	})
-	// Mark PR #41 dismissed so only #50 (Red), #51 (Yellow), #52 (Green) are active.
-	_ = e.st.SetCaseValue(c41.UUID, "merge_ready:dismissed_sha", "4141414141414141414141414141414141414141", "merge_ready")
-	c52, _, _ := seedPRReview(t, e, ws, 52, prSeed{
-		title:       "Ready PR should sit at very top",
-		author:      "green_dev",
-		association: "MEMBER",
-		headSHA:     "5252525252525252525252525252525252525252",
-		reviewedSHA: "5252525252525252525252525252525252525252",
-		labels:      []string{"bug", "priority:P1"},
-		summary:     "### Recommendation: Ready To Merge\n\nReady now.\n",
-		risk:        "low",
-		finalModel:  "deepseek-4.1-flash-1017",
-	})
-	conflictBool := false
-	cleanBool := true
-	rawAll, _ := e.st.MergeReadyPRs([]int64{ws.ID})
-	gatesMap := map[string]*github.PRGate{
-		fmt.Sprintf("%d:50:5050505050505050505050505050505050505050", ws.ID): {Mergeable: &conflictBool, MergeableState: "dirty", CIState: "awaiting_approval"},
-		fmt.Sprintf("%d:51:5151515151515151515151515151515151515151", ws.ID): {Mergeable: &cleanBool, MergeableState: "clean", CIState: "awaiting_approval", AwaitingApproval: 1},
-		fmt.Sprintf("%d:52:5252525252525252525252525252525252525252", ws.ID): {Mergeable: &cleanBool, MergeableState: "clean", CIState: "passed"},
-	}
-	beforeSort := len(md.snapshot())
-	e.ui.reconcileMergeQueueDiscord(t.Context(), map[int64]*store.Workspace{ws.ID: ws}, rawAll, gatesMap)
-	var postedOrder []string
-	for _, r := range md.snapshot()[beforeSort:] {
-		if r.Method == http.MethodPost && r.Path == "/channels/t1/messages" {
-			switch {
-			case strings.Contains(r.Raw, "#52:"):
-				postedOrder = append(postedOrder, "green-52")
-			case strings.Contains(r.Raw, "#51:"):
-				postedOrder = append(postedOrder, "yellow-51")
-			case strings.Contains(r.Raw, "#50:"):
-				postedOrder = append(postedOrder, "red-50")
-				// Also verify GitHub-matching ANSI colors for performance (green), documentation (blue), enhancement (cyan).
-				for _, wantANSI := range []string{`\u001b[1;32mperformance\u001b[0m`, `\u001b[1;34mdocumentation\u001b[0m`, `\u001b[1;36menhancement\u001b[0m`} {
-					if !strings.Contains(r.Raw, wantANSI) {
-						t.Errorf("PR #50 missing ANSI color %s: %s", wantANSI, r.Raw)
-					}
-				}
-			}
-		}
-	}
-	if strings.Join(postedOrder, ",") != "green-52,yellow-51,red-50" {
-		t.Fatalf("expected top-to-bottom Green -> Yellow -> Red order, got %v", postedOrder)
-	}
-	// Now flip #50 to Green and #52 to Red: existing message slots must be PATCHed in place so #50 takes top slot and #52 takes bottom slot!
-	v50Before, _ := e.st.CaseValues(c50.UUID)
-	v51Before, _ := e.st.CaseValues(c51.UUID)
-	v52Before, _ := e.st.CaseValues(c52.UUID)
-	topSlot := v52Before["merge_ready:forum_post"]
-	midSlot := v51Before["merge_ready:forum_post"]
-	botSlot := v50Before["merge_ready:forum_post"]
-	gatesFlipped := map[string]*github.PRGate{
-		fmt.Sprintf("%d:50:5050505050505050505050505050505050505050", ws.ID): {Mergeable: &cleanBool, MergeableState: "clean", CIState: "passed"},
-		fmt.Sprintf("%d:51:5151515151515151515151515151515151515151", ws.ID): {Mergeable: &cleanBool, MergeableState: "clean", CIState: "awaiting_approval", AwaitingApproval: 1},
-		fmt.Sprintf("%d:52:5252525252525252525252525252525252525252", ws.ID): {Mergeable: &conflictBool, MergeableState: "dirty", CIState: "passed"},
-	}
-	beforeFlip := len(md.snapshot())
-	e.ui.reconcileMergeQueueDiscord(t.Context(), map[int64]*store.Workspace{ws.ID: ws}, rawAll, gatesFlipped)
-	var flipPosts, flipDeletes, flipPatches int
-	for _, r := range md.snapshot()[beforeFlip:] {
-		switch r.Method {
-		case http.MethodPost:
-			if r.Path == "/channels/t1/messages" {
-				flipPosts++
-			}
-		case http.MethodDelete:
-			flipDeletes++
-		case http.MethodPatch:
-			if strings.HasPrefix(r.Path, "/channels/t1/messages/") {
-				flipPatches++
-			}
-		}
-	}
-	if flipPosts != 0 || flipDeletes != 0 || flipPatches != 2 {
-		t.Fatalf("expected 2 in-place PATCHes (0 POST, 0 DELETE) when swapping top & bottom cards, got posts=%d deletes=%d patches=%d", flipPosts, flipDeletes, flipPatches)
-	}
-	v50After, _ := e.st.CaseValues(c50.UUID)
-	v51After, _ := e.st.CaseValues(c51.UUID)
-	v52After, _ := e.st.CaseValues(c52.UUID)
-	if v50After["merge_ready:forum_post"] != topSlot || v51After["merge_ready:forum_post"] != midSlot || v52After["merge_ready:forum_post"] != botSlot {
-		t.Fatalf("expected #50->%s, #51->%s, #52->%s; got #50=%s, #51=%s, #52=%s",
-			topSlot, midSlot, botSlot, v50After["merge_ready:forum_post"], v51After["merge_ready:forum_post"], v52After["merge_ready:forum_post"])
-	}
-
-	// Simulate 5 live bot messages in #t1 (3 real + 2 orphan duplicates out of order) plus 1 pinned bot note:
-	// reconcileMergeQueueDiscord must map slots 0..2 strictly Green -> Yellow -> Red and bulk-delete the 2 orphans!
-	recentTS := time.Now().Add(-10 * time.Minute).Format(time.RFC3339)
-	md.mu.Lock()
-	md.textMessages = []map[string]any{
-		{"id": "9005", "timestamp": recentTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
-		{"id": "9004", "timestamp": recentTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
-		{"id": "9003", "timestamp": recentTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
-		{"id": "9002", "timestamp": recentTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
-		{"id": "9001", "timestamp": recentTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
-		{"id": "9000", "timestamp": recentTS, "pinned": true, "author": map[string]any{"id": "1", "bot": true}}, // pinned: must NEVER be overwritten or deleted
-	}
-	md.mu.Unlock()
-	beforeOrphan := len(md.snapshot())
-	e.ui.reconcileMergeQueueDiscord(t.Context(), map[int64]*store.Workspace{ws.ID: ws}, rawAll, gatesFlipped)
-	v50Orph, _ := e.st.CaseValues(c50.UUID)
-	v51Orph, _ := e.st.CaseValues(c51.UUID)
-	v52Orph, _ := e.st.CaseValues(c52.UUID)
-	if v50Orph["merge_ready:forum_post"] != "t1:9001" || v51Orph["merge_ready:forum_post"] != "t1:9002" || v52Orph["merge_ready:forum_post"] != "t1:9003" {
-		t.Fatalf("expected live slots 9001 (Green #50), 9002 (Yellow #51), 9003 (Red #52); got #50=%s #51=%s #52=%s",
-			v50Orph["merge_ready:forum_post"], v51Orph["merge_ready:forum_post"], v52Orph["merge_ready:forum_post"])
-	}
-	deletedOrphans := false
-	for _, r := range md.snapshot()[beforeOrphan:] {
-		if r.Method == http.MethodPost && r.Path == "/channels/t1/messages/bulk-delete" &&
-			strings.Contains(r.Raw, `"9004"`) && strings.Contains(r.Raw, `"9005"`) && !strings.Contains(r.Raw, `"9000"`) {
-			deletedOrphans = true
-		}
-	}
-	if !deletedOrphans {
-		t.Fatalf("expected bulk-delete of orphan bot messages [9004,9005] (preserving pinned 9000); reqs=%+v", md.snapshot()[beforeOrphan:])
-	}
-}
-
-func TestConflictHerderNudgeAndAutoCloseAndChatPurge(t *testing.T) {
-	md := startMockMergeDiscord(t)
-	e := newEnv(t)
-	gh := &recordingMergeGH{}
-	e.ui.gh = gh
-
-	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
-	e.ui.nowFn = func() time.Time { return now }
-
-	derek := e.user("derek", true)
-	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub, _, _ := ed25519.GenerateKey(nil)
-	_ = e.st.SetDiscordBot(ws, "good-token", hex.EncodeToString(pub), derek)
-
-	// Wire canvas-first PR Conflict (48h nudge -> Post + DiscordDM, 7d after nudge -> ClosePR + DiscordDM)
-	// and canvas-first Merge Queue (channel "t1", 24h chat purge) onto the live PR canvas.
-	raw := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
-	conflictGraph := workflow.Graph{
-		Nodes: []workflow.Node{
-			{ID: "prconfnudge1", Type: workflow.PRConflict, Name: "Rebase Nudge", Settings: raw(workflow.EventSettings{
-				ConflictAfterHours: 48, ConflictMaxPerSweep: 5,
-			})},
-			{ID: "postnudge1", Type: workflow.Post, Name: "Post Rebase Nudge", Settings: raw(workflow.PostSettings{
-				GitHub: true, Trial: false,
-				Message: "Hi @{pr:author} — this PR has merge conflicts. If not rebased within 7 days, Autobot will automatically close it.",
-			})},
-			{ID: "dmnudge1", Type: workflow.DiscordDM, Name: "DM Rebase Nudge", Settings: raw(workflow.DiscordDMSettings{
-				Trial:   false,
-				Message: "Hi! Your PR {repo} #{pr:number} has merge conflicts and will be closed in 7 days unless rebased.",
-			})},
-			{ID: "prconfclose1", Type: workflow.PRConflict, Name: "Auto-Close Stale Conflict", Settings: raw(workflow.EventSettings{
-				ConflictAfterHours: 168, ConflictAfterTag: "prconfnudge1", ConflictMaxPerSweep: 5,
-			})},
-			{ID: "closepr1", Type: workflow.ClosePR, Name: "Close Conflicted PR", Settings: raw(workflow.ClosePRSettings{
-				Trial:   false,
-				Comment: "Hi @{pr:author} — closing this PR automatically after 7 days with unresolved merge conflicts.",
-			})},
-			{ID: "dmclose1", Type: workflow.DiscordDM, Name: "DM Auto-Close", Settings: raw(workflow.DiscordDMSettings{
-				Trial:   false,
-				Message: "Heads up: Autobot just closed {repo} #{pr:number} after 7 days with unresolved merge conflicts.",
-			})},
-			{ID: "mq1", Type: workflow.MergeQueue, Name: "Merge Queue", Settings: raw(workflow.MergeQueueSettings{
-				ReviewReport: "{input.report}", DiscordChannel: "t1", ChatPurgeHours: 24, Trial: false,
-			})},
-		},
-		Links: []workflow.Link{
-			{From: "prconfnudge1", Out: "out", To: "postnudge1", In: "in"},
-			{From: "prconfnudge1", Out: "out", To: "dmnudge1", In: "in"},
-			{From: "prconfclose1", Out: "out", To: "closepr1", In: "in"},
-			{From: "closepr1", Out: "out", To: "dmclose1", In: "in"},
-			{From: "prconfnudge1", Out: "out", To: "mq1", In: "in"},
-		},
-	}
-	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(raw(conflictGraph)), derek); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.st.SetWorkflowLive(ws.ID, workflow.PR, true, derek); err != nil {
-		t.Fatal(err)
-	}
-	waitRunsDone := func() {
-		t.Helper()
-		waitFor(t, "conflict workflow runs to finish", func() bool {
-			runs, _ := e.st.WorkflowRuns(ws.ID, 50)
-			for _, r := range runs {
-				if r.Status == "running" || r.Status == "queued" {
-					return false
-				}
-			}
-			return true
-		})
-	}
-
-	// Record PR #80 (conflicting non-draft), PR #81 (conflicting draft — must be ignored),
-	// and PR #82 (conflicting non-draft that resolves before 7 days).
-	for _, num := range []int{80, 81, 82} {
-		_ = e.st.SaveItem(ws.ID, store.Item{
-			Number: num, Kind: "pr", Title: fmt.Sprintf("PR %d", num), State: "open",
-			Author: "jcartu", Body: "Fix stuff.\nDiscord: jcartu_dc\n", Created: now, Updated: now,
-		}, nil)
-	}
-	gh.mu.Lock()
-	gh.conflicts = []github.OpenPRConflict{
-		{Number: 80, Title: "Stale conflicted PR", Author: "jcartu", Body: "Discord: jcartu_dc", HeadSHA: "sha80a", BaseRef: "main", Mergeable: "CONFLICTING"},
-		{Number: 81, Title: "Draft conflicted PR", Author: "jcartu", Body: "Discord: jcartu_dc", HeadSHA: "sha81a", BaseRef: "main", Draft: true, Mergeable: "CONFLICTING"},
-		{Number: 82, Title: "Will rebase later", Author: "alice", Body: "", HeadSHA: "sha82a", BaseRef: "main", Mergeable: "CONFLICTING"},
-	}
-	gh.mu.Unlock()
-	wsMap := map[int64]*store.Workspace{ws.ID: ws}
-
-	// T+0: first observation records conflict in settings (NOT opening bogus cases!) — zero comments, DMs, or closes!
-	fakeComments = nil
-	e.ui.herdConflictedPRs(t.Context(), wsMap)
-	if len(fakeComments) != 0 || len(gh.closedSnapshot()) != 0 {
-		t.Fatalf("T+0 must not comment or close: comments=%d closed=%v", len(fakeComments), gh.closedSnapshot())
-	}
-	if _, err := e.st.CaseByNumber(ws.ID, 80); err == nil {
-		t.Fatal("T+0 conflict scan must NOT open a bogus case file on unreviewed PR #80")
-	}
-
-	// T+25h: still under 48h — zero comments, zero DMs!
-	now = now.Add(25 * time.Hour)
-	e.ui.herdConflictedPRs(t.Context(), wsMap)
-	if len(fakeComments) != 0 {
-		t.Fatalf("T+25h must not nudge yet: comments=%v", fakeComments)
-	}
-
-	// T+49h (>2 days): canvas PR Conflict block fires for #80 and #82 (skipping draft #81)!
-	now = now.Add(24 * time.Hour)
-	beforeNudge := len(md.snapshot())
-	e.ui.herdConflictedPRs(t.Context(), wsMap)
-	waitRunsDone()
-	if len(fakeComments) != 2 {
-		t.Fatalf("expected 2 GitHub rebase nudges (#80 & #82, skipping draft #81), got %d: %+v", len(fakeComments), fakeComments)
-	}
-	if !strings.Contains(fakeComments[0], "7 days") || !strings.Contains(fakeComments[0], "automatically close") {
-		t.Fatalf("nudge comment missing 7-day auto-close warning: %s", fakeComments[0])
-	}
-	dmSent := false
-	for _, r := range md.snapshot()[beforeNudge:] {
-		if r.Method == http.MethodPost && r.Path == "/channels/dm-u-jcartu-99/messages" && strings.Contains(r.Raw, "o/r #80") && strings.Contains(r.Raw, "7 days") {
-			dmSent = true
-		}
-	}
-	if !dmSent {
-		t.Fatalf("expected Discord DM to u-jcartu-99 for PR #80; reqs=%+v", md.snapshot()[beforeNudge:])
-	}
-
-	// Author fixes conflicts on #82 (becomes MERGEABLE); #80 stays conflicted.
-	// T+5d after nudge: still <7 days -> zero double-pings and zero closes!
-	gh.mu.Lock()
-	gh.conflicts[2].Mergeable = "MERGEABLE"
-	gh.mu.Unlock()
-	fakeComments = nil
-	now = now.Add(5 * 24 * time.Hour)
-	e.ui.herdConflictedPRs(t.Context(), wsMap)
-	waitRunsDone()
-	if len(fakeComments) != 0 || len(gh.closedSnapshot()) != 0 {
-		t.Fatalf("T+5d after nudge must not double-ping or close early: comments=%d closed=%v", len(fakeComments), gh.closedSnapshot())
-	}
-	// Verify #82 was pruned from conflict_watch when it became MERGEABLE.
-	if w := e.ui.loadConflictWatch(ws.ID); w[82].SHA != "" {
-		t.Fatalf("expected #82 cleared from conflict_watch on MERGEABLE, got %+v", w[82])
-	}
-
-	// T+7d+1h after nudge: canvas PR Conflict (168h after prconfnudge1) fires ClosePR + DiscordDM on #80!
-	now = now.Add(2*24*time.Hour + time.Hour)
-	beforeClose := len(md.snapshot())
-	e.ui.herdConflictedPRs(t.Context(), wsMap)
-	waitRunsDone()
-	if closed := gh.closedSnapshot(); len(closed) != 1 || closed[0] != 80 {
-		t.Fatalf("expected PR #80 auto-closed after 7 days, got %v", closed)
-	}
-	if len(fakeComments) != 1 || !strings.Contains(fakeComments[0], "closing this PR automatically") {
-		t.Fatalf("expected closing comment on PR #80, got %+v", fakeComments)
-	}
-	closeDM := false
-	for _, r := range md.snapshot()[beforeClose:] {
-		if r.Method == http.MethodPost && r.Path == "/channels/dm-u-jcartu-99/messages" && strings.Contains(r.Raw, "just closed") {
-			closeDM = true
-		}
-	}
-	if !closeDM {
-		t.Fatalf("expected auto-close Discord DM to u-jcartu-99; reqs=%+v", md.snapshot()[beforeClose:])
-	}
-
-	// Verify 24-hour non-bot chat purge in #autobot:
-	// - deletes old non-pinned human message (>24h)
-	// - preserves recent human message (<24h)
-	// - preserves old pinned human message (>24h, pinned=true)
-	// - preserves old bot card (>24h, author.bot=true)
-	md.mu.Lock()
-	md.textMessages = []map[string]any{
-		{"id": "h-old", "timestamp": now.Add(-25 * time.Hour).Format(time.RFC3339), "pinned": false, "author": map[string]any{"bot": false}},
-		{"id": "h-new", "timestamp": now.Add(-2 * time.Hour).Format(time.RFC3339), "pinned": false, "author": map[string]any{"bot": false}},
-		{"id": "h-pin", "timestamp": now.Add(-48 * time.Hour).Format(time.RFC3339), "pinned": true, "author": map[string]any{"bot": false}},
-		{"id": "b-old", "timestamp": now.Add(-72 * time.Hour).Format(time.RFC3339), "pinned": false, "author": map[string]any{"bot": true}},
-	}
-	md.mu.Unlock()
-	b, _ := e.ui.bot(ws)
-	beforePurge := len(md.snapshot())
-	e.ui.maybePurgeMergeChannelChat(t.Context(), "t1", b)
-	var purged []string
-	for _, r := range md.snapshot()[beforePurge:] {
-		if r.Method == http.MethodDelete && strings.HasPrefix(r.Path, "/channels/t1/messages/") {
-			purged = append(purged, strings.TrimPrefix(r.Path, "/channels/t1/messages/"))
-		}
-	}
-	if strings.Join(purged, ",") != "h-old" {
-		t.Fatalf("expected ONLY non-pinned human message >24h (h-old) to be purged, got %v", purged)
-	}
-
-	// Verify immediate "Purge non-bot chat now" (purge_chat=1) deletes BOTH old & recent non-pinned human messages,
-	// while still preserving pinned human messages and bot cards!
-	c := e.signIn("derek")
-	beforeNowPurge := len(md.snapshot())
-	code, loc, _ := c.post("/w/o/r/settings/discord/merge-sync", url.Values{
-		"csrf": {c.csrf()}, "purge_chat": {"1"},
-	})
-	if code != http.StatusSeeOther || !strings.Contains(loc, "Purged+2+non-bot+message") {
-		t.Fatalf("expected 303 purging 2 human messages, got %d %q", code, loc)
-	}
-	bulkPurged := false
-	for _, r := range md.snapshot()[beforeNowPurge:] {
-		if r.Method == http.MethodPost && r.Path == "/channels/t1/messages/bulk-delete" &&
-			strings.Contains(r.Raw, `"h-old"`) && strings.Contains(r.Raw, `"h-new"`) &&
-			!strings.Contains(r.Raw, `"h-pin"`) && !strings.Contains(r.Raw, `"b-old"`) {
-			bulkPurged = true
-		}
-	}
-	if !bulkPurged {
-		t.Fatalf("expected immediate purge to use single bulk-delete for [h-old,h-new] (preserving h-pin and b-old); reqs=%+v", md.snapshot()[beforeNowPurge:])
-	}
-
-	// Verify startSuperReviewForPR locates older "code review summary" runs that predated PRSuperReview (e.g. PR #461 run #26).
-	oldG := workflow.Graph{
-		Defaults: workflow.ModelDefaults{Super: workflow.ModelRef{Provider: 1, Model: "gemini-4-neon"}},
-		Nodes: []workflow.Node{
-			{ID: "ev1", Type: "pr_opened", Name: "PR opened"},
-			{ID: "sum1", Type: workflow.Agent, Name: "code review summary"},
-			{ID: "post1", Type: workflow.Post, Name: "Post 2"},
-		},
-		Links: []workflow.Link{{From: "ev1", Out: "out", To: "sum1"}, {From: "sum1", Out: "out", To: "post1"}},
-	}
-	rawOldG, _ := json.Marshal(oldG)
-	_, _ = e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(rawOldG), nil)
-	_ = e.st.SaveItem(ws.ID, store.Item{
-		Number: 83, Kind: "pr", Title: "Legacy graph PR", State: "open", Author: "jcartu", HeadSHA: "sha83a", Created: now, Updated: now,
-	}, nil)
-	c83, _, _ := e.st.OpenCase(ws, 83, "pr", "Legacy graph PR", "")
-	_ = e.st.SetCaseValue(c83.UUID, "review.summary", "### Recommendation: Ready To Merge\n\nLooks good.", "sum1")
-	oldRunID, _ := e.st.StartWorkflowRun(store.WorkflowRun{
-		WorkspaceID: ws.ID, Kind: workflow.PR, EventNode: "ev1", Item: 83, HeadSHA: "sha83a", Graph: string(rawOldG),
-	}, []string{"ev1", "sum1", "post1"}, nil)
-	arSum, _, _, _ := e.st.StartAgentRun(store.AgentRun{
-		WorkspaceID: ws.ID, Kind: workflow.PR, NodeID: "sum1", NodeName: "code review summary", Item: 83, Model: "deepseek-4.1-flash-1017",
-	}, nil)
-	_ = e.st.SaveAgentRun(arSum, "met", "### Recommendation: Ready To Merge", 0)
-	_ = e.st.SetWorkflowStep(oldRunID, store.WorkflowStep{NodeID: "ev1", Status: "done"})
-	_ = e.st.SetWorkflowStep(oldRunID, store.WorkflowStep{NodeID: "sum1", Status: "done", AgentRun: arSum})
-	_ = e.st.SetWorkflowStep(oldRunID, store.WorkflowStep{NodeID: "post1", Status: "done"})
-	_ = e.st.FinishWorkflowRun(oldRunID, "done")
-	if newRunID, serr := e.ui.startSuperReviewForPR(t.Context(), ws, 83, "derek", "Check bounds"); serr != nil || newRunID == 0 {
-		t.Fatalf("startSuperReviewForPR on legacy 'code review summary' graph failed: runID=%d err=%v", newRunID, serr)
-	}
-}
-
-// TestMergeQueueCrossRepoOrderingAndOldEditBulkReplace verifies that when multiple workspaces share
-// one #text channel and a new Green PR shifts 3+ >1h-old cards down, syncMergeTextChannelOrdered
-// leaves unchanged top cards alone, bulk-deletes the shifted old tail, and reposts strictly
-// Green (all repos) -> Yellow -> Red without stalling on Discord's >1h edit 429 rate limit.
-func TestMergeQueueCrossRepoOrderingAndOldEditBulkReplace(t *testing.T) {
-	md := startMockMergeDiscord(t)
-	e := newEnv(t)
-	gh := &recordingMergeGH{gates: map[int]*github.PRGate{}}
 	e.ui.gh = gh
 
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	e.ui.nowFn = func() time.Time { return now }
 
 	derek := e.user("derek", true)
-	ws1, err := e.st.CreateWorkspace("o/repo-a", derek, "flare-autobot", "tok-good")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ws2, err := e.st.CreateWorkspace("o/repo-b", derek, "flare-autobot", "tok-good")
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
 	if err != nil {
 		t.Fatal(err)
 	}
 	pub, _, _ := ed25519.GenerateKey(nil)
-	_ = e.st.SetDiscordBot(ws1, "good-token", hex.EncodeToString(pub), derek)
-	_ = e.st.SetDiscordBot(ws2, "good-token", hex.EncodeToString(pub), derek)
-	_ = e.st.SetDiscordMergeChannel(ws1, "t1", "autobot", "", derek)
-	_ = e.st.SetDiscordMergeChannel(ws2, "t1", "autobot", "", derek)
-
-	seed := func(ws *store.Workspace, num int, sha string) *store.Case {
-		c, _, _ := seedPRReview(t, e, ws, num, struct {
-			title, author, association, headSHA, reviewedSHA string
-			draft                                            bool
-			labels                                           []string
-			explore, summary, risk, riskConf, valueProp      string
-			finalModel, lensModel, superModel                string
-		}{
-			title: fmt.Sprintf("PR %d", num), author: "alice", association: "MEMBER",
-			headSHA: sha, reviewedSHA: sha,
-			summary:    "### Recommendation: Ready To Merge\n\n- **Blockers:** 0 · **Should fix:** 0\n\nLooks good.",
-			risk:       "Low",
-			finalModel: "deepseek-4.1-flash-1017",
-		})
-		return c
-	}
-
-	okTrue, okFalse := true, false
-	cA1 := seed(ws1, 10, "shaA10") // Green
-	cA2 := seed(ws1, 11, "shaA11") // Yellow
-	cA3 := seed(ws1, 12, "shaA12") // Red
-	cA4 := seed(ws1, 13, "shaA13") // Red
-	cB1 := seed(ws2, 20, "shaB20") // New Green from repo-b!
-
-	gatesByKey := map[string]*github.PRGate{
-		fmt.Sprintf("%d:10:shaA10", ws1.ID): {Mergeable: &okTrue, MergeableState: "clean", CIState: "passed"},
-		fmt.Sprintf("%d:11:shaA11", ws1.ID): {Mergeable: &okTrue, MergeableState: "clean", CIState: "awaiting_approval", AwaitingApproval: 1},
-		fmt.Sprintf("%d:12:shaA12", ws1.ID): {Mergeable: &okFalse, MergeableState: "dirty", CIState: "passed"},
-		fmt.Sprintf("%d:13:shaA13", ws1.ID): {Mergeable: &okFalse, MergeableState: "dirty", CIState: "passed"},
-		fmt.Sprintf("%d:20:shaB20", ws2.ID): {Mergeable: &okTrue, MergeableState: "clean", CIState: "passed"},
-	}
-
-	// Simulate 4 existing >2h-old bot messages in #autobot for ws1 (#10 Green, #11 Yellow, #12 Red, #13 Red).
-	oldTS := now.Add(-3 * time.Hour).Format(time.RFC3339)
-	md.mu.Lock()
-	md.textMessages = []map[string]any{
-		{"id": "5001", "timestamp": oldTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
-		{"id": "5002", "timestamp": oldTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
-		{"id": "5003", "timestamp": oldTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
-		{"id": "5004", "timestamp": oldTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
-	}
-	md.mu.Unlock()
-
-	// Seed #10 as already matching slot 5001 so prefix matching preserves 5001 untouched.
-	rawItems, err := e.st.MergeReadyPRs([]int64{ws1.ID, ws2.ID})
-	if err != nil {
+	if err := e.st.SetDiscordBot(ws, "good-token", hex.EncodeToString(pub), derek); err != nil {
 		t.Fatal(err)
 	}
-	b, _ := e.ui.bot(ws1)
-	wsByID := map[int64]*store.Workspace{ws1.ID: ws1, ws2.ID: ws2}
-	for _, it := range rawItems {
-		if it.WorkspaceID == ws1.ID && it.Number == 10 {
-			_ = e.st.EnrichMergeReadyItem(&it)
-			gate := gatesByKey[fmt.Sprintf("%d:10:shaA10", ws1.ID)]
-			ghBlocked, awaitingCI, ciFailed, hasConflict, ciURL, ghPills := evaluatePRGate(gate, fmt.Sprintf("https://github.com/%s/pull/%d", ws1.Name, it.Number))
-			card := e.ui.buildMergeCard(ws1, it, workflow.ModelRef{}, wsTestInfo{})
-			card.GitHubBlocked, card.CIAwaitingApproval, card.CIFailed, card.HasConflicts, card.CIURL, card.GitHubGatePills = ghBlocked, awaitingCI, ciFailed, hasConflict, ciURL, ghPills
-			modeTag, _ := discordMergeModeTag(hasConflict, awaitingCI, ciFailed, gate)
-			dk := discordMergeDedupeKey(card, modeTag)
-			_ = e.st.SetCaseValue(cA1.UUID, "merge_ready:forum_post", "t1:5001", "merge_ready")
-			_ = e.st.SetCaseValue(cA1.UUID, "merge_ready:notified", dk, "merge_ready")
-		}
+
+	raw := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+	g := workflow.Graph{
+		Nodes: []workflow.Node{
+			{ID: "cf1", Type: workflow.PRConflict, Name: "Conflict Nudge", Settings: raw(workflow.EventSettings{
+				ConflictAfterHours: 0, ConflictMaxPerSweep: 5,
+			})},
+			{ID: "dc1", Type: workflow.Post, Name: "Ping in #autobot", Settings: raw(workflow.PostSettings{
+				Trial: false, Discord: true, DiscordChannel: "ch-autobot",
+				Message: "{pr:author_discord} PR #{pr:number} has merge conflicts — please rebase!",
+			})},
+		},
+		Links: []workflow.Link{{From: "cf1", Out: "out", To: "dc1", In: "in"}},
+	}
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(raw(g)), derek); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetWorkflowLive(ws.ID, workflow.PR, true, derek); err != nil {
+		t.Fatal(err)
+	}
+	_ = e.st.SaveItem(ws.ID, store.Item{
+		Number: 55, Kind: "pr", Title: "Refactor KV cache", State: "open", Author: "jcartu",
+		Body: "Fixes cache layout.\nDiscord: jcartu_dc", HeadSHA: "dddd111122223333444455556666777788889999",
+		Created: now, Updated: now,
+	}, nil)
+	gh.conflicts = []github.OpenPRConflict{
+		{Number: 55, Title: "Refactor KV cache", Author: "jcartu", HeadSHA: "dddd111122223333444455556666777788889999", Mergeable: "CONFLICTING"},
 	}
 
-	before := len(md.snapshot())
-	res := e.ui.syncMergeTextChannelOrdered(t.Context(), "t1", b, wsByID, rawItems, gatesByKey, 0, 0)
-	if res.Errors != 0 {
-		t.Fatalf("expected 0 errors during old-tail bulk replace, got %+v", res)
-	}
+	e.ui.scanCanvasPRConflicts(t.Context(), ws)
+	waitFor(t, "discord channel ping sent", func() bool {
+		for _, r := range md.snapshot() {
+			if r.Method == http.MethodPost && r.Path == "/channels/ch-autobot/messages" {
+				return true
+			}
+		}
+		return false
+	})
 
-	// Verify 5002..5004 were bulk-deleted in 1 call (preserving 5001), zero PATCHes were sent,
-	// and cards landed in strict order: Green (#10 @5001, #20 @first new) -> Yellow (#11) -> Red (#12, #13).
-	bulkReplaced := false
-	patchCount := 0
-	for _, r := range md.snapshot()[before:] {
-		if r.Method == http.MethodPatch {
-			patchCount++
+	var found bool
+	for _, r := range md.snapshot() {
+		if r.Method == http.MethodPost && r.Path == "/channels/ch-autobot/messages" {
+			found = true
+			content, _ := r.Body["content"].(string)
+			if !strings.Contains(content, "<@u-jcartu-99>") {
+				t.Fatalf("expected resolved <@u-jcartu-99> mention in Discord message content, got %q", content)
+			}
+			if !strings.Contains(r.Raw, `"parse":["users"]`) {
+				t.Fatalf("expected allowed_mentions users parse in Discord channel ping, got %s", r.Raw)
+			}
 		}
-		if r.Method == http.MethodPost && r.Path == "/channels/t1/messages/bulk-delete" &&
-			!strings.Contains(r.Raw, `"5001"`) && strings.Contains(r.Raw, `"5002"`) && strings.Contains(r.Raw, `"5003"`) && strings.Contains(r.Raw, `"5004"`) {
-			bulkReplaced = true
-		}
 	}
-	if !bulkReplaced || patchCount != 0 {
-		t.Fatalf("expected bulk-delete of shifted old tail [5002,5003,5004] with 0 PATCHes; bulk=%v patches=%d reqs=%+v", bulkReplaced, patchCount, md.snapshot()[before:])
+	if !found {
+		t.Fatalf("expected POST /channels/ch-autobot/messages, reqs=%+v", md.snapshot())
 	}
-	slotOf := func(c *store.Case) string {
-		v, _ := e.st.CaseValues(c.UUID)
-		_, id, _ := strings.Cut(v["merge_ready:forum_post"], ":")
-		return id
-	}
-	sA1, sB1, sA2, sA3, sA4 := slotOf(cA1), slotOf(cB1), slotOf(cA2), slotOf(cA3), slotOf(cA4)
-	if sA1 != "5001" {
-		t.Fatalf("unchanged top Green slot 5001 should be preserved; got %s", sA1)
-	}
-	if compareDiscordMsgID(sB1, sA2) >= 0 || compareDiscordMsgID(sA2, sA3) >= 0 || compareDiscordMsgID(sA3, sA4) >= 0 {
-		t.Fatalf("expected strict Green->Yellow->Red cross-repo order (ws2#20 < ws1#11 < ws1#12 < ws1#13), got B1=%s A2=%s A3=%s A4=%s", sB1, sA2, sA3, sA4)
+	if _, err := e.st.CaseByNumber(ws.ID, 55); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("herding Discord ping must NOT auto-open a case file, got err=%v", err)
 	}
 }
 
@@ -2037,11 +824,11 @@ func TestPRConflictLeavesHeadSHAEmptyNoCaseAndRespectsCommentOptOut(t *testing.T
 			{ID: "cf1", Type: workflow.PRConflict, Name: "Conflict Nudge", Settings: raw(workflow.EventSettings{
 				ConflictAfterHours: 0, ConflictMaxPerSweep: 5,
 			})},
-			{ID: "dm1", Type: workflow.DiscordDM, Name: "DM Author", Settings: raw(workflow.DiscordDMSettings{
-				Trial: true, Message: "Please rebase {pr}",
+			{ID: "dc1", Type: workflow.Post, Name: "Ping Author in Discord", Settings: raw(workflow.PostSettings{
+				Trial: true, Discord: true, DiscordChannel: "ch-autobot", Message: "{pr:author_discord} please rebase {pr}",
 			})},
 		},
-		Links: []workflow.Link{{From: "cf1", Out: "out", To: "dm1", In: "in"}},
+		Links: []workflow.Link{{From: "cf1", Out: "out", To: "dc1", In: "in"}},
 	}
 	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(raw(g)), derek); err != nil {
 		t.Fatal(err)
@@ -2134,7 +921,7 @@ func TestMergeReadyAskFrontierFollowUpCanvasFlow(t *testing.T) {
 		Nodes: []workflow.Node{
 			{ID: "ev1", Type: "pr_ready", Name: "PR First Ready"},
 			{ID: "mqmain", Type: workflow.MergeQueue, Name: "Merge Queue", Settings: raw(workflow.MergeQueueSettings{
-				ReviewReport: "{input.report}", DiscordChannel: "chan-main", ChatPurgeHours: 24, Trial: false,
+				ReviewReport: "{input.report}", Trial: false,
 			})},
 			{ID: "fu1", Type: workflow.PRFollowUp, Name: "PR Follow-up"},
 			{ID: "ce1", Type: workflow.CaseEntry, Name: "Investigate", Settings: raw(workflow.CaseEntrySettings{
@@ -2155,11 +942,6 @@ func TestMergeReadyAskFrontierFollowUpCanvasFlow(t *testing.T) {
 	}
 	if err := e.st.SetWorkflowLive(ws.ID, workflow.PR, true, derek); err != nil {
 		t.Fatal(err)
-	}
-
-	// 1. Follow-up-only MergeQueue must NOT hijack mergeQueueConfig's Discord channel.
-	if ch, _, _, fromCanvas := e.ui.mergeQueueConfig(ws.ID); !fromCanvas || ch != "chan-main" {
-		t.Fatalf("mergeQueueConfig: ch=%q fromCanvas=%v, want chan-main, true", ch, fromCanvas)
 	}
 
 	// Seed PR #95 already reviewed by gemini-4-neon (AlreadySuper=true).
@@ -2499,15 +1281,49 @@ func TestTestingCanvasEndToEndAndFailedTestDemotesReady(t *testing.T) {
 		}
 	}
 
-	// 4. Subsequent PASSING test report restores #810 to Ready to merge and switches CTA to "Re-run Testing".
-	if err := e.st.SetPRQueueTestReport(ws.ID, 810, c810.UUID, sha1, "## Hardware Test Results\n**Verdict:** PASS — zero leaks observed."); err != nil {
+	// 4. Subsequent PASSING test report with Post-Test Risk: Low restores #810 to Ready to merge,
+	// renders Pre-Test Risk -> Post-Test Risk, and switches CTA to "Re-run Testing".
+	if err := e.st.SetPRQueueTestReport(ws.ID, 810, c810.UUID, sha1, "## Hardware Test Results\n**Verdict:** PASS (12 passed, 0 failed)\n**Post-Test Risk:** Low\n\nZero leaks observed."); err != nil {
 		t.Fatal(err)
 	}
 	_, readyAfterPass := c.get("/w/o/r/merge-ready?show=ready")
-	for _, want := range []string{"selene: zero-copy kv page reuse", "Passed", "Re-run Testing"} {
+	for _, want := range []string{"selene: zero-copy kv page reuse", "Passed", "Pre-Test Risk: Medium", "Post-Test Risk: Low", "Re-run Testing"} {
 		if !strings.Contains(readyAfterPass, want) {
 			t.Fatalf("show=ready missing %q after passing test", want)
 		}
+	}
+
+	// 4b. Verify adversarial parser & verdict invariants directly:
+	for _, tc := range []struct {
+		report, want string
+	}{
+		{"**Pass/Fail:** PASS", "passed"},
+		{"**Result:** 12 passed, 0 failed — no regressions", "passed"},
+		{"**Result:** PASS\n**Overall verdict:** FAIL — leak on TP4", "failed"},
+		{"## Verdict\nFAIL — kernel crash", "failed"},
+		{"**Status:** Inconclusive (missing weights)", ""},
+		{"**Verdict:** NOT PASSED", "failed"},
+	} {
+		if got := store.ParseTestReportOutcome(tc.report); got != tc.want {
+			t.Fatalf("ParseTestReportOutcome(%q) = %q, want %q", tc.report, got, tc.want)
+		}
+	}
+	if v, _ := parseReviewVerdict("### Verdict: Not ready to merge — changes requested"); v != "changes_requested" {
+		t.Fatalf("parseReviewVerdict negated ready = %q, want changes_requested", v)
+	}
+	if err := workflow.EventFromForm(workflow.TestRequested, func(string) string { return "" }, nil).Check(workflow.TestRequested); err != nil {
+		t.Fatalf("TestRequested EventFromForm.Check failed: %v", err)
+	}
+	if err := workflow.EventFromForm(workflow.TestRecommended, func(string) string { return "" }, nil).Check(workflow.TestRecommended); err != nil {
+		t.Fatalf("TestRecommended EventFromForm.Check failed: %v", err)
+	}
+	// Verify stale Merge button is refused after a same-commit test failure!
+	_ = e.st.SetPRQueueTestReport(ws.ID, 810, c810.UUID, sha1, "**Verdict:** FAIL — broken")
+	mcode, mloc, _ := c.post("/w/o/r/merge-ready/810/merge", url.Values{
+		"csrf": {c.csrf()}, "sha": {sha1}, "method": {"squash"}, "from": {"/w/o/r/merge-ready"},
+	})
+	if mcode != http.StatusSeeOther || !strings.Contains(mloc, "error=Cannot+merge") {
+		t.Fatalf("stale Merge button must refuse merging PR with failed test: code=%d loc=%q", mcode, mloc)
 	}
 
 	// 5. New commit sha2 + re-review atomically clears prior commit's test recommendation & report.

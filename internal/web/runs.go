@@ -229,7 +229,7 @@ var groupRank = map[string]int{"running": 0, "waiting": 1, "queued": 2, "done": 
 func filterRuns(rows []runRow, q, show string, hideClosed bool) []runRow {
 	words := strings.Fields(strings.ToLower(strings.TrimPrefix(q, "#")))
 	return slices.DeleteFunc(rows, func(r runRow) bool {
-		if hideClosed && r.Kind == "pull request" && r.ItemClosed {
+		if hideClosed && (r.Kind == "pull request" || r.Kind == "testing") && r.ItemClosed {
 			return true
 		}
 		g := runGroup(r)

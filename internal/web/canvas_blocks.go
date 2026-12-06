@@ -267,6 +267,21 @@ func (s *Server) startTestingWorkflow(ctx context.Context, ws *store.Workspace, 
 		return 0, err
 	}
 	s.refreshIndexedItem(ctx, ws, it)
+	headSHA := ""
+	if it.pr != nil {
+		headSHA = it.pr.HeadSHA
+	}
+	// Deduplicate concurrent Testing runs for the same PR & commit (e.g. double-click or concurrent
+	// TestRecommended + manual click) so scarce GPU hardware isn't burned twice.
+	if activeRuns, aerr := s.st.ActiveItemRuns(ws.ID, workflow.Testing, number); aerr == nil {
+		for _, ar := range activeRuns {
+			if existing, rerr := s.st.WorkflowRun(ar.ID); rerr == nil && existing != nil {
+				if existing.HeadSHA == "" || headSHA == "" || strings.EqualFold(existing.HeadSHA, headSHA) {
+					return existing.ID, nil
+				}
+			}
+		}
+	}
 	rs := &runState{ws: ws, g: g, it: it, builtIn: it.values(ws), tags: map[string]string{}, by: by}
 	rs.builtIn["repo:opt_out"] = s.optOut(ws)
 	rs.builtIn["run:question"] = note
@@ -275,10 +290,12 @@ func (s *Server) startTestingWorkflow(ctx context.Context, ws *store.Workspace, 
 		if rs.tags, err = s.st.CaseValues(c.UUID); err != nil {
 			return 0, err
 		}
-		restoreRunPatch(rs)
+		// Never restore leftover run:patch from prior sandboxes onto a Testing run.
 	}
-	if qs, qerr := s.st.GetPRQueueState(ws.ID, number); qerr == nil && qs != nil && strings.TrimSpace(qs.TestRecommendation) != "" {
-		rs.builtIn["test:recommendation"] = strings.TrimSpace(qs.TestRecommendation)
+	if qs, qerr := s.st.GetPRQueueState(ws.ID, number); qerr == nil && qs != nil {
+		if strings.TrimSpace(qs.TestRecommendation) != "" && shaMatches(headSHA, qs.TestRecommendationSHA) {
+			rs.builtIn["test:recommendation"] = strings.TrimSpace(qs.TestRecommendation)
+		}
 	} else if rec := strings.TrimSpace(rs.tags["merge_queue:test_recommendation"]); rec != "" {
 		rs.builtIn["test:recommendation"] = rec
 	} else if rec := strings.TrimSpace(rs.tags["pre_test_report.report"]); rec != "" {
@@ -294,10 +311,6 @@ func (s *Server) startTestingWorkflow(ctx context.Context, ws *store.Workspace, 
 		ids = append(ids, n.ID)
 	}
 	trigBytes, _ := json.Marshal(followUpTrigger{Question: note, RequestedBy: requestedBy})
-	headSHA := ""
-	if it.pr != nil {
-		headSHA = it.pr.HeadSHA
-	}
 	runNote := "Testing recommended by PR review"
 	if ev.Type == workflow.TestRequested {
 		runNote = fmt.Sprintf("Sent to Testing by %s", requestedBy)
@@ -334,58 +347,6 @@ func (s *Server) startTestingWorkflow(ctx context.Context, ws *store.Workspace, 
 	rs.run = run
 	s.launch(rs)
 	return id, nil
-}
-
-// graphHasLinkedMergeQueue reports whether g contains at least one main review MergeQueue node
-// (ReviewReport != "") with an incoming link.
-func graphHasLinkedMergeQueue(g workflow.Graph) bool {
-	hasIncoming := map[string]bool{}
-	for _, l := range g.Links {
-		hasIncoming[l.To] = true
-	}
-	for _, n := range g.Nodes {
-		if n.Type != workflow.MergeQueue || !hasIncoming[n.ID] {
-			continue
-		}
-		if mq, err := workflow.SettingsOf(n, workflow.DefaultMergeQueue()); err == nil && strings.TrimSpace(mq.ReviewReport) != "" {
-			return true
-		}
-	}
-	return false
-}
-
-// mergeQueueConfig returns the active Discord merge-queue channel, maintainer role ID, and non-bot
-// chat purge window (hours; 0 = disabled) for wsID. It reads the workspace's PR canvas linked
-// review MergeQueue block first (canvas-first), ignoring follow-up-only MergeQueue blocks and
-// falling back to legacy Workspace Settings only when no linked review MergeQueue block exists.
-func (s *Server) mergeQueueConfig(wsID int64) (channelID, roleID string, purgeHours int, fromCanvas bool) {
-	if wf, err := s.st.Workflow(wsID, workflow.PR); err == nil && wf != nil && wf.Graph != "" {
-		var g workflow.Graph
-		if json.Unmarshal([]byte(wf.Graph), &g) == nil {
-			hasIncoming := map[string]bool{}
-			for _, l := range g.Links {
-				hasIncoming[l.To] = true
-			}
-			for _, n := range g.Nodes {
-				if n.Type != workflow.MergeQueue || !hasIncoming[n.ID] {
-					continue
-				}
-				mq, err := workflow.SettingsOf(n, workflow.DefaultMergeQueue())
-				if err != nil || strings.TrimSpace(mq.ReviewReport) == "" {
-					continue
-				}
-				if !wf.Live || mq.Trial {
-					return "", strings.TrimSpace(mq.MaintainerRoleID), 0, true
-				}
-				return strings.TrimSpace(mq.DiscordChannel), strings.TrimSpace(mq.MaintainerRoleID), mq.ChatPurgeHours, true
-			}
-		}
-	}
-	ch, _, role := s.st.DiscordMergeChannel(wsID)
-	if ch == "" {
-		return "", role, 0, false
-	}
-	return ch, role, 24, false
 }
 
 // firstCleanModel extracts a single model string from input.model even when a multi-source Junction
@@ -440,7 +401,11 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 	testReport := render(mq.TestReport)
 	modelName := firstCleanModel(values["input.model"])
 	headSHA := strings.TrimSpace(rs.run.HeadSHA)
-	if headSHA == "" && rs.it != nil && rs.it.pr != nil {
+	// For Testing runs (especially queued ones where PR head moved before execution), prefer the
+	// actual commit loaded and tested in rs.it.pr.HeadSHA over the enqueue-time rs.run.HeadSHA.
+	if rs.run.Kind == workflow.Testing && rs.it != nil && rs.it.pr != nil && strings.TrimSpace(rs.it.pr.HeadSHA) != "" {
+		headSHA = strings.TrimSpace(rs.it.pr.HeadSHA)
+	} else if headSHA == "" && rs.it != nil && rs.it.pr != nil {
 		headSHA = strings.TrimSpace(rs.it.pr.HeadSHA)
 	}
 	nowUTC := s.clockNow().UTC()
@@ -523,13 +488,6 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 				return stepOutcome{err: err}
 			}
 			notes = append(notes, "test report updated")
-			if !mq.Trial && !s.facts(ctx, rs.ws).private {
-				if ch, _, _, _ := s.mergeQueueConfig(rs.ws.ID); ch != "" || strings.TrimSpace(mq.DiscordChannel) != "" {
-					nctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-					defer cancel()
-					s.notifyMergeReady(nctx, rs)
-				}
-			}
 		}
 		return stepOutcome{port: "out", output: "Published to Merge Ready (" + strings.Join(notes, ", ") + ")", note: "existing review preserved"}
 	}
@@ -587,61 +545,13 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 		maybeTriggerTestRecommended()
 	}
 	if mq.Trial {
-		return stepOutcome{port: "out", output: "Published to Merge Ready (trial: Discord skipped)", note: "trial mode: web Merge Ready updated, Discord skipped"}
-	}
-	if strings.TrimSpace(mq.DiscordChannel) != "" && !s.facts(ctx, rs.ws).private {
-		nctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-		defer cancel()
-		s.notifyMergeReady(nctx, rs)
-		rs.mergeQueueNotified.Store(true)
-		return stepOutcome{port: "out", output: "Published to Merge Ready + Discord channel " + mq.DiscordChannel, note: "web Merge Ready and Discord channel updated"}
+		return stepOutcome{port: "out", output: "Published to Merge Ready (trial)", note: "trial mode: web Merge Ready preview only"}
 	}
 	return stepOutcome{port: "out", output: "Published to Merge Ready", note: "web Merge Ready updated"}
 }
 
-// discordDMStep sends a Discord direct message to the PR/issue author using their linked Discord
-// handle via the workspace's attached Discord bot.
-func (s *Server) discordDMStep(ctx context.Context, rs *runState, n workflow.Node, dm workflow.DiscordDMSettings, values map[string]string) stepOutcome {
-	if rs.stopped() {
-		return stepOutcome{err: rs.errStopped()}
-	}
-	text := strings.TrimSpace(workflow.Render(dm.Message, values))
-	if text == "" {
-		return stepOutcome{err: errors.New("the DM message came out empty")}
-	}
-	if dm.Trial || rs.run.DryRun {
-		wroteCase := false
-		if rs.run.DryRun {
-			if err := s.writeEntry(rs, n, "**Would send Discord DM to @"+rs.it.author+":**\n\n"+text, true); err != nil {
-				return stepOutcome{err: err}
-			}
-			wroteCase = true
-		} else if _, cerr := s.runCase(rs); cerr == nil {
-			if err := s.writeEntry(rs, n, "**Would send Discord DM to @"+rs.it.author+":**\n\n"+text, true); err != nil {
-				return stepOutcome{err: err}
-			}
-			wroteCase = true
-		}
-		note := "trial run: DM not sent"
-		if rs.run.DryRun {
-			note = "dry run: written to dry case file, DM not sent"
-		} else if wroteCase {
-			note = "trial run: written to case file, DM not sent"
-		}
-		return stepOutcome{port: "out", output: text, note: note}
-	}
-	if s.facts(ctx, rs.ws).private {
-		return stepOutcome{port: "out", output: text, note: "private repository: Discord DM skipped"}
-	}
-	sent := s.sendAuthorDiscordDM(ctx, rs.ws, rs.it.author, "", rs.it.body, text)
-	if !sent {
-		return stepOutcome{port: "out", output: text, note: "author has no linked Discord handle or DMs closed; skipped"}
-	}
-	return stepOutcome{port: "out", output: text, note: "sent Discord DM to @" + rs.it.author}
-}
-
 // closePRStep closes the PR on GitHub (first verifying permission/success), optionally posts a
-// closing comment, marks the item closed in the local index, and removes its Merge Queue card.
+// closing comment, and marks the item closed in the local index.
 func (s *Server) closePRStep(ctx context.Context, rs *runState, n workflow.Node, cp workflow.ClosePRSettings, values map[string]string) stepOutcome {
 	if rs.stopped() {
 		return stepOutcome{err: rs.errStopped()}
@@ -699,7 +609,6 @@ func (s *Server) closePRStep(ctx context.Context, rs *runState, n workflow.Node,
 	}
 	_ = s.st.MarkItemClosed(rs.ws.ID, rs.it.number)
 	_ = s.st.AddEvent(rs.ws.ID, nil, fmt.Sprintf("closed pull request #%d via workflow (%s)", rs.it.number, workflow.DisplayName(n)))
-	s.removeMergeForumPost(ctx, rs.ws, rs.it.number, "", "Closed via workflow ("+workflow.DisplayName(n)+")")
 	return stepOutcome{port: "out", output: note, note: note}
 }
 

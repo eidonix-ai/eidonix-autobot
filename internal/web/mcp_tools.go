@@ -417,14 +417,6 @@ func (s *Server) mcpGetWorkspace(auth *mcpAuth, raw json.RawMessage) (any, error
 			discordInfo["channels"] = chs
 		}
 	}
-	if mqCh, mqRole, mqPurge, mqCanvas := s.mergeQueueConfig(ws.ID); mqCh != "" || mqCanvas {
-		discordInfo["merge_queue"] = map[string]any{
-			"channel_id":         mqCh,
-			"maintainer_role_id": mqRole,
-			"chat_purge_hours":   mqPurge,
-			"from_canvas":        mqCanvas,
-		}
-	}
 
 	return map[string]any{
 		"id":               ws.ID,
@@ -493,11 +485,6 @@ func (s *Server) mcpGetWorkflow(auth *mcpAuth, raw json.RawMessage) (any, error)
 		case workflow.MergeQueue:
 			if mq, err := workflow.SettingsOf(n, workflow.DefaultMergeQueue()); err == nil {
 				t := mq.Trial
-				it.Trial = &t
-			}
-		case workflow.DiscordDM:
-			if dm, err := workflow.SettingsOf(n, workflow.DefaultDiscordDM()); err == nil {
-				t := dm.Trial
 				it.Trial = &t
 			}
 		case workflow.ClosePR:
@@ -1634,10 +1621,6 @@ func defaultSettingsForMCP(typ, kind string) any {
 		cp := workflow.DefaultClosePR()
 		cp.Trial = true
 		return cp
-	case workflow.DiscordDM:
-		dm := workflow.DefaultDiscordDM()
-		dm.Trial = true
-		return dm
 	case workflow.MergeQueue:
 		mq := workflow.DefaultMergeQueue()
 		mq.Trial = true
@@ -1670,10 +1653,6 @@ func checkTrialNotWeakened(before, after workflow.Graph, kind string) error {
 		case workflow.ClosePR:
 			if cp, err := workflow.SettingsOf(n, workflow.DefaultClosePR()); err == nil {
 				return cp.Trial, true
-			}
-		case workflow.DiscordDM:
-			if dm, err := workflow.SettingsOf(n, workflow.DefaultDiscordDM()); err == nil {
-				return dm.Trial, true
 			}
 		case workflow.MergeQueue:
 			if mq, err := workflow.SettingsOf(n, workflow.DefaultMergeQueue()); err == nil {
@@ -1926,7 +1905,7 @@ func (s *Server) execSingleStepTest(ctx context.Context, ws *store.Workspace, ki
 		}
 		return map[string]any{"type": "classify", "item": item, "selected": res.Selected, "remove": res.Remove, "summary": res.Summary, "report": res.Report}, nil
 	case workflow.PostSettings:
-		return map[string]any{"type": "post_preview", "item": item, "where": st.Where(), "trial": st.Trial, "rendered": workflow.Render(st.Message, values)}, nil
+		return map[string]any{"type": "post_preview", "item": item, "where": st.Where(), "discord_channel": st.DiscordChannel, "trial": st.Trial, "rendered": workflow.Render(st.Message, values)}, nil
 	case workflow.CaseEntrySettings:
 		return map[string]any{"type": "case_entry_preview", "item": item, "finalize": st.Finalize, "rendered": workflow.Render(st.Entry, values)}, nil
 	case workflow.ApplyLabelsSettings:
@@ -1940,7 +1919,6 @@ func (s *Server) execSingleStepTest(ctx context.Context, ws *store.Workspace, ki
 			"type":                "merge_queue_preview",
 			"item":                item,
 			"trial":               st.Trial,
-			"discord_channel":     st.DiscordChannel,
 			"review_report":       workflow.Render(st.ReviewReport, values),
 			"review_summary":      workflow.Render(st.ReviewSummary, values),
 			"value_prop":          workflow.Render(st.ValueProp, values),
@@ -1957,13 +1935,6 @@ func (s *Server) execSingleStepTest(ctx context.Context, ws *store.Workspace, ki
 			"trial":   st.Trial,
 			"comment": workflow.Render(st.Comment, values),
 		}, nil
-	case workflow.DiscordDMSettings:
-		return map[string]any{
-			"type":     "discord_dm_preview",
-			"item":     item,
-			"trial":    st.Trial,
-			"rendered": workflow.Render(st.Message, values),
-		}, nil
 	case workflow.OpenPRSettings:
 		return map[string]any{
 			"type":  "open_pr_preview",
@@ -1973,7 +1944,7 @@ func (s *Server) execSingleStepTest(ctx context.Context, ws *store.Workspace, ki
 			"body":  workflow.Render(st.Body, values),
 		}, nil
 	default:
-		return nil, fmt.Errorf("test_step supports decision, classify, post, case_entry, apply_labels, merge_queue, close_pr, discord_dm, and open_pr blocks; use start_dry_run to test Agent or full workflows")
+		return nil, fmt.Errorf("test_step supports decision, classify, post, case_entry, apply_labels, merge_queue, close_pr, and open_pr blocks; use start_dry_run to test Agent or full workflows")
 	}
 }
 

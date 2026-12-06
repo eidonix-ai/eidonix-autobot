@@ -37,18 +37,6 @@ func botInteractionsPath(botID int64) string {
 // discordSettingsFromProbe populates the Settings page's Discord state from the cached parallel probe.
 func (s *Server) discordSettingsFromProbe(r *http.Request, ws *store.Workspace, hasBot bool, key string, probe *wsSettingsProbe, data map[string]any) {
 	data["ForumID"], data["ForumName"] = s.st.DiscordForum(ws.ID)
-	legacyCh, legacyName, legacyRole := s.st.DiscordMergeChannel(ws.ID)
-	data["MergeChannelID"], data["MergeChannelName"], data["MergeRoleID"] = legacyCh, legacyName, legacyRole
-	mqCh, mqRole, mqPurge, fromCanvas := s.mergeQueueConfig(ws.ID)
-	data["MergeFromCanvas"] = fromCanvas
-	data["MergeCanvasChannelID"] = mqCh
-	data["MergeCanvasRoleID"] = mqRole
-	data["MergeCanvasPurgeHours"] = mqPurge
-	if fromCanvas {
-		data["ActiveMergeChannelID"] = mqCh
-	} else {
-		data["ActiveMergeChannelID"] = legacyCh
-	}
 	data["Interactions"] = publicURL(r) + interactionsPath(ws)
 	if sb, err := s.st.WorkspaceDiscordBotRecord(ws.ID); err == nil && sb != nil {
 		data["SharedBot"] = sb
@@ -74,15 +62,6 @@ func (s *Server) discordSettingsFromProbe(r *http.Request, ws *store.Workspace, 
 	if probe.botName != "" {
 		data["BotName"] = probe.botName
 		data["Forums"] = probe.forums
-		data["MergeChannels"] = probe.mergeChannels
-		if fromCanvas && mqCh != "" {
-			for _, ch := range probe.mergeChannels {
-				if ch.ID == mqCh {
-					data["MergeCanvasChannelName"] = "#" + ch.Name + " · " + ch.Server
-					break
-				}
-			}
-		}
 	}
 }
 
@@ -173,59 +152,6 @@ func (s *Server) setForum(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.settingsPage(w, r, http.StatusBadRequest, ws, map[string]any{"DiscordError": "Choose a forum the bot can see."})
-}
-
-// setMergeChannel sets the action-only channel (regular #text channel or Forum channel) where
-// actionable PR cards (Ready to Merge, Pending CI Approval, Needs Rebase) are posted and removed
-// automatically as soon as they are addressed.
-func (s *Server) setMergeChannel(w http.ResponseWriter, r *http.Request) {
-	ws, ok := s.openWorkspace(w, r)
-	if !ok {
-		return
-	}
-	id := strings.TrimSpace(r.PostForm.Get("merge_channel"))
-	roleID := strings.TrimSpace(r.PostForm.Get("merge_role"))
-	if roleID != "" {
-		for _, ch := range roleID {
-			if ch < '0' || ch > '9' {
-				s.settingsPage(w, r, http.StatusBadRequest, ws, map[string]any{"DiscordError": "Maintainer role ID must be a numeric Discord snowflake (or left blank)."})
-				return
-			}
-		}
-	}
-	if id == "" {
-		if err := s.st.SetDiscordMergeChannel(ws, "", "", roleID, me(r)); err != nil {
-			s.fail(w, err)
-			return
-		}
-		http.Redirect(w, r, ws.Path()+"/settings?saved=1#discord", http.StatusSeeOther)
-		return
-	}
-	b, _ := s.bot(ws)
-	if b == nil {
-		http.Error(w, "This workspace has no Discord bot.", http.StatusBadRequest)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	texts, forums, cerr := b.Channels(ctx)
-	if cerr != nil {
-		s.settingsPage(w, r, http.StatusBadGateway, ws, map[string]any{"DiscordError": "Could not ask Discord for its channels: " + cerr.Error() + "."})
-		return
-	}
-	channels := append(texts, forums...)
-	for _, ch := range channels {
-		if ch.ID == id {
-			if err := s.st.SetDiscordMergeChannel(ws, ch.ID, ch.Name, roleID, me(r)); err != nil {
-				s.fail(w, err)
-				return
-			}
-			s.rememberMergeChannelType(ch.ID, ch.Forum)
-			http.Redirect(w, r, ws.Path()+"/settings?saved=1#discord", http.StatusSeeOther)
-			return
-		}
-	}
-	s.settingsPage(w, r, http.StatusBadRequest, ws, map[string]any{"DiscordError": "Choose a text or forum channel the bot can see."})
 }
 
 // interaction is what a workspace's bot sends when someone clicks one of its buttons. Each one is
@@ -327,15 +253,6 @@ func (s *Server) botInteraction(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) dispatchVerifiedInteraction(w http.ResponseWriter, ws *store.Workspace, itype int, customID string, body []byte) {
-	if itype == 5 && (strings.HasPrefix(customID, "rwm:") || strings.HasPrefix(customID, "frm:")) {
-		s.mergeReadyModalSubmit(w, ws, body)
-		return
-	}
-	if strings.HasPrefix(customID, "rw:") || strings.HasPrefix(customID, "fr:") ||
-		strings.HasPrefix(customID, "rb:") || strings.HasPrefix(customID, "mr:") || strings.HasPrefix(customID, "sr:") {
-		s.mergeReadyClick(w, ws, body)
-		return
-	}
 	s.approvalClick(w, ws, body)
 }
 

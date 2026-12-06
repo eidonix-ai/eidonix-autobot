@@ -23,9 +23,12 @@ const (
 type PostSettings struct {
 	Message string `json:"message"` // a template
 	GitHub  bool   `json:"github"`  // a comment on the item
-	// Trial: write what the comment would be into the case file, and post nothing on GitHub.
+	// Trial: write what the comment would be into the case file, and post nothing externally.
 	Trial   bool `json:"trial"`
-	Discord bool `json:"discord"` // a message in the case's forum post
+	Discord bool `json:"discord"` // post to Discord (channel when DiscordChannel is set, else legacy case forum)
+	// DiscordChannel, when set with Discord=true, posts a fire-and-forget message directly into
+	// that Discord text channel (e.g. #autobot for @author herding pings), allowing <@userID> pings.
+	DiscordChannel string `json:"discord_channel,omitempty"`
 	// Summary: replace the forum post's first message (its summary) instead of adding a message.
 	Summary bool `json:"summary"`
 	// Once: post at most once per pull request or issue; later runs skip if this block already posted.
@@ -59,8 +62,15 @@ func (s PostSettings) Check() error {
 
 // PostFromForm reads a Post node's settings from its form.
 func PostFromForm(get func(string) string) PostSettings {
-	return PostSettings{Message: strings.TrimSpace(get("message")), GitHub: get("github") == "on", Trial: get("trial") == "on",
-		Discord: get("discord") == "on", Summary: get("summary") == "on", Once: get("once") == "on"}
+	return PostSettings{
+		Message:        strings.TrimSpace(get("message")),
+		GitHub:         get("github") == "on",
+		Trial:          get("trial") == "on",
+		Discord:        get("discord") == "on",
+		DiscordChannel: strings.TrimSpace(get("discord_channel")),
+		Summary:        get("summary") == "on",
+		Once:           get("once") == "on",
+	}
 }
 
 // PostFromFormFor reads a Post node's settings from its form for a workflow of kind.
@@ -93,9 +103,14 @@ func (s PostSettings) Where() string {
 		}
 	}
 	if s.Discord {
-		if s.Summary {
+		switch {
+		case s.DiscordChannel != "" && s.Trial:
+			parts = append(parts, "Discord channel (trial)")
+		case s.DiscordChannel != "":
+			parts = append(parts, "Discord channel")
+		case s.Summary:
 			parts = append(parts, "Discord (summary)")
-		} else {
+		default:
 			parts = append(parts, "Discord")
 		}
 	}

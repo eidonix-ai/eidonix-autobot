@@ -97,6 +97,9 @@ func scanCase(row scanner) (*Case, error) {
 // none. A new case file starts with one line saying when it was opened and what for, written by
 // Autobot as a finalized contribution. firstLine is that line, without its newline.
 func (s *Store) OpenCase(ws *Workspace, number int, kind, title, firstLine string) (*Case, bool, error) {
+	if kind == "testing" {
+		kind = "pr"
+	}
 	if kind != "pr" && kind != "issue" {
 		return nil, false, fmt.Errorf("case kind %q is not pr or issue", kind)
 	}
@@ -178,6 +181,9 @@ func (s *Store) CaseByLFARun(workspaceID, run int64) (*Case, error) {
 // for the item, flagged as the run's, whose title says so. It is never the item's real case, and the
 // item's real case is never touched. It starts, as OpenCase's does, with one line by Autobot.
 func (s *Store) OpenDryCase(ws *Workspace, run int64, number int, kind, title, firstLine string) (*Case, bool, error) {
+	if kind == "testing" {
+		kind = "pr"
+	}
 	if kind != "pr" && kind != "issue" && kind != "lfa" {
 		return nil, false, fmt.Errorf("case kind %q is not pr, issue or lfa", kind)
 	}
@@ -501,7 +507,7 @@ func CaseHeadline(at time.Time, repo, kind string, number int, title string) str
 		eastern = time.UTC
 	}
 	label, path := "Issue", "issues"
-	if kind == "pr" {
+	if kind == "pr" || kind == "testing" {
 		label, path = "PR", "pull"
 	}
 	return fmt.Sprintf("Opened %s ET for [%s %s #%d](https://github.com/%s/%s/%d): %s",

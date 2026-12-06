@@ -51,6 +51,7 @@ type MergeReadyItem struct {
 	TestEngineerReport    string // canonical test_report (from Testing canvas) else test_engineer.report
 	TestReportSHA         string // head_sha that TestEngineerReport applies to
 	TestOutcome           string // canonical parsed outcome from TestReport ("passed", "failed", or "")
+	PostTestRisk          string // canonical post-test risk ("low", "medium", "medium_high", "high", "do_not_merge", or "")
 	TestRunID             int64  // latest test_runs.id matching this PR's head_sha, if any
 	TestRunState          string // passed, failed, running, queued, error
 	TestRunSummary        string
@@ -64,13 +65,17 @@ type MergeReadyItem struct {
 // MergeReadyPRs (full=false, 320-char review snippets) and EnrichMergeReadyItem (full=true) so
 // batch and single-PR views never diverge on freshness, verdict, or testing state.
 func applyPRQueueState(it *MergeReadyItem, qs PRQueueState, maxDoneRunID int64, countPendingRun, full bool) {
-	if qs.ReviewSummary != "" {
-		it.ReviewSummary = qs.ReviewSummary
-	}
 	if qs.ReviewReport != "" {
 		it.ReviewReport = qs.ReviewReport
+		// Clear any stale legacy post_summary/re_review_summary when canonical pr_queue_state has
+		// an explicit review report with an empty review_summary.
+		it.ReviewSummary = qs.ReviewSummary
+	} else if qs.ReviewSummary != "" {
+		it.ReviewSummary = qs.ReviewSummary
 	}
-	if qs.ReviewedSHA != "" && (qs.RunID > it.LatestRunID || it.ReviewedSHA == "") {
+	if qs.ReviewedSHA != "" {
+		// pr_queue_state.reviewed_sha is authoritative: a later non-publishing done run (e.g. a
+		// branch that never reached Merge Queue) must NEVER certify an older review as fresh.
 		it.ReviewedSHA = qs.ReviewedSHA
 		if qs.RunID > 0 {
 			it.LatestRunID = qs.RunID
@@ -82,15 +87,14 @@ func applyPRQueueState(it *MergeReadyItem, qs PRQueueState, maxDoneRunID int64, 
 			it.ReviewedAt = qs.ReviewedAt
 		}
 	}
-	if qs.TestRecommendation != "" {
-		it.TestRecommendation = qs.TestRecommendation
-		it.TestRecommendationSHA = qs.TestRecommendationSHA
-	}
-	if qs.TestReport != "" {
-		it.TestEngineerReport = qs.TestReport
-		it.TestReportSHA = qs.TestReportSHA
-		it.TestOutcome = qs.TestOutcome
-	}
+	// pr_queue_state is authoritative for testing artifacts whenever a row exists, so clearing
+	// test_recommendation / test_report on a new commit can never be resurrected by stale case_values.
+	it.TestRecommendation = qs.TestRecommendation
+	it.TestRecommendationSHA = qs.TestRecommendationSHA
+	it.TestEngineerReport = qs.TestReport
+	it.TestReportSHA = qs.TestReportSHA
+	it.TestOutcome = qs.TestOutcome
+	it.PostTestRisk = qs.PostTestRisk
 	if !full {
 		return
 	}
@@ -314,7 +318,7 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 	qrows, err := s.db.Query(`SELECT q.workspace_id, q.number, q.reviewed_sha, q.run_id, q.reviewed_at,
 		SUBSTR(q.review_summary, 1, 320), SUBSTR(q.review_report, 1, 320),
 		SUBSTR(q.test_recommendation, 1, 320), q.test_recommendation_sha,
-		SUBSTR(q.test_report, 1, 320), q.test_report_sha, q.test_outcome
+		SUBSTR(q.test_report, 1, 320), q.test_report_sha, q.test_outcome, q.post_test_risk
 		FROM pr_queue_state q
 		JOIN items i ON i.workspace_id = q.workspace_id AND i.number = q.number
 		WHERE q.workspace_id IN (`+placeholders+`) AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0`, args...)
@@ -326,7 +330,7 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 			if qrows.Scan(&qs.WorkspaceID, &qs.Number, &qs.ReviewedSHA, &qs.RunID, &revAt,
 				&qs.ReviewSummary, &qs.ReviewReport,
 				&qs.TestRecommendation, &qs.TestRecommendationSHA,
-				&qs.TestReport, &qs.TestReportSHA, &qs.TestOutcome) != nil {
+				&qs.TestReport, &qs.TestReportSHA, &qs.TestOutcome, &qs.PostTestRisk) != nil {
 				continue
 			}
 			if revAt != 0 {
@@ -339,12 +343,14 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 		}
 		qrows.Close()
 	}
-	// 4c. Batch-load latest test_runs state matching each open PR's current head_sha so failed
-	// hardware tests immediately demote the PR out of Ready to merge in batch views too.
+	// 4c. Batch-load latest completed non-session test_runs state matching each open PR's current
+	// head_sha (excluding session=1 agent sandboxes and queued/running retries so queueing a retest
+	// never lifts a prior hardware failure before the retry passes).
 	trows, err := s.db.Query(`SELECT t.workspace_id, i.number, t.id, t.state
 		FROM test_runs t
 		JOIN items i ON i.workspace_id = t.workspace_id AND i.head_sha = t.commit_sha
-		WHERE t.workspace_id IN (`+placeholders+`) AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0 AND i.head_sha != ''
+		WHERE t.workspace_id IN (`+placeholders+`) AND t.session = 0 AND t.state IN ('passed','failed','error')
+		  AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0 AND i.head_sha != ''
 		ORDER BY t.id DESC`, args...)
 	if err == nil {
 		seenTest := map[int]bool{}
@@ -478,17 +484,19 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 	it.RebaseRequestedSHA = strings.TrimSpace(vals["rebase_requested_sha"])
 	it.FollowUpsRaw = strings.TrimSpace(vals["merge_ready:followups"])
 
-	// 3. Matching test_runs row on head_sha (uses test_runs_ws_sha index) plus any active Testing
-	// canvas workflow run (kind='testing', status queued/running) for this PR.
+	// 3. Matching completed non-session test_runs row on head_sha (excludes session=1 agent sandboxes
+	// and in-flight retries so a queued retest never hides a prior failure) plus any active Testing
+	// canvas run targeting this exact head_sha.
 	if it.HeadSHA != "" {
 		_ = s.db.QueryRow(`SELECT id, state, summary FROM test_runs
-			WHERE workspace_id = ? AND commit_sha = ?
+			WHERE workspace_id = ? AND commit_sha = ? AND session = 0 AND state IN ('passed','failed','error')
 			ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.HeadSHA).
 			Scan(&it.TestRunID, &it.TestRunState, &it.TestRunSummary)
 	}
 	_ = s.db.QueryRow(`SELECT id, status FROM workflow_runs
 		WHERE workspace_id = ? AND kind = 'testing' AND item = ? AND dry_run = 0 AND status IN ('queued','running')
-		ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.Number).
+		  AND (head_sha = '' OR head_sha = ?)
+		ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.Number, it.HeadSHA).
 		Scan(&it.ActiveTestRunID, &it.ActiveTestRunStatus)
 
 	// 4. Published Value Proposition page UUID (uses published_case_tag index).

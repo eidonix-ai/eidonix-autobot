@@ -331,6 +331,14 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 			return 0, err
 		}
 		wtools := slices.DeleteFunc(slices.Clone(cfg.Tools), func(t agent.Tool) bool { return !slices.Contains(readOnlyTools, t.Spec.Name) })
+		if sess != nil {
+			// Sandbox closes right after research to free GPU hardware; swap sandbox-backed file
+			// tools out for local read-only repo tools so the writer session never hits "session closed".
+			wtools = slices.DeleteFunc(wtools, func(t agent.Tool) bool {
+				return t.Spec.Name == "read_file" || t.Spec.Name == "grep" || t.Spec.Name == "glob"
+			})
+			wtools = s.withLocalCode(ctx, ws, token, pull, false, wtools)
+		}
 		wconv = agent.NewWriterConversation(ref.Model, p.ID, base, wtools)
 		wmodel := &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: ref.Model, Session: wconv.Session}
 		writer = agent.Writer{Config: agent.Config{Model: wmodel, System: base, Tools: wtools, MaxTurns: a.EffectiveReportTurns(), RunID: id, Window: cfg.Window, NoCitationMarks: cfg.NoCitationMarks},

@@ -119,7 +119,8 @@ type NodeType struct {
 	Outputs   []string `json:"outputs"` // a new node's outputs, filled by TypesFor
 }
 
-func (t NodeType) allowedIn(base string) bool {
+// AllowedIn reports whether this node type may be placed on a canvas of base workflow kind.
+func (t NodeType) AllowedIn(base string) bool {
 	if t.OnlyItems && base == Discord {
 		return false
 	}
@@ -150,7 +151,6 @@ var Types = []NodeType{
 	{Type: CaseEntry, Label: "Case Entry", OnlyItems: true},
 	{Type: Post, Label: "Post"},
 	{Type: MergeQueue, Kind: PR, AlsoKinds: []string{Testing}, Label: "Merge Queue", OnlyItems: true},
-	{Type: DiscordDM, Label: "Send Discord DM", OnlyItems: true},
 	{Type: ApplyLabels, Label: "Apply Labels", OnlyItems: true},
 	{Type: Condition, Label: "Condition"},
 	{Type: TestRun, Label: "Test Run", OnlyItems: true},
@@ -171,7 +171,7 @@ func TypesFor(kind string) []NodeType {
 	base := BaseKind(kind)
 	var out []NodeType
 	for _, t := range Types {
-		if t.allowedIn(base) && !t.Hidden {
+		if t.AllowedIn(base) && !t.Hidden {
 			t.Outputs = Outputs(Node{Type: t.Type})
 			out = append(out, t)
 		}
@@ -328,7 +328,7 @@ func (g Graph) Check(kind string) error {
 	byID := map[string]Node{}
 	for _, n := range g.Nodes {
 		t, ok := TypeOf(n.Type)
-		if !ok || !t.allowedIn(base) {
+		if !ok || !t.AllowedIn(base) {
 			return fmt.Errorf("a %s workflow has no node type %q", KindLabel(kind), n.Type)
 		}
 		if !idRE.MatchString(n.ID) {
@@ -378,8 +378,6 @@ func (g Graph) Check(kind string) error {
 			_, err = SettingsOf(n, DefaultOpenPR(kind))
 		case ClosePR:
 			_, err = SettingsOf(n, DefaultClosePR())
-		case DiscordDM:
-			_, err = SettingsOf(n, DefaultDiscordDM())
 		case MergeQueue:
 			_, err = SettingsOf(n, DefaultMergeQueue())
 		case ModelOverride:
@@ -533,7 +531,7 @@ func DefaultEvent(typ string) EventSettings {
 		}
 		return s
 	}
-	if typ == PRFollowUp {
+	if typ == PRFollowUp || typ == TestRequested || typ == TestRecommended {
 		return EventSettings{}
 	}
 	if typ == PRConflict {
@@ -585,6 +583,9 @@ func (s EventSettings) Check(typ string) error {
 		if len(s.KickOffGuide) > 2000 {
 			return errors.New("the prompt guide is limited to 2000 characters")
 		}
+		return nil
+	}
+	if typ == PRFollowUp || typ == TestRequested || typ == TestRecommended {
 		return nil
 	}
 	if kind == Discord {
@@ -728,6 +729,12 @@ func (s EventSettings) Summary() string {
 func (s EventSettings) SummaryFor(typ string) string {
 	if typ == LFAKickOff {
 		return "Manual kick off · user prompt"
+	}
+	if typ == TestRequested {
+		return "On-demand · Send to Testing"
+	}
+	if typ == TestRecommended {
+		return "Automatic · when PR review recommends testing"
 	}
 	if typ == DiscordMention {
 		parts := []string{"Any channel"}
@@ -905,7 +912,7 @@ func EventFromForm(typ string, get func(string) string, all func(string) []strin
 		}
 		return s
 	}
-	if typ == PRFollowUp {
+	if typ == PRFollowUp || typ == TestRequested || typ == TestRecommended {
 		return EventSettings{}
 	}
 	if typ == PRConflict {

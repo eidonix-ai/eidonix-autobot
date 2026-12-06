@@ -365,6 +365,9 @@ func renameCaseKeys(tx *sql.Tx, workspaceID int64, kind, old, new string, keep b
 	if old == new || old == "" || new == "" {
 		return nil
 	}
+	if kind == "testing" {
+		kind = "pr"
+	}
 	cases := `case_uuid IN (SELECT uuid FROM cases WHERE workspace_id = ? AND kind = ?)`
 	// Names contain _, which LIKE reads as a wildcard: compare the start of the name instead.
 	for _, part := range []struct{ args string }{{"exact"}, {"prefix"}} {

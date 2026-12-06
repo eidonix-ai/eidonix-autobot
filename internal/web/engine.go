@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/eidonix-ai/autobot/internal/agent"
@@ -290,10 +289,8 @@ type runState struct {
 	by      *store.User
 	// ctx is the run's: a person's stop cancels it (see stop.go), and every step's context derives from it.
 	// It is nil for a state built by hand in a test.
-	ctx            context.Context
-	loopCount          map[string]int // jumps taken per Loop node id during this run
-	mergeQueueNotified atomic.Bool    // set once MergeQueue step published to Discord
-	syncMergeReady     atomic.Bool    // set if a downstream agent finishes after MergeQueue; flushed on FinishWorkflowRun
+	ctx       context.Context
+	loopCount map[string]int // jumps taken per Loop node id during this run
 }
 
 // context is the run's context.
@@ -421,7 +418,7 @@ func (s *Server) startWorkflowGraph(ctx context.Context, ws *store.Workspace, ki
 		trigData = string(tb)
 	}
 	headSHA := ""
-	if kind == workflow.PR && it != nil && it.pr != nil && ev.Type != "pr_draft" && ev.Type != workflow.PRConflict && ev.Type != workflow.PRFollowUp && port != "code_not_changed" {
+	if workflow.IsPRKind(kind) && it != nil && it.pr != nil && ev.Type != "pr_draft" && ev.Type != workflow.PRConflict && ev.Type != workflow.PRFollowUp && port != "code_not_changed" {
 		headSHA = it.pr.HeadSHA
 	}
 	r := store.WorkflowRun{WorkspaceID: ws.ID, Kind: kind, EventNode: eventNode, Item: number, HeadSHA: headSHA, TriggerData: trigData, DryRun: dry, Graph: string(graph),
@@ -549,6 +546,9 @@ func (s *Server) drive(rs *runState) {
 			rs.builtIn["test:recommendation"] = rec
 		}
 	}
+	if workflow.IsPRKind(rs.run.Kind) && rs.it != nil && rs.it.author != "" {
+		rs.builtIn["pr:author_discord"] = s.formatAuthorDiscordMention(rs.context(), rs.ws, rs.it.author, rs.it.body)
+	}
 	if trig := runTriggerTag(rs.g, rs.run); trig != "" {
 		rs.builtIn["run:trigger"] = trig
 	}
@@ -626,7 +626,7 @@ func (s *Server) drive(rs *runState) {
 	holding, slotFree := s.holdsSlot(rs.run.ID), 0
 	isSlotFree := func(n workflow.Node) bool {
 		switch n.Type {
-		case workflow.Approval, workflow.TestRun, workflow.Post, workflow.ModelOverride:
+		case workflow.Approval, workflow.TestRun, workflow.Post, workflow.ModelOverride, workflow.MergeQueue:
 			return true
 		case workflow.Agent:
 			if a, err := workflow.AgentSettingsOf(n, rs.run.Kind); err == nil && len(a.Machines) > 0 {
@@ -764,9 +764,6 @@ func (s *Server) drive(rs *runState) {
 		}
 		save(st)
 		if st.Status == "done" {
-			if rs.mergeQueueNotified.Load() && nodes[f.id].Type == workflow.Agent {
-				rs.syncMergeReady.Store(true)
-			}
 			if f.o.patch != "" {
 				rs.builtIn["run:patch"] = f.o.patch
 				if f.o.baseCommit != "" {
@@ -824,9 +821,6 @@ func (s *Server) drive(rs *runState) {
 	}
 	if err := s.st.FinishWorkflowRun(rs.run.ID, status); err != nil {
 		log.Printf("workflow run %d: %v", rs.run.ID, err)
-	}
-	if status == "done" && (rs.syncMergeReady.Load() || (!graphHasLinkedMergeQueue(rs.g) && rs.run.Kind == workflow.PR && rs.run.HeadSHA != "")) {
-		s.notifyMergeReady(rs.context(), rs)
 	}
 }
 
@@ -967,7 +961,7 @@ func nodeOpensCase(n workflow.Node, kind string) bool {
 	case workflow.ApplyLabels:
 		al, err := workflow.SettingsOf(n, workflow.DefaultApplyLabels())
 		return err == nil && al.WritesToCase()
-	case workflow.Condition, workflow.Junction, workflow.ModelOverride, workflow.DiscordDM, workflow.ClosePR:
+	case workflow.Condition, workflow.Junction, workflow.ModelOverride, workflow.ClosePR:
 		return false
 	default:
 		return true
@@ -1333,15 +1327,6 @@ func (s *Server) runStep(rs *runState, n workflow.Node, sources []source, tags, 
 			return stepOutcome{err: err}
 		}
 		return s.closePRStep(ctx, rs, n, cp, values)
-	case workflow.DiscordDM:
-		dm, err := workflow.SettingsOf(n, workflow.DefaultDiscordDM())
-		if err == nil {
-			err = dm.Check()
-		}
-		if err != nil {
-			return stepOutcome{err: err}
-		}
-		return s.discordDMStep(ctx, rs, n, dm, values)
 	case workflow.MergeQueue:
 		mq, err := workflow.SettingsOf(n, workflow.DefaultMergeQueue())
 		if err == nil {
@@ -1425,6 +1410,8 @@ func (s *Server) postStep(ctx context.Context, rs *runState, n workflow.Node, p 
 		if transient && !rs.run.DryRun && rs.run.RetryCount < len(retryBackoffs) {
 			// Hold Discord posting until the queued GitHub retry runs so we don't post to Discord twice.
 			reports = append(reports, "Discord: deferred until GitHub retry")
+		} else if ch := strings.TrimSpace(p.DiscordChannel); ch != "" {
+			report("Discord", s.discordChannelStep(ctx, rs, n, ch, p.Trial, text))
 		} else if rs.run.DryRun {
 			report("Discord", stepOutcome{note: "dry run: not posted"})
 		} else {
@@ -1567,6 +1554,9 @@ func (s *Server) testStep(ctx context.Context, rs *runState, t workflow.TestRunS
 		if private, err = s.gh.Private(ctx, token, rs.ws.Name); err != nil {
 			return stepOutcome{err: err}
 		}
+	}
+	if rs.run.DryRun {
+		return stepOutcome{port: "out", output: "Test Run skipped (dry run)", note: "dry run: hardware test not queued"}
 	}
 	var run *store.TestRun
 	for {

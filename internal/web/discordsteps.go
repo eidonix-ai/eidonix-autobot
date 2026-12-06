@@ -122,6 +122,35 @@ func (s *Server) discordStep(ctx context.Context, rs *runState, summary bool, te
 	return stepOutcome{port: "out", output: text, note: "posted on Discord"}
 }
 
+// discordChannelStep sends a single fire-and-forget message directly into channelID via the
+// workspace's attached Discord bot, allowing explicit <@userID> user mentions (e.g. from
+// {pr:author_discord} herding pings) while still blocking @everyone and role pings.
+// Respects trial mode, dry runs, private repo exclusion, and never auto-opens bogus case files.
+func (s *Server) discordChannelStep(ctx context.Context, rs *runState, n workflow.Node, channelID string, trial bool, text string) stepOutcome {
+	if rs.stopped() {
+		return stepOutcome{err: rs.errStopped()}
+	}
+	if s.facts(ctx, rs.ws).private {
+		return stepOutcome{err: errPrivateRepo}
+	}
+	if trial || rs.run.DryRun {
+		if rs.run.DryRun {
+			_ = s.writeEntry(rs, n, "**Would post to Discord channel "+channelID+":**\n\n"+text, true)
+		} else if _, cerr := s.runCase(rs); cerr == nil {
+			_ = s.writeEntry(rs, n, "**Would post to Discord channel "+channelID+":**\n\n"+text, true)
+		}
+		return stepOutcome{port: "out", output: text, note: "trial: would post to Discord channel " + channelID}
+	}
+	b, _ := s.bot(rs.ws)
+	if b == nil {
+		return stepOutcome{err: errors.New("this workspace has no Discord bot attached")}
+	}
+	if _, err := b.Send(ctx, channelID, discord.Message{Text: text, AllowUserMentions: true}); err != nil {
+		return stepOutcome{err: fmt.Errorf("posting to Discord channel %s: %v", channelID, err)}
+	}
+	return stepOutcome{port: "out", output: text, note: "posted to Discord channel " + channelID}
+}
+
 // discordReplyStep replies directly to the Discord message that triggered a Discord workflow run.
 // Respects dry runs, trial mode, private repositories, and suppresses embeds and mass pings.
 func (s *Server) discordReplyStep(ctx context.Context, rs *runState, trial bool, text string) stepOutcome {
@@ -372,7 +401,20 @@ func (s *Server) runState(ctx context.Context, id int64) (*runState, error) {
 		if rs.tags, err = s.st.CaseValues(c.UUID); err != nil {
 			return nil, err
 		}
-		restoreRunPatch(rs)
+		if run.Kind != workflow.Testing {
+			restoreRunPatch(rs)
+		}
+	}
+	if run.Kind == workflow.Testing && !run.DryRun {
+		curSHA := ""
+		if it.pr != nil {
+			curSHA = it.pr.HeadSHA
+		}
+		if qs, qerr := s.st.GetPRQueueState(ws.ID, run.Item); qerr == nil && qs != nil {
+			if strings.TrimSpace(qs.TestRecommendation) != "" && shaMatches(curSHA, qs.TestRecommendationSHA) {
+				rs.builtIn["test:recommendation"] = strings.TrimSpace(qs.TestRecommendation)
+			}
+		}
 	}
 	// Hydrate in-memory output tags from already-completed steps of this run so NoCaseEntry:true
 	// chains (e.g. PR Draft -> Classify Draft -> Apply Draft Labels) survive transient retries and restarts.

@@ -17,9 +17,19 @@
   <fieldset>
     <legend>Post to</legend>
     <label class="check"><input type="checkbox" name="github"{{if .S.GitHub}} checked{{end}}> GitHub <span class="info" tabindex="0" data-tip="Adds a comment on the pull request or issue; every run adds another.">ⓘ</span></label>
-    <label class="check sub"><input type="checkbox" name="trial"{{if .S.Trial}} checked{{end}}> Trial run <span class="info" tabindex="0" data-tip="Writes the comment it would post into the case file, and posts nothing on GitHub.">ⓘ</span></label>
-    <label class="check"><input type="checkbox" name="discord"{{if .S.Discord}} checked{{end}}> Discord <span class="info" tabindex="0" data-tip="Posts in the case's forum post, opened if it has none. No pings, no link previews. A private repository's cases are never posted: Discord is skipped for them.">ⓘ</span></label>
-    <label class="check sub"><input type="checkbox" name="summary"{{if .S.Summary}} checked{{end}}> Update the summary <span class="info" tabindex="0" data-tip="Replaces the post's first message, which carries the case's summary of findings, instead of adding a message.">ⓘ</span></label>
+    <label class="check"><input type="checkbox" name="discord"{{if .S.Discord}} checked{{end}}> Discord <span class="info" tabindex="0" data-tip="Posts a fire-and-forget message in the chosen Discord channel (allowing {pr:author_discord} user pings while blocking @everyone/roles), or falls back to the legacy case forum when blank. Skipped for private repositories.">ⓘ</span></label>
+    {{if .DiscordChannels}}
+    <label class="sub">Discord channel (recommended — e.g. #autobot for @author herding pings)
+      <select name="discord_channel">
+        <option value="">Legacy case forum (default)</option>
+        {{range .DiscordChannels}}<option value="{{.ID}}"{{if eq .ID $.S.DiscordChannel}} selected{{end}}>#{{.Name}} ({{.Kind}})</option>{{end}}
+      </select></label>
+    {{else}}
+    <label class="sub">Discord channel ID (optional — leave blank for legacy case forum)
+      <input name="discord_channel" value="{{.S.DiscordChannel}}" placeholder="Attach a Discord bot in Workspace Settings to pick a channel" autocomplete="off" spellcheck="false"></label>
+    {{end}}
+    <label class="check sub"><input type="checkbox" name="summary"{{if .S.Summary}} checked{{end}}> Update forum summary (legacy forum only) <span class="info" tabindex="0" data-tip="Replaces the forum post's first message instead of adding a message. Ignored when posting to a Discord text channel.">ⓘ</span></label>
+    <label class="check"><input type="checkbox" name="trial"{{if .S.Trial}} checked{{end}}> Trial run <span class="info" tabindex="0" data-tip="Records what would be posted without posting externally to GitHub or Discord.">ⓘ</span></label>
     <label class="check"><input type="checkbox" name="once"{{if .S.Once}} checked{{end}}> Post once per item <span class="info" tabindex="0" data-tip="Skips posting on later runs for the same pull request or issue once this block has already posted. Dry runs and trial runs still run.">ⓘ</span></label>
   </fieldset>
   {{end}}

@@ -201,7 +201,13 @@
         <th scope="row">Merge Risk</th>
         <td>
           <div class="sc-status-row">
-            {{if .MergeRiskLabel}}
+            {{if .HasPostTestRisk}}
+              {{if .MergeRiskLabel}}
+              <span class="sc-pill {{.MergeRiskTone}}"><span class="sc-risk-dot {{.MergeRiskTone}}"></span>Pre-Test Risk: {{.MergeRiskLabel}}</span>
+              <span class="muted">→</span>
+              {{end}}
+              <span class="sc-pill {{.PostTestRiskTone}}"><span class="sc-risk-dot {{.PostTestRiskTone}}"></span>Post-Test Risk: {{.PostTestRiskLabel}}</span>
+            {{else if .MergeRiskLabel}}
             <span class="sc-pill {{.MergeRiskTone}}">
               <span class="sc-risk-dot {{.MergeRiskTone}}"></span>{{.MergeRiskLabel}}
             </span>

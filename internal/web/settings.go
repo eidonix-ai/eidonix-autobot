@@ -131,12 +131,11 @@ type wsSettingsProbe struct {
 	ghLogin       string
 	ghLive        *github.Identity
 	ghProblem     string
-	botKey        string
-	botName       string
-	forums        []discord.Channel
-	mergeChannels []discord.Channel
-	discordErr    string
-	refreshing    bool
+	botKey     string
+	botName    string
+	forums     []discord.Channel
+	discordErr string
+	refreshing bool
 }
 
 const settingsProbeTTL = 5 * time.Minute
@@ -205,7 +204,7 @@ func (s *Server) fetchSettingsProbe(ctx context.Context, ws *store.Workspace, gh
 	if bot != nil {
 		var meRes *discord.Me
 		var meErr error
-		var texts, forums []discord.Channel
+		var forums []discord.Channel
 		var chErr error
 		wg.Add(2)
 		go func() {
@@ -214,7 +213,7 @@ func (s *Server) fetchSettingsProbe(ctx context.Context, ws *store.Workspace, gh
 		}()
 		go func() {
 			defer wg.Done()
-			texts, forums, chErr = bot.Channels(pctx)
+			_, forums, chErr = bot.Channels(pctx)
 		}()
 		wg.Wait()
 		if meErr != nil {
@@ -222,7 +221,6 @@ func (s *Server) fetchSettingsProbe(ctx context.Context, ws *store.Workspace, gh
 		} else {
 			p.botName = meRes.Username
 			p.forums = forums
-			p.mergeChannels = append(append([]discord.Channel(nil), texts...), forums...)
 			if chErr != nil {
 				p.discordErr = "Could not ask Discord for its forums: " + chErr.Error() + "."
 			}

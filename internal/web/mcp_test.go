@@ -484,11 +484,11 @@ func TestMCPCanvasFirstBlocksAndTrialGuard(t *testing.T) {
 		"workspace": "o/r", "kind": "pr", "snapshot_id": snapID,
 		"ops": []map[string]any{
 			{"op": "add_node", "node_id": "mq1", "type": "merge_queue", "name": "Merge Queue",
-				"settings": map[string]any{"review_report": "{input.report}", "chat_purge_hours": 12, "trial": true}},
+				"settings": map[string]any{"review_report": "{input.report}", "trial": true}},
 			{"op": "add_node", "node_id": "cf1", "type": "pr_conflict", "name": "Conflict 48h",
 				"settings": map[string]any{"conflict_after_hours": 48, "conflict_max_per_sweep": 5}},
-			{"op": "add_node", "node_id": "dm1", "type": "discord_dm", "name": "DM Author",
-				"settings": map[string]any{"message": "Rebase {pr}", "trial": true}},
+			{"op": "add_node", "node_id": "dc1", "type": "post", "name": "Ping Author in Discord",
+				"settings": map[string]any{"message": "{pr:author_discord} please rebase {pr}", "github": false, "discord": true, "discord_channel": "ch-autobot", "trial": true}},
 			{"op": "add_node", "node_id": "cl1", "type": "close_pr", "name": "Close Stale PR",
 				"settings": map[string]any{"comment": "Closing {pr}", "trial": true}},
 			{"op": "add_node", "node_id": "cond1", "type": "condition", "name": "Has Review",
@@ -496,8 +496,8 @@ func TestMCPCanvasFirstBlocksAndTrialGuard(t *testing.T) {
 			{"op": "add_node", "node_id": "fu1", "type": "pr_followup", "name": "PR Follow-up"},
 			{"op": "add_node", "node_id": "mqfu1", "type": "merge_queue", "name": "Merge Queue (Follow-up)",
 				"settings": map[string]any{"review_report": "", "follow_up": "{run:question}: {input.report}", "trial": true}},
-			{"op": "add_link", "from": "cf1", "out": "out", "to": "dm1", "in": "in"},
-			{"op": "add_link", "from": "dm1", "out": "out", "to": "cl1", "in": "in"},
+			{"op": "add_link", "from": "cf1", "out": "out", "to": "dc1", "in": "in"},
+			{"op": "add_link", "from": "dc1", "out": "out", "to": "cl1", "in": "in"},
 			{"op": "add_link", "from": "fu1", "out": "out", "to": "mqfu1", "in": "in"},
 		},
 	})
@@ -505,8 +505,8 @@ func TestMCPCanvasFirstBlocksAndTrialGuard(t *testing.T) {
 		t.Fatalf("edit_workflow add canvas-first blocks failed: %s (%v)", raw, editRes)
 	}
 
-	// 3. Draft-scoped token MUST be refused when trying to disable trial on MergeQueue, DiscordDM, or ClosePR!
-	for _, nodeID := range []string{"mq1", "dm1", "cl1"} {
+	// 3. Draft-scoped token MUST be refused when trying to disable trial on MergeQueue, Post, or ClosePR!
+	for _, nodeID := range []string{"mq1", "dc1", "cl1"} {
 		badErr, badRes, _ := mcpToolCall(t, e.srv, draftTok, "edit_workflow", map[string]any{
 			"workspace": "o/r", "kind": "pr", "snapshot_id": snapID,
 			"ops": []map[string]any{
@@ -531,13 +531,13 @@ func TestMCPCanvasFirstBlocksAndTrialGuard(t *testing.T) {
 		t.Fatalf("draft token bypassed checkTrialNotWeakened via node-ID reuse! res=%v", bypassRes)
 	}
 
-	// 5. test_step must support merge_queue, discord_dm, and close_pr previews cleanly.
+	// 5. test_step must support merge_queue, post (with discord_channel), and close_pr previews cleanly.
 	for _, tc := range []struct {
 		nodeID   string
 		wantType string
 	}{
 		{"mq1", "merge_queue_preview"},
-		{"dm1", "discord_dm_preview"},
+		{"dc1", "post_preview"},
 		{"cl1", "close_pr_preview"},
 	} {
 		tErr, tRes, tRaw := mcpToolCall(t, e.srv, draftTok, "test_step", map[string]any{

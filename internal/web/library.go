@@ -236,6 +236,8 @@ func (s *Server) dryRunLibrarySnapshot(w http.ResponseWriter, r *http.Request) {
 	wantType := "pr_ready"
 	if kind == workflow.Issue {
 		wantType = "issue_new"
+	} else if kind == workflow.Testing {
+		wantType = workflow.TestRequested
 	}
 	for _, n := range g.Nodes {
 		if n.Type == wantType {

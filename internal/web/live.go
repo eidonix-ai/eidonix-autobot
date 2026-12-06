@@ -77,6 +77,9 @@ func (s *Server) goLive(ctx context.Context, ws *store.Workspace, kind string, s
 		}
 		return ""
 	}
+	if kind == workflow.Testing {
+		return "" // Testing triggers on demand (Test Requested) or on Test Recommended, never via GitHub poller
+	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	if err := s.pollBaseline(ctx, ws, kind, events); err != nil {

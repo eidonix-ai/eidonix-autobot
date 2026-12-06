@@ -205,7 +205,10 @@ type Message struct {
 	// Components, when non-empty, sends a Discord Components V2 payload (flags = IS_COMPONENTS_V2)
 	// and omits legacy content/embeds/Buttons.
 	Components []any
-	Role       string // a role id this message may ping; "" pings no one
+	Role string // a role id this message may ping; "" pings no one
+	// AllowUserMentions, when true, lets explicit <@userID> user mentions notify those users
+	// while still strictly blocking @everyone, @here, and role pings.
+	AllowUserMentions bool
 	// ReplyTo, when set, sends the message as a reply to that message id in the same channel,
 	// pinging only the replied-to message's author (never @everyone, roles, or text mentions).
 	ReplyTo string
@@ -239,6 +242,9 @@ type multipartBody struct {
 // attached), buttons, no previews, and mentions limited to the role given (or the replied-to user).
 func (m Message) body(extra map[string]any) any {
 	allowed := map[string]any{"parse": []string{}}
+	if m.AllowUserMentions {
+		allowed["parse"] = []string{"users"}
+	}
 	if m.Role != "" {
 		allowed["roles"] = []string{m.Role}
 	}

@@ -147,19 +147,12 @@ func Retag(n Node, kind, old, new string) (Node, bool) {
 		}
 		fix(&s.Comment)
 		settings = s
-	case DiscordDM:
-		s, err := SettingsOf(n, DefaultDiscordDM())
-		if err != nil {
-			return n, false
-		}
-		fix(&s.Message)
-		settings = s
 	case MergeQueue:
 		s, err := SettingsOf(n, DefaultMergeQueue())
 		if err != nil {
 			return n, false
 		}
-		fix(&s.ReviewReport, &s.ReviewSummary, &s.ValueProp, &s.MergeRisk, &s.AuthorContext, &s.TestReport, &s.FollowUp)
+		fix(&s.ReviewReport, &s.ReviewSummary, &s.ValueProp, &s.MergeRisk, &s.AuthorContext, &s.TestRecommendation, &s.TestReport, &s.FollowUp)
 		settings = s
 	case Classify:
 		s, err := SettingsOf(n, DefaultClassify(kind))

@@ -2,7 +2,6 @@ package web
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -85,82 +84,73 @@ type memberCacheEntry struct {
 }
 
 type prGateCache struct {
-	mu           sync.Mutex
-	entries      map[string]prGateEntry
-	inFlight     map[string]bool
-	isForum      map[string]bool               // cached Discord channelID -> Forum(true) / Text(false)
-	channelGuild map[string]string             // cached Discord channelID -> guildID
-	memberIDs    map[string]memberCacheEntry   // cached "guildID:lower(handle)" -> userID
+	mu        sync.Mutex
+	entries   map[string]prGateEntry
+	inFlight  map[string]bool
+	botGuild  map[string]string           // cached Discord bot token hash/prefix -> primary guildID
+	memberIDs map[string]memberCacheEntry // cached "guildID:lower(handle)" -> userID
 }
 
-func (s *Server) rememberMergeChannelType(channelID string, forum bool) {
-	if channelID == "" {
-		return
+// formatAuthorDiscordMention resolves a PR author's linked Discord handle (from PR body or recent
+// PRs) into a clickable Discord <@userID> mention via the workspace's attached Discord bot so
+// herding pings in channels like #autobot notify the author directly. Falls back to @<github_author>.
+func (s *Server) formatAuthorDiscordMention(ctx context.Context, ws *store.Workspace, author, prBody string) string {
+	fallback := "@" + strings.TrimPrefix(strings.TrimSpace(author), "@")
+	if ws == nil || strings.TrimSpace(author) == "" {
+		return fallback
 	}
-	s.mergeGates.mu.Lock()
-	if s.mergeGates.isForum == nil {
-		s.mergeGates.isForum = map[string]bool{}
+	handle := store.ParseDiscordHandle(prBody)
+	if handle == "" {
+		handle = s.st.AuthorDiscordHandle(author)
 	}
-	s.mergeGates.isForum[channelID] = forum
-	s.mergeGates.mu.Unlock()
-}
-
-// isMergeChannelForum reports whether channelID is a Discord Forum channel (true) or a regular
-// #text channel (false), caching the lookup in RAM so repeated syncs make zero extra API calls.
-func (s *Server) isMergeChannelForum(ctx context.Context, b *discord.Bot, channelID string) bool {
-	if channelID == "" {
-		return false
+	if handle == "" {
+		return fallback
 	}
-	s.mergeGates.mu.Lock()
-	if v, ok := s.mergeGates.isForum[channelID]; ok {
-		s.mergeGates.mu.Unlock()
-		return v
-	}
-	s.mergeGates.mu.Unlock()
+	b, _ := s.bot(ws)
 	if b == nil {
-		return true
+		return fallback
 	}
-	info, err := b.ChannelInfo(ctx, channelID)
-	if err != nil || info == nil {
-		return true // conservative fallback for legacy forum configs
+	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if uid := s.resolveDiscordMemberID(rctx, b, handle); uid != "" {
+		return "<@" + uid + ">"
 	}
-	s.mergeGates.mu.Lock()
-	if s.mergeGates.isForum == nil {
-		s.mergeGates.isForum = map[string]bool{}
-	}
-	s.mergeGates.isForum[channelID] = info.Forum
-	if info.GuildID != "" {
-		if s.mergeGates.channelGuild == nil {
-			s.mergeGates.channelGuild = map[string]string{}
-		}
-		s.mergeGates.channelGuild[channelID] = info.GuildID
-	}
-	s.mergeGates.mu.Unlock()
-	return info.Forum
+	return fallback
 }
 
-// resolveDiscordMemberID resolves a contributor's Discord handle (from their PR description) to a
-// Discord user snowflake in channelID's guild so the card can render a clickable, non-pinging
-// <@userID> mention pill (click -> open profile & DM). Cached in RAM.
-func (s *Server) resolveDiscordMemberID(ctx context.Context, b *discord.Bot, channelID, handle string) string {
+// resolveDiscordMemberID resolves a contributor's Discord handle to a Discord user snowflake in
+// the bot's guild so channel herding pings can use real <@userID> mentions. Cached in RAM.
+func (s *Server) resolveDiscordMemberID(ctx context.Context, b *discord.Bot, handle string) string {
 	handle = strings.TrimSpace(strings.TrimPrefix(handle, "@"))
-	if b == nil || channelID == "" || handle == "" {
+	if b == nil || handle == "" {
 		return ""
 	}
+	botKey := b.Token
+	if len(botKey) > 16 {
+		botKey = botKey[:16]
+	}
 	s.mergeGates.mu.Lock()
-	guildID := s.mergeGates.channelGuild[channelID]
+	guildID := s.mergeGates.botGuild[botKey]
 	s.mergeGates.mu.Unlock()
 	if guildID == "" {
-		info, err := b.ChannelInfo(ctx, channelID)
-		if err != nil || info == nil || info.GuildID == "" {
+		texts, forums, err := b.Channels(ctx)
+		if err != nil {
 			return ""
 		}
-		guildID = info.GuildID
-		s.mergeGates.mu.Lock()
-		if s.mergeGates.channelGuild == nil {
-			s.mergeGates.channelGuild = map[string]string{}
+		for _, ch := range append(texts, forums...) {
+			if ch.GuildID != "" {
+				guildID = ch.GuildID
+				break
+			}
 		}
-		s.mergeGates.channelGuild[channelID] = guildID
+		if guildID == "" {
+			return ""
+		}
+		s.mergeGates.mu.Lock()
+		if s.mergeGates.botGuild == nil {
+			s.mergeGates.botGuild = map[string]string{}
+		}
+		s.mergeGates.botGuild[botKey] = guildID
 		s.mergeGates.mu.Unlock()
 	}
 	key := guildID + ":" + strings.ToLower(handle)
@@ -348,19 +338,15 @@ func (s *Server) applyPRGateLifecycle(ws *store.Workspace, num int, prevSHA stri
 		return
 	}
 	if g.State == "closed" || g.Merged {
-		note := "Closed on GitHub"
 		if g.Merged {
 			_ = s.st.MarkItemMerged(ws.ID, num)
-			note = "Merged on GitHub"
 		} else {
 			_ = s.st.MarkItemClosed(ws.ID, num)
 		}
-		go s.removeMergeForumPost(context.Background(), ws, num, "", note)
 		return
 	}
 	if g.HeadSHA != "" && prevSHA != "" && g.HeadSHA != prevSHA {
 		_ = s.st.UpdateItemHeadSHA(ws.ID, num, g.HeadSHA)
-		go s.removeMergeForumPost(context.Background(), ws, num, "", "New commits pushed — waiting for re-review")
 	}
 }
 
@@ -416,15 +402,12 @@ func (s *Server) syncRecentPRStates(ctx context.Context, wss []store.Workspace) 
 					continue
 				}
 				if !l.Open {
-					note := "Closed on GitHub"
 					if l.Merged {
 						_ = s.st.MarkItemMerged(ws.ID, l.Number)
-						note = "Merged on GitHub"
 					} else {
 						_ = s.st.MarkItemClosed(ws.ID, l.Number)
 					}
 					s.mergeGates.clearPrefix(fmt.Sprintf("%d:%d:", ws.ID, l.Number))
-					go s.removeMergeForumPost(context.Background(), ws, l.Number, "", note)
 					mu.Lock()
 					closedCount++
 					mu.Unlock()
@@ -433,7 +416,6 @@ func (s *Server) syncRecentPRStates(ctx context.Context, wss []store.Workspace) 
 				if l.HeadSHA != "" && it.HeadSHA != "" && l.HeadSHA != it.HeadSHA {
 					_ = s.st.UpdateItemHeadSHA(ws.ID, l.Number, l.HeadSHA)
 					s.mergeGates.clearPrefix(fmt.Sprintf("%d:%d:", ws.ID, l.Number))
-					go s.removeMergeForumPost(context.Background(), ws, l.Number, "", "New commits pushed — waiting for re-review")
 					mu.Lock()
 					updatedCount++
 					mu.Unlock()
@@ -584,13 +566,9 @@ func (s *Server) WarmMergeGates(ctx context.Context) {
 				ready = append(ready, it)
 			}
 		}
-		var gatesByKey map[string]*github.PRGate
 		if len(ready) > 0 {
-			gatesByKey = s.fetchPRGates(wctx, wsByID, ready, 35*time.Second)
+			_ = s.fetchPRGates(wctx, wsByID, ready, 35*time.Second)
 		}
-		dctx, dcancel := context.WithTimeout(ctx, 60*time.Second)
-		defer dcancel()
-		s.reconcileMergeQueueDiscord(dctx, wsByID, rawItems, gatesByKey)
 		hctx, hcancel := context.WithTimeout(ctx, 45*time.Second)
 		defer hcancel()
 		s.herdConflictedPRs(hctx, wsByID)
@@ -690,9 +668,12 @@ type mergeCard struct {
 	ShowExperimentalTesting bool
 	TestRecommended         bool
 	TestRecommendationHTML  template.HTML
-	TestOutcome             string // "passed", "failed", "running", "recommended", ""
+	TestOutcome             string // "passed", "failed", "inconclusive", "running", "recommended", ""
 	TestAlreadyPassed       bool
 	TestFailed              bool
+	HasPostTestRisk         bool
+	PostTestRiskLabel       string
+	PostTestRiskTone        string // "risk-low", "risk-med", "risk-high"
 	ActiveTestRunID         int64
 	ActiveTestRunURL        string
 	ActiveTestRunStatus     string
@@ -1184,17 +1165,24 @@ func summarizeTouches(files []store.ItemFile) []string {
 	return order
 }
 
-// workspaceTestingHardware resolves enabled & online test hardware for a workspace's dedicated
-// Testing canvas (checking machine filters on any Agent/TestRun nodes in g; if none filter
-// specific machines, all enabled & online workspace machines qualify).
-func (s *Server) workspaceTestingHardware(ws *store.Workspace, g workflow.Graph) []string {
+// workspaceTestingHardware resolves enabled & online test hardware reachable from startNodeID on a
+// workspace's dedicated Testing canvas (ignoring disconnected nodes; if no reachable Agent/TestRun
+// filters specific machines, all enabled & online workspace machines qualify).
+func (s *Server) workspaceTestingHardware(ws *store.Workspace, g workflow.Graph, startNodeID string) []string {
 	views, err := s.machineViews(ws)
 	if err != nil || len(views) == 0 {
 		return nil
 	}
+	reach := map[string]bool{}
+	if startNodeID != "" {
+		reach = g.ReachableFrom(startNodeID)
+	}
 	allowedSet := map[int64]bool{}
 	hasFilter := false
 	for _, n := range g.Nodes {
+		if len(reach) > 0 && !reach[n.ID] {
+			continue
+		}
 		switch n.Type {
 		case workflow.Agent:
 			if a, err := s.agentSettings(n, workflow.Testing); err == nil && len(a.Machines) > 0 {
@@ -1228,7 +1216,7 @@ func (s *Server) workspaceTestingHardware(ws *store.Workspace, g workflow.Graph)
 // (TestRequested event block) first, falling back to legacy PR-canvas Test Engineer nodes.
 func (s *Server) workspaceTestNode(ws *store.Workspace) (nodeID string, g workflow.Graph, onlineMachines []string) {
 	if evID, tg := s.findTestingEventNode(ws, workflow.TestRequested); evID != "" {
-		return evID, tg, s.workspaceTestingHardware(ws, tg)
+		return evID, tg, s.workspaceTestingHardware(ws, tg, evID)
 	}
 	_, g, err := s.loadWorkflow(ws, workflow.PR)
 	if err != nil {
@@ -1324,12 +1312,12 @@ func parseReviewVerdict(texts ...string) (verdict, label string) {
 			checked++
 			low := strings.ToLower(l)
 			switch {
-			case strings.Contains(low, "ready to merge") || strings.Contains(low, "recommendation: approve") || strings.Contains(low, "verdict: approve"):
-				return "ready", "Ready to merge"
-			case strings.Contains(low, "changes requested") || strings.Contains(low, "request changes"):
-				return "changes_requested", "Changes requested"
 			case strings.Contains(low, "do not merge") || strings.Contains(low, "not worth") || strings.Contains(low, "superseded") || strings.Contains(low, "obsolete"):
 				return "do_not_merge", "Do not merge"
+			case strings.Contains(low, "changes requested") || strings.Contains(low, "request changes") || strings.Contains(low, "not ready to merge"):
+				return "changes_requested", "Changes requested"
+			case strings.Contains(low, "ready to merge") || strings.Contains(low, "recommendation: approve") || strings.Contains(low, "verdict: approve"):
+				return "ready", "Ready to merge"
 			}
 			if checked >= 5 {
 				break
@@ -1556,18 +1544,25 @@ func prIsStale(headSHA, reviewedSHA string) bool {
 }
 
 // shaMatches reports whether artifactSHA applies to headSHA (empty artifactSHA is treated as
-// matching for legacy pre-SHA-stamped records).
+// matching for legacy pre-SHA-stamped records). When both are full SHAs (len >= 12), requires
+// exact case-insensitive equality rather than only a 7-char prefix.
 func shaMatches(headSHA, artifactSHA string) bool {
+	headSHA = strings.TrimSpace(headSHA)
+	artifactSHA = strings.TrimSpace(artifactSHA)
 	if headSHA == "" || artifactSHA == "" {
 		return true
+	}
+	if len(headSHA) >= 12 && len(artifactSHA) >= 12 {
+		return strings.EqualFold(headSHA, artifactSHA)
 	}
 	return !prIsStale(headSHA, artifactSHA)
 }
 
 // testOutcomeForItem computes the atomic testing state for it's current commit:
-//   - "failed": hardware test_runs failed/errored OR Test Engineer report explicitly reported FAIL on current SHA
-//   - "running": Testing canvas workflow run or test_runs row is currently queued/running
-//   - "passed": hardware test passed on current SHA
+//   - "failed": completed hardware test_runs failed/errored OR Test Engineer report explicitly reported FAIL on current SHA
+//   - "running": Testing canvas workflow run is currently queued/running for current SHA
+//   - "passed": completed hardware test passed OR Test Engineer report explicitly reported PASS on current SHA
+//   - "inconclusive": Test Engineer report exists for current SHA without an explicit PASS/FAIL verdict (never treated as Passed)
 //   - "recommended": durable optional TestRecommendation exists for current SHA (not yet executed)
 //   - "": no testing activity or recommendation for current SHA
 func testOutcomeForItem(it store.MergeReadyItem) string {
@@ -1586,8 +1581,11 @@ func testOutcomeForItem(it store.MergeReadyItem) string {
 	if it.ActiveTestRunID > 0 || runState == "running" || runState == "queued" {
 		return "running"
 	}
-	if runState == "passed" || reportOutcome == "passed" || reportApplies {
+	if runState == "passed" || reportOutcome == "passed" {
 		return "passed"
+	}
+	if reportApplies {
+		return "inconclusive"
 	}
 	if strings.TrimSpace(it.TestRecommendation) != "" && shaMatches(it.HeadSHA, it.TestRecommendationSHA) {
 		return "recommended"
@@ -1702,8 +1700,27 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		testState, testTone = "Running", "warn"
 	case "passed":
 		testState, testTone = "Passed", "ok"
+	case "inconclusive":
+		testState, testTone = "Inconclusive · check report", "warn"
 	case "recommended":
 		testState, testTone = "Testing recommended (optional)", "warn"
+	}
+	postTestRiskRaw := ""
+	if reportApplies {
+		postTestRiskRaw = strings.TrimSpace(it.PostTestRisk)
+		if postTestRiskRaw == "" {
+			postTestRiskRaw = store.ParsePostTestRisk(it.TestEngineerReport)
+		}
+	}
+	if testOutcome == "failed" {
+		postTestRiskRaw = "do_not_merge"
+	}
+	postTestRiskLabel, postTestRiskTone := "", ""
+	switch postTestRiskRaw {
+	case "do_not_merge":
+		postTestRiskLabel, postTestRiskTone = "Failed — Do Not Merge", "risk-high"
+	case "low", "medium", "medium_high", "high":
+		postTestRiskLabel, postTestRiskTone = formatMergeRisk(postTestRiskRaw)
 	}
 	testMD := ""
 	if reportApplies {
@@ -1787,6 +1804,9 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		TestOutcome:             testOutcome,
 		TestAlreadyPassed:       testOutcome == "passed",
 		TestFailed:              testOutcome == "failed",
+		HasPostTestRisk:         postTestRiskLabel != "",
+		PostTestRiskLabel:       postTestRiskLabel,
+		PostTestRiskTone:        postTestRiskTone,
 		ActiveTestRunID:         it.ActiveTestRunID,
 		ActiveTestRunURL:        activeTestRunURL,
 		ActiveTestRunStatus:     it.ActiveTestRunStatus,
@@ -2355,6 +2375,15 @@ func (s *Server) mergePR(w http.ResponseWriter, r *http.Request) {
 	}
 	sha := strings.TrimSpace(r.PostForm.Get("sha"))
 
+	// Re-verify atomic merge eligibility on the current commit so a stale Merge button can never
+	// merge a PR after a same-commit test failure or new commits.
+	if it, ierr := s.st.MergeReadyPR(ws.ID, num); ierr == nil && it != nil {
+		if effVerdict, effLabel := effectiveMergeVerdict(*it); effVerdict != "ready" {
+			redirectWith("error", fmt.Sprintf("Cannot merge #%d: current state is %s.", num, effLabel))
+			return
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	mergedSHA, err := s.gh.MergePullRequest(ctx, token, ws.Name, num, sha, method)
@@ -2364,8 +2393,6 @@ func (s *Server) mergePR(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.st.MarkItemMerged(ws.ID, num)
 	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("merged pull request #%d (%s)", num, method))
-	// Auto-archive any open Action-Only Merge Queue Forum post for this PR on Discord.
-	go s.archiveMergeForumPost(context.Background(), ws, num, me(r).Name()+" (Autobot)", method, mergedSHA)
 	short := mergedSHA
 	if len(short) > 7 {
 		short = short[:7]
@@ -2413,7 +2440,6 @@ func (s *Server) closePR(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.st.MarkItemClosed(ws.ID, num)
 	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("closed pull request #%d", num))
-	go s.archiveMergeForumPostWithNote(context.Background(), ws, num, fmt.Sprintf("Closed by **%s** (Autobot)", me(r).Name()))
 	redirectWith("notice", fmt.Sprintf("Closed %s #%d.", ws.Name, num))
 }
 
@@ -2593,7 +2619,6 @@ func (s *Server) requestReworkPR(w http.ResponseWriter, r *http.Request) {
 		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:dismissed_sha", it.HeadSHA, "merge_ready")
 	}
 	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("requested re-work on pull request #%d (Autobot drafted via %s)", num, modelUsed))
-	go s.removeMergeForumPost(context.Background(), ws, num, "", fmt.Sprintf("Re-work requested by **%s** (Autobot)", me(r).Name()))
 	redirectWith("notice", fmt.Sprintf("Autobot drafted and posted the re-work request on %s #%d.", ws.Name, num))
 }
 
@@ -2651,9 +2676,7 @@ func (s *Server) askAuthorToRebase(w http.ResponseWriter, r *http.Request) {
 	if it.HeadSHA != "" {
 		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:dismissed_sha", it.HeadSHA, "merge_ready")
 	}
-	go s.sendAuthorDiscordDM(context.Background(), ws, it.Author, it.AuthorDiscord, "", rebaseRequestDM(ws.Name, num, it.Title, baseRef))
 	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("asked @%s to rebase pull request #%d onto %s", it.Author, num, baseRef))
-	go s.removeMergeForumPost(context.Background(), ws, num, "", fmt.Sprintf("Asked @%s to rebase (%s)", it.Author, me(r).Name()))
 	redirectWith("notice", fmt.Sprintf("Asked @%s to rebase %s #%d onto %s.", it.Author, ws.Name, num, baseRef))
 }
 
@@ -2683,7 +2706,7 @@ func (s *Server) sendPRToTesting(w http.ResponseWriter, r *http.Request) {
 	// Prefer the dedicated Testing canvas (Test Requested event block) when live and linked;
 	// fall back to legacy mid-graph PR Test Engineer cloning only for unmigrated workspaces.
 	if evID, tg := s.findTestingEventNode(ws, workflow.TestRequested); evID != "" {
-		online := s.workspaceTestingHardware(ws, tg)
+		online := s.workspaceTestingHardware(ws, tg, evID)
 		if len(online) == 0 {
 			redirectErr("No suitable testing hardware is currently online for this workspace.")
 			return
@@ -2810,7 +2833,6 @@ func (s *Server) triggerMergeReadySuperReview(w http.ResponseWriter, r *http.Req
 	if it, ierr := s.st.MergeReadyPR(ws.ID, num); ierr == nil && it != nil && it.HeadSHA != "" {
 		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:dismissed_sha", "super:"+it.HeadSHA, "merge_ready")
 	}
-	go s.removeMergeForumPost(context.Background(), ws, num, "", fmt.Sprintf("Frontier Review started by **%s** — awaiting results", me(r).Name()))
 	http.Redirect(w, r, fmt.Sprintf("%s/workflow-runs/%d", ws.Path(), newRunID), http.StatusSeeOther)
 }
 
@@ -2984,1725 +3006,9 @@ func (s *Server) startSuperReviewForPR(ctx context.Context, ws *store.Workspace,
 	return s.launchSuperReviewSteered(ctx, ws, src, g, escID, targetID, superRef, requestedBy, steering)
 }
 
-// matchingMergeForumTags resolves optional forum tag IDs matching repo, status ("ready"/"merged"),
-// risk ("low"/"medium-high"), priority (P0-P3), and PR type labels (bug/enhancement/performance/docs)
-// on the Action-Only Merge Queue forum. Unmatched names are ignored, capped at Discord's 5-tag limit.
-func matchingMergeForumTags(ctx context.Context, b *discord.Bot, forumID, wsName, statusTag string, card mergeCard) []string {
-	avail, err := b.ForumTags(ctx, forumID)
-	if err != nil || len(avail) == 0 {
-		return nil
-	}
-	repo := discordRepoPrefix(wsName)
-	want := []string{repo, wsName}
-	switch statusTag {
-	case "ready":
-		switch {
-		case card.HasConflicts:
-			want = append(want, "needs-rebase", "rebase", "conflicts", "merge-conflict")
-		case card.CIAwaitingApproval:
-			want = append(want, "needs-ci", "pending-ci", "ci-approval", "awaiting-ci")
-		default:
-			want = append(want, "ready-to-merge", "ready", "merge-ready")
-		}
-	case "merged":
-		want = append(want, "merged", "archived", "done")
-	}
-	switch strings.ToLower(strings.TrimSpace(card.MergeRisk)) {
-	case "low":
-		want = append(want, "low-risk", "low")
-	case "medium":
-		want = append(want, "medium-risk", "medium")
-	case "medium_high", "high", "medium-high":
-		want = append(want, "medium-high", "high-risk", "medium_high")
-	}
-	if card.Priority != "" {
-		want = append(want, card.Priority, "priority:"+card.Priority)
-	}
-	for _, l := range card.Labels {
-		low := strings.ToLower(strings.TrimSpace(l))
-		switch low {
-		case "bug", "enhancement", "feature", "performance", "perf", "documentation", "docs":
-			want = append(want, l, low)
-		}
-	}
-	var ids []string
-	seen := map[string]bool{}
-	for _, t := range avail {
-		if t.ID == "" || seen[t.ID] {
-			continue
-		}
-		name := strings.TrimSpace(t.Name)
-		for _, w := range want {
-			if w != "" && strings.EqualFold(name, w) {
-				ids = append(ids, t.ID)
-				seen[t.ID] = true
-				break
-			}
-		}
-		if len(ids) >= 5 { // Discord allows at most 5 applied_tags per forum post
-			break
-		}
-	}
-	return ids
-}
-
-// upsertMergeForumPost opens (or edits in place) a PR's Action-Only Merge Queue forum post on
-// Discord iff the PR is fresh, Ready to Merge, and not blocked on GitHub (no conflicts, CI done).
-// Returns status "created", "updated", "skipped", or "removed".
-func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, it store.MergeReadyItem, gate *github.PRGate, fromReviewRun bool) (string, error) {
-	forumID, _, _, _ := s.mergeQueueConfig(ws.ID)
-	if forumID == "" {
-		return "skipped", nil
-	}
-	b, _ := s.bot(ws)
-	if b == nil {
-		return "skipped", nil
-	}
-	if s.facts(ctx, ws).private {
-		return "skipped", nil
-	}
-	verdict, _ := effectiveMergeVerdict(it)
-	stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
-	if verdict == "ready" && !stale && (gate == nil || gateMergeableUnknown(gate)) {
-		// Never guess 🟢 Green / 🟡 Yellow when GitHub's live CI/conflict gate could not be resolved yet.
-		return "skipped", nil
-	}
-	prURL := fmt.Sprintf("https://github.com/%s/pull/%d", ws.Name, it.Number)
-	ghBlocked, awaitingCI, ciFailed, hasConflict, ciURL, ghPills := evaluatePRGate(gate, prURL)
-
-	vals, _ := s.st.CaseValues(it.CaseUUID)
-	hasActivePost := vals["merge_ready:forum_post"] != "" && vals["merge_ready:archived"] != "1"
-	dismissed := vals["merge_ready:dismissed_sha"]
-
-	if fromReviewRun && it.HeadSHA != "" && dismissed == "super:"+it.HeadSHA {
-		// Frontier Review just finished on this SHA — clear the temporary in-progress dismissal.
-		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:dismissed_sha", "", "merge_ready")
-		dismissed = ""
-	}
-	isDismissed := dismissed != "" && it.HeadSHA != "" && (dismissed == it.HeadSHA || dismissed == "super:"+it.HeadSHA)
-	rebaseAlreadyRequested := hasConflict && vals["rebase_requested_sha"] != "" && (it.HeadSHA == "" || strings.EqualFold(vals["rebase_requested_sha"], it.HeadSHA))
-
-	// Actionable on Discord right now:
-	//   1) 🟢 Ready to merge (fresh, conflict-free, CI completed)
-	//   2) 🟡 Pending CI approval (fresh, Autobot-approved, waiting for maintainer to approve Actions)
-	//   3) 🔴 Needs rebase (fresh, Autobot-approved, has merge conflicts and author not yet asked to rebase)
-	// Excluded while CI is running, already dismissed/rebase-requested for this SHA, or stale.
-	actionable := verdict == "ready" && !stale && (!ghBlocked || awaitingCI || hasConflict) && !isDismissed && !rebaseAlreadyRequested
-	if !actionable {
-		if hasActivePost {
-			reason := "No longer needs action"
-			if stale {
-				reason = "New commits pushed — waiting for re-review"
-			} else if rebaseAlreadyRequested {
-				reason = "Waiting for author to rebase"
-			} else if ghBlocked {
-				reason = "CI running on GitHub"
-			}
-			s.removeMergeForumPost(ctx, ws, it.Number, "", reason)
-			return "removed", nil
-		}
-		return "skipped", nil
-	}
-
-	// Ensure full case enrichment (files, explore motivation, findings) before building the card.
-	if it.CaseUUID != "" && (len(it.Files) == 0 || it.ExploreSummary == "" || it.ReviewReport == "") {
-		_ = s.st.EnrichMergeReadyItem(&it)
-	}
-	superRef, _ := s.workspaceSuperModel(ws)
-	card := s.buildMergeCard(ws, it, superRef, wsTestInfo{})
-	card.GitHubBlocked = ghBlocked
-	card.CIAwaitingApproval = awaitingCI
-	card.CIFailed = ciFailed
-	card.HasConflicts = hasConflict
-	card.RebaseRequested = rebaseAlreadyRequested
-	card.CIURL = ciURL
-	card.GitHubGatePills = ghPills
-	if card.AuthorDiscord != "" {
-		card.AuthorDiscordID = s.resolveDiscordMemberID(ctx, b, forumID, card.AuthorDiscord)
-	}
-
-	// Deduplicate by (head_sha | final_model | mode) while an active post exists so state transitions
-	// (e.g. Needs Rebase -> Needs CI -> Ready to Merge) update the card & thread title cleanly in place.
-	modeTag, titlePrefix := discordMergeModeTag(hasConflict, awaitingCI, ciFailed, gate)
-	dedupeKey := discordMergeDedupeKey(card, modeTag)
-	isForum := s.isMergeChannelForum(ctx, b, forumID)
-	savedCh, savedMsg, _ := strings.Cut(vals["merge_ready:forum_post"], ":")
-	// If switching from an old forum channel to a regular #text channel, don't treat an old forum
-	// thread ID as an active message in the new text channel.
-	if hasActivePost && !isForum && savedCh != forumID {
-		hasActivePost = false
-	}
-	if hasActivePost && vals["merge_ready:notified"] == dedupeKey {
-		return "skipped", nil
-	}
-
-	msg := s.mergeReadyDiscordMessage(ws, card, "")
-
-	if !isForum {
-		// Regular #text channel: edit card in place or send directly to the channel.
-		if hasActivePost && savedCh == forumID && savedMsg != "" {
-			if err := b.Edit(ctx, forumID, savedMsg, msg); err == nil {
-				_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", dedupeKey, "merge_ready")
-				return "updated", nil
-			}
-		}
-		posted, err := b.Send(ctx, forumID, msg)
-		if err != nil {
-			return "", err
-		}
-		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:forum_post", forumID+":"+posted.ID, "merge_ready")
-		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", dedupeKey, "merge_ready")
-		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:archived", "", "merge_ready")
-		return "created", nil
-	}
-
-	// Forum channel path: apply tags, title, and thread creation/in-place updates.
-	tags := matchingMergeForumTags(ctx, b, forumID, ws.Name, "ready", card)
-	msg.Tags = tags
-	authorPart := ""
-	if card.Author != "" {
-		authorPart = card.Author + " · "
-	}
-	title := fmt.Sprintf("%s[%s] %s#%d: %s", titlePrefix, card.RepoShort, authorPart, card.Number, strings.TrimSpace(card.Title))
-
-	if hasActivePost && savedCh != "" && savedMsg != "" {
-		if err := b.Edit(ctx, savedCh, savedMsg, msg); err == nil {
-			_ = b.UpdateThreadMeta(ctx, savedCh, title, tags)
-			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", dedupeKey, "merge_ready")
-			return "updated", nil
-		}
-	}
-
-	posted, err := b.CreatePost(ctx, forumID, title, msg)
-	if err != nil {
-		return "", err
-	}
-	_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:forum_post", posted.Channel+":"+posted.ID, "merge_ready")
-	_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", dedupeKey, "merge_ready")
-	_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:archived", "", "merge_ready")
-	return "created", nil
-}
-
-func discordMergeModeTag(hasConflict, awaitingCI, ciFailed bool, gate *github.PRGate) (modeTag, titlePrefix string) {
-	modeTag = "ready_ok_v16"
-	titlePrefix = "🟢 [Merge] "
-	switch {
-	case hasConflict:
-		modeTag = "needs_rebase_v16"
-		titlePrefix = "🔴 [Rebase] "
-	case awaitingCI:
-		modeTag = "needs_ci_v16"
-		titlePrefix = "🟡 [Approve CI] "
-	case ciFailed:
-		modeTag = "ready_ci_fail_v16"
-	case gate == nil:
-		modeTag = "ready_unknown_v16"
-	}
-	return modeTag, titlePrefix
-}
-
-func discordMergeDedupeKey(card mergeCard, modeTag string) string {
-	dedupeKey := card.HeadSHA + "|" + card.FinalModel + "|" + modeTag
-	if dedupeKey == "||"+modeTag {
-		dedupeKey = strconv.FormatInt(card.LatestRunID, 10) + "|" + modeTag
-	}
-	return dedupeKey
-}
-
-// discordActionTier defines top-to-bottom priority order in Discord #text channels:
-// 0 = Green (Ready to Merge, top), 1 = Yellow (Needs CI approval, middle), 2 = Red (Needs Rebase, bottom).
-func discordActionTier(hasConflict, awaitingCI bool) int {
-	switch {
-	case hasConflict:
-		return 2
-	case awaitingCI:
-		return 1
-	default:
-		return 0
-	}
-}
-
-// compareDiscordMsgID orders Discord message IDs chronologically (oldest / top-most first).
-func compareDiscordMsgID(a, b string) int {
-	if ua, errA := strconv.ParseUint(a, 10, 64); errA == nil {
-		if ub, errB := strconv.ParseUint(b, 10, 64); errB == nil {
-			return cmp.Compare(ua, ub)
-		}
-	}
-	if len(a) != len(b) {
-		return cmp.Compare(len(a), len(b))
-	}
-	return cmp.Compare(a, b)
-}
-
-// workspacesForDiscordMergeChannel returns every workspace configured to post to channelID.
-func (s *Server) workspacesForDiscordMergeChannel(channelID string, fallback *store.Workspace) map[int64]*store.Workspace {
-	out := map[int64]*store.Workspace{}
-	if wss, err := s.st.AllWorkspaces(); err == nil {
-		for i := range wss {
-			if ch, _, _, _ := s.mergeQueueConfig(wss[i].ID); ch == channelID {
-				ws := wss[i]
-				out[ws.ID] = &ws
-			}
-		}
-	}
-	if len(out) == 0 && fallback != nil {
-		out[fallback.ID] = fallback
-	}
-	return out
-}
-
-type orderedDiscordCard struct {
-	ws            *store.Workspace
-	it            store.MergeReadyItem
-	card          mergeCard
-	dedupeKey     string
-	tier          int
-	ciFailed      bool
-	savedCh       string
-	savedMsg      string
-	hasActivePost bool
-	prevNotified  string
-}
-
-// syncMergeTextChannelOrdered keeps a regular Discord #text channel strictly sorted top-to-bottom:
-// Green (Ready to Merge) first, then Yellow (Needs CI approval), then Red (Needs Rebase).
-// Existing message slots are edited in place so reordering produces zero deletes and zero unread spam.
-func (s *Server) syncMergeTextChannelOrdered(ctx context.Context, channelID string, b *discord.Bot, wsByID map[int64]*store.Workspace, items []store.MergeReadyItem, gatesByKey map[string]*github.PRGate, fromReviewWS int64, fromReviewNum int) syncMergeQueueResult {
-	s.mergeDiscordMu.Lock()
-	defer s.mergeDiscordMu.Unlock()
-	return s.syncMergeTextChannelOrderedLocked(ctx, channelID, b, wsByID, items, gatesByKey, fromReviewWS, fromReviewNum)
-}
-
-func (s *Server) botUserID(ctx context.Context, b *discord.Bot) string {
-	if b == nil || b.Token == "" {
-		return ""
-	}
-	s.botIDMu.Lock()
-	if id := s.botIDByTok[b.Token]; id != "" {
-		s.botIDMu.Unlock()
-		return id
-	}
-	s.botIDMu.Unlock()
-	mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	me, err := b.Me(mctx)
-	if err != nil || me == nil || me.ID == "" {
-		return ""
-	}
-	s.botIDMu.Lock()
-	if s.botIDByTok == nil {
-		s.botIDByTok = map[string]string{}
-	}
-	s.botIDByTok[b.Token] = me.ID
-	s.botIDMu.Unlock()
-	return me.ID
-}
-
-func (s *Server) syncMergeTextChannelOrderedLocked(ctx context.Context, channelID string, b *discord.Bot, wsByID map[int64]*store.Workspace, items []store.MergeReadyItem, gatesByKey map[string]*github.PRGate, fromReviewWS int64, fromReviewNum int) syncMergeQueueResult {
-	var res syncMergeQueueResult
-	if channelID == "" || b == nil {
-		return res
-	}
-	var desired []orderedDiscordCard
-	reservedSlots := map[string]bool{}
-	for _, it := range items {
-		ws := wsByID[it.WorkspaceID]
-		if ws == nil || s.facts(ctx, ws).private {
-			continue
-		}
-		verdict, _ := effectiveMergeVerdict(it)
-		stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
-		gate := gatesByKey[fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)]
-		vals, _ := s.st.CaseValues(it.CaseUUID)
-		if verdict == "ready" && !stale && (gate == nil || gateMergeableUnknown(gate)) {
-			// Never guess Green/Yellow or evict/resurrect a card when GitHub's live mergeability could not be resolved yet.
-			if ch, msgID, _ := strings.Cut(vals["merge_ready:forum_post"], ":"); ch == channelID && msgID != "" {
-				reservedSlots[msgID] = true
-			}
-			continue
-		}
-		prURL := fmt.Sprintf("https://github.com/%s/pull/%d", ws.Name, it.Number)
-		ghBlocked, awaitingCI, ciFailed, hasConflict, ciURL, ghPills := evaluatePRGate(gate, prURL)
-
-		hasActivePost := vals["merge_ready:forum_post"] != "" && vals["merge_ready:archived"] != "1"
-		dismissed := vals["merge_ready:dismissed_sha"]
-
-		fromReviewRun := fromReviewWS != 0 && it.WorkspaceID == fromReviewWS && it.Number == fromReviewNum
-		if fromReviewRun && it.HeadSHA != "" && dismissed == "super:"+it.HeadSHA {
-			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:dismissed_sha", "", "merge_ready")
-			dismissed = ""
-		}
-		isDismissed := dismissed != "" && it.HeadSHA != "" && (dismissed == it.HeadSHA || dismissed == "super:"+it.HeadSHA)
-		rebaseAlreadyRequested := hasConflict && vals["rebase_requested_sha"] != "" && (it.HeadSHA == "" || strings.EqualFold(vals["rebase_requested_sha"], it.HeadSHA))
-
-		actionable := verdict == "ready" && !stale && (!ghBlocked || awaitingCI || hasConflict) && !isDismissed && !rebaseAlreadyRequested
-		if !actionable {
-			if hasActivePost {
-				reason := "No longer needs action"
-				if stale {
-					reason = "New commits pushed — waiting for re-review"
-				} else if rebaseAlreadyRequested {
-					reason = "Waiting for author to rebase"
-				} else if ghBlocked {
-					reason = "CI running on GitHub"
-				}
-				s.removeMergeForumPostLocked(ctx, ws, it.Number, "", reason)
-				res.Removed++
-			}
-			continue
-		}
-
-		if it.CaseUUID != "" && (len(it.Files) == 0 || it.ExploreSummary == "" || it.ReviewReport == "") {
-			_ = s.st.EnrichMergeReadyItem(&it)
-		}
-		superRef, _ := s.workspaceSuperModel(ws)
-		card := s.buildMergeCard(ws, it, superRef, wsTestInfo{})
-		card.GitHubBlocked = ghBlocked
-		card.CIAwaitingApproval = awaitingCI
-		card.CIFailed = ciFailed
-		card.HasConflicts = hasConflict
-		card.RebaseRequested = rebaseAlreadyRequested
-		card.CIURL = ciURL
-		card.GitHubGatePills = ghPills
-		if card.AuthorDiscord != "" {
-			card.AuthorDiscordID = s.resolveDiscordMemberID(ctx, b, channelID, card.AuthorDiscord)
-		}
-
-		modeTag, _ := discordMergeModeTag(hasConflict, awaitingCI, ciFailed, gate)
-		dedupeKey := discordMergeDedupeKey(card, modeTag)
-		savedCh, savedMsg, _ := strings.Cut(vals["merge_ready:forum_post"], ":")
-		if hasActivePost && savedCh != channelID {
-			hasActivePost = false
-			savedCh, savedMsg = "", ""
-		}
-		desired = append(desired, orderedDiscordCard{
-			ws:            ws,
-			it:            it,
-			card:          card,
-			dedupeKey:     dedupeKey,
-			tier:          discordActionTier(hasConflict, awaitingCI),
-			ciFailed:      ciFailed,
-			savedCh:       savedCh,
-			savedMsg:      savedMsg,
-			hasActivePost: hasActivePost,
-			prevNotified:  vals["merge_ready:notified"],
-		})
-	}
-
-	// Sort strictly: Green (0) -> Yellow (1) -> Red (2), then CI Passed before Failed, higher priority, wsID, PR number.
-	slices.SortFunc(desired, func(a, b orderedDiscordCard) int {
-		if c := cmp.Compare(a.tier, b.tier); c != 0 {
-			return c
-		}
-		if a.ciFailed != b.ciFailed {
-			if !a.ciFailed {
-				return -1
-			}
-			return 1
-		}
-		if c := cmp.Compare(a.card.PriorityRank, b.card.PriorityRank); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.ws.ID, b.ws.ID); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.it.Number, b.it.Number)
-	})
-
-	// Gather the actual live non-pinned bot messages currently in this #text channel (1 API call),
-	// so any orphaned or duplicate bot cards (from externally merged PRs or transient edit errors)
-	// are automatically reused in order or deleted — keeping the channel strictly 1:1 with desired.
-	type slotInfo struct {
-		id        string
-		timestamp time.Time
-	}
-	seenSlot := map[string]bool{}
-	var slots []slotInfo
-	if liveMsgs, lerr := b.ListOwnBotMessages(ctx, channelID, s.botUserID(ctx, b)); lerr == nil && len(liveMsgs) > 0 {
-		for _, m := range liveMsgs {
-			if m.ID != "" && !reservedSlots[m.ID] && !seenSlot[m.ID] {
-				seenSlot[m.ID] = true
-				slots = append(slots, slotInfo{id: m.ID, timestamp: m.Timestamp})
-			}
-		}
-	} else {
-		// Fallback when the channel is empty (or in unit tests where GET /messages returns []).
-		for _, d := range desired {
-			if d.hasActivePost && d.savedCh == channelID && d.savedMsg != "" && !reservedSlots[d.savedMsg] && !seenSlot[d.savedMsg] {
-				seenSlot[d.savedMsg] = true
-				slots = append(slots, slotInfo{id: d.savedMsg})
-			}
-		}
-	}
-	slices.SortFunc(slots, func(a, b slotInfo) int { return compareDiscordMsgID(a.id, b.id) })
-
-	now := s.clockNow()
-	bulkCutoff := now.Add(-13 * 24 * time.Hour)
-	deleteSlots := func(toDelete []slotInfo) (deleted int, allDeleted bool) {
-		if len(toDelete) == 0 {
-			return 0, true
-		}
-		var bulkIDs, singleIDs []string
-		for _, sl := range toDelete {
-			if !sl.timestamp.IsZero() && sl.timestamp.After(bulkCutoff) {
-				bulkIDs = append(bulkIDs, sl.id)
-			} else {
-				singleIDs = append(singleIDs, sl.id)
-			}
-		}
-		for len(bulkIDs) >= 2 {
-			chunk := bulkIDs
-			if len(chunk) > 100 {
-				chunk = bulkIDs[:100]
-			}
-			bulkIDs = bulkIDs[len(chunk):]
-			if err := b.BulkDelete(ctx, channelID, chunk); err == nil {
-				deleted += len(chunk)
-			} else {
-				singleIDs = append(chunk, singleIDs...)
-			}
-		}
-		if len(bulkIDs) == 1 {
-			singleIDs = append(bulkIDs, singleIDs...)
-		}
-		for _, id := range singleIDs {
-			err := b.Delete(ctx, channelID, id)
-			if err == nil {
-				deleted++
-				continue
-			}
-			var de *discord.Error
-			if errors.As(err, &de) && de.Status == http.StatusNotFound {
-				deleted++
-			}
-		}
-		return deleted, deleted == len(toDelete)
-	}
-
-	// Find the matching prefix that already sits in the exact desired slot & content so we leave
-	// unchanged top cards completely untouched.
-	prefixEnd := 0
-	for prefixEnd < len(slots) && prefixEnd < len(desired) {
-		d := desired[prefixEnd]
-		if d.hasActivePost && d.savedCh == channelID && d.savedMsg == slots[prefixEnd].id && d.prevNotified == d.dedupeKey {
-			prefixEnd++
-			continue
-		}
-		break
-	}
-
-	// Discord strictly rate-limits PATCH edits on messages older than 1 hour (429 after ~3 edits).
-	// When inserting/reordering cards shifts 3+ old (>55m) slots down, bulk-deleting the shifted
-	// tail and reposting desired[prefixEnd:] in exact Green -> Yellow -> Red order completes in
-	// ~1s with zero pings instead of stalling out-of-order across multiple 2-minute ticks.
-	oldEditCutoff := now.Add(-55 * time.Minute)
-	oldEditsNeeded := 0
-	for i := prefixEnd; i < len(slots) && i < len(desired); i++ {
-		d := desired[i]
-		if d.hasActivePost && d.savedCh == channelID && d.savedMsg == slots[i].id && d.prevNotified == d.dedupeKey {
-			continue
-		}
-		if !slots[i].timestamp.IsZero() && slots[i].timestamp.Before(oldEditCutoff) {
-			oldEditsNeeded++
-		}
-	}
-	if oldEditsNeeded >= 3 {
-		if removed, ok := deleteSlots(slots[prefixEnd:]); ok {
-			log.Printf("replaced %d shifted >1h-old card(s) in Discord merge channel %s to preserve Green->Yellow->Red order", removed, channelID)
-			slots = slots[:prefixEnd]
-		}
-	}
-
-	slotIdx := 0
-	for _, d := range desired {
-		placed := false
-		editFailedTransient := false
-		for slotIdx < len(slots) {
-			targetIdx := slotIdx
-			targetMsg := slots[targetIdx].id
-			slotIdx++
-			if d.hasActivePost && d.savedCh == channelID && d.savedMsg == targetMsg && d.prevNotified == d.dedupeKey {
-				placed = true
-				break
-			}
-			msg := s.mergeReadyDiscordMessage(d.ws, d.card, "")
-			err := b.Edit(ctx, channelID, targetMsg, msg)
-			if err == nil {
-				_ = s.st.SetCaseValue(d.it.CaseUUID, "merge_ready:forum_post", channelID+":"+targetMsg, "merge_ready")
-				_ = s.st.SetCaseValue(d.it.CaseUUID, "merge_ready:notified", d.dedupeKey, "merge_ready")
-				_ = s.st.SetCaseValue(d.it.CaseUUID, "merge_ready:archived", "", "merge_ready")
-				res.Updated++
-				placed = true
-				break
-			}
-			var de *discord.Error
-			if errors.As(err, &de) && de.Status == http.StatusNotFound {
-				// Message was deleted externally in Discord; skip this dead slot and try the next one.
-				continue
-			}
-			if errors.As(err, &de) && de.IsOldEditRateLimit() {
-				// Discord rejected editing this >1h-old slot: bulk-delete the remaining tail from
-				// targetIdx onward so this card and everything after it repost in exact order.
-				if removed, ok := deleteSlots(slots[targetIdx:]); ok {
-					log.Printf("merge-ready discord >1h edit limit hit on %s #%d msg %s; replacing %d tail slot(s) cleanly", d.ws.Name, d.it.Number, targetMsg, removed)
-					slots = slots[:targetIdx]
-					slotIdx = targetIdx
-					break
-				}
-			}
-			// Transient error (e.g. 429/5xx): never abandon targetMsg to Send a duplicate; retry next tick.
-			res.Errors++
-			editFailedTransient = true
-			log.Printf("merge-ready discord text edit (%s #%d msg %s): %v", d.ws.Name, d.it.Number, targetMsg, err)
-			break
-		}
-		if !placed && !editFailedTransient {
-			msg := s.mergeReadyDiscordMessage(d.ws, d.card, "")
-			posted, err := b.Send(ctx, channelID, msg)
-			if err != nil {
-				res.Errors++
-				log.Printf("merge-ready discord text sync (%s #%d): %v", d.ws.Name, d.it.Number, err)
-				continue
-			}
-			_ = s.st.SetCaseValue(d.it.CaseUUID, "merge_ready:forum_post", channelID+":"+posted.ID, "merge_ready")
-			_ = s.st.SetCaseValue(d.it.CaseUUID, "merge_ready:notified", d.dedupeKey, "merge_ready")
-			_ = s.st.SetCaseValue(d.it.CaseUUID, "merge_ready:archived", "", "merge_ready")
-			res.Created++
-		}
-	}
-
-	// Delete any leftover extra/orphan bot messages beyond len(desired) so duplicates never linger.
-	if slotIdx < len(slots) {
-		removedOrphans, _ := deleteSlots(slots[slotIdx:])
-		if removedOrphans > 0 {
-			res.Removed += removedOrphans
-			log.Printf("removed %d orphan/duplicate bot card(s) from Discord merge channel %s", removedOrphans, channelID)
-		}
-	}
-	return res
-}
-
-// notifyMergeReady opens (or updates in place) one Executive Scorecard in the workspace's configured
-// Action-Only Merge Queue channel whenever a live PR review completes as "Ready To Merge".
-func (s *Server) notifyMergeReady(ctx context.Context, rs *runState) {
-	if rs == nil || rs.run == nil || rs.run.DryRun || !workflow.IsPRKind(rs.run.Kind) || rs.run.Item <= 0 {
-		return
-	}
-	forumID, _, _, _ := s.mergeQueueConfig(rs.ws.ID)
-	if forumID == "" {
-		return
-	}
-	it, err := s.st.MergeReadyPR(rs.ws.ID, rs.run.Item)
-	if err != nil {
-		return
-	}
-	verdict, _ := effectiveMergeVerdict(*it)
-	var gate *github.PRGate
-	if verdict == "ready" && !prIsStale(it.HeadSHA, it.ReviewedSHA) {
-		gates := s.fetchPRGates(ctx, map[int64]*store.Workspace{rs.ws.ID: rs.ws}, []store.MergeReadyItem{*it}, 15*time.Second)
-		gate = gates[fmt.Sprintf("%d:%d:%s", rs.ws.ID, it.Number, it.HeadSHA)]
-	}
-	if b, _ := s.bot(rs.ws); b != nil && !s.isMergeChannelForum(ctx, b, forumID) {
-		// Regular #text channel: run ordered slot reconciliation so newly Ready (Green) PRs land at the top.
-		groupWS := s.workspacesForDiscordMergeChannel(forumID, rs.ws)
-		wsIDs := make([]int64, 0, len(groupWS))
-		for id := range groupWS {
-			wsIDs = append(wsIDs, id)
-		}
-		if rawItems, rerr := s.st.MergeReadyPRs(wsIDs); rerr == nil {
-			var ready []store.MergeReadyItem
-			for _, rit := range rawItems {
-				rv, _ := effectiveMergeVerdict(rit)
-				if rv == "ready" && !prIsStale(rit.HeadSHA, rit.ReviewedSHA) {
-					ready = append(ready, rit)
-				}
-			}
-			gatesByKey := s.fetchPRGates(ctx, groupWS, ready, 5*time.Second)
-			if gate != nil {
-				if gatesByKey == nil {
-					gatesByKey = map[string]*github.PRGate{}
-				}
-				gatesByKey[fmt.Sprintf("%d:%d:%s", rs.ws.ID, it.Number, it.HeadSHA)] = gate
-			}
-			s.syncMergeTextChannelOrdered(ctx, forumID, b, groupWS, rawItems, gatesByKey, rs.ws.ID, rs.run.Item)
-			return
-		}
-	}
-	if _, err := s.upsertMergeForumPost(ctx, rs.ws, *it, gate, true); err != nil {
-		log.Printf("workflow run %d: updating merge-ready forum post in %s: %v", rs.run.ID, forumID, err)
-	}
-}
-
-// reconcileMergeQueueDiscord keeps each workspace's configured Action-Only Merge Queue channel in
-// sync with the live CI/conflict gates: Green cards stay on top, then Yellow, then Red, and PRs
-// that became stale, merged, or non-actionable are removed automatically.
-func (s *Server) reconcileMergeQueueDiscord(ctx context.Context, wsByID map[int64]*store.Workspace, rawItems []store.MergeReadyItem, gatesByKey map[string]*github.PRGate) {
-	chByWS := map[int64]string{}
-	textGroups := map[string]map[int64]*store.Workspace{}
-	textBot := map[string]*discord.Bot{}
-	textPurgeHours := map[string]int{}
-	forumWS := map[int64]bool{}
-	for id, ws := range wsByID {
-		forumID, _, purgeHrs, _ := s.mergeQueueConfig(id)
-		if forumID == "" {
-			continue
-		}
-		b, _ := s.bot(ws)
-		if b == nil {
-			continue
-		}
-		chByWS[id] = forumID
-		if s.isMergeChannelForum(ctx, b, forumID) {
-			forumWS[id] = true
-		} else {
-			if textGroups[forumID] == nil {
-				textGroups[forumID] = map[int64]*store.Workspace{}
-			}
-			textGroups[forumID][id] = ws
-			textBot[forumID] = b
-			if purgeHrs > 0 && (textPurgeHours[forumID] == 0 || purgeHrs < textPurgeHours[forumID]) {
-				textPurgeHours[forumID] = purgeHrs
-			}
-		}
-	}
-	if len(chByWS) == 0 {
-		return
-	}
-
-	// Regular #text channels: ordered top-to-bottom Green -> Yellow -> Red slot reconciliation,
-	// plus periodic 24-hour sweep of non-bot, non-pinned human chat messages.
-	for channelID, groupWS := range textGroups {
-		var groupItems []store.MergeReadyItem
-		for _, it := range rawItems {
-			if groupWS[it.WorkspaceID] != nil {
-				groupItems = append(groupItems, it)
-			}
-		}
-		s.syncMergeTextChannelOrdered(ctx, channelID, textBot[channelID], groupWS, groupItems, gatesByKey, 0, 0)
-		s.maybePurgeMergeChannelChatWithHours(ctx, channelID, textBot[channelID], textPurgeHours[channelID])
-	}
-
-	// Forum channels: post Red -> Yellow -> Green so newest threads (Green) sit at the top.
-	if len(forumWS) > 0 {
-		var forumItems []store.MergeReadyItem
-		for _, it := range rawItems {
-			if forumWS[it.WorkspaceID] {
-				forumItems = append(forumItems, it)
-			}
-		}
-		slices.SortFunc(forumItems, func(a, b store.MergeReadyItem) int {
-			tierOf := func(it store.MergeReadyItem) int {
-				ws := wsByID[it.WorkspaceID]
-				gate := gatesByKey[fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)]
-				_, awaitingCI, _, hasConflict, _, _ := evaluatePRGate(gate, fmt.Sprintf("https://github.com/%s/pull/%d", ws.Name, it.Number))
-				return discordActionTier(hasConflict, awaitingCI)
-			}
-			if c := cmp.Compare(tierOf(b), tierOf(a)); c != 0 { // Red (2) first, Green (0) last = top of forum
-				return c
-			}
-			return cmp.Compare(a.Number, b.Number)
-		})
-		for _, it := range forumItems {
-			ws := wsByID[it.WorkspaceID]
-			gate := gatesByKey[fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)]
-			if _, err := s.upsertMergeForumPost(ctx, ws, it, gate, false); err != nil {
-				log.Printf("merge-ready discord sync (%s #%d): %v", ws.Name, it.Number, err)
-			}
-		}
-	}
-}
-
-// syncMergeQueueResult summarizes a manual sync (and optional empty-first) of a workspace's Discord
-// Action-Only Merge Queue forum.
-type syncMergeQueueResult struct {
-	Emptied int
-	Created int
-	Updated int
-	Removed int
-	Errors  int
-}
-
-// syncMergeQueueForWorkspace optionally empties the configured Action-Only Merge Queue channel first,
-// then posts every currently actionable PR sorted Green -> Yellow -> Red and removes stale/blocked posts.
-func (s *Server) syncMergeQueueForWorkspace(ctx context.Context, ws *store.Workspace, emptyFirst bool) (syncMergeQueueResult, error) {
-	var res syncMergeQueueResult
-	forumID, _, _, _ := s.mergeQueueConfig(ws.ID)
-	if forumID == "" {
-		return res, errors.New("no Action-Only Merge Queue forum is configured on this workspace")
-	}
-	b, _ := s.bot(ws)
-	if b == nil {
-		return res, errors.New("no Discord bot is configured on this workspace")
-	}
-	if s.facts(ctx, ws).private {
-		return res, errors.New("merge-ready Discord alerts are disabled for private repositories")
-	}
-
-	isForum := s.isMergeChannelForum(ctx, b, forumID)
-	wsByID := map[int64]*store.Workspace{ws.ID: ws}
-	if !isForum {
-		wsByID = s.workspacesForDiscordMergeChannel(forumID, ws)
-	}
-	wsIDs := make([]int64, 0, len(wsByID))
-	for id := range wsByID {
-		wsIDs = append(wsIDs, id)
-	}
-	rawItems, err := s.st.MergeReadyPRs(wsIDs)
-	if err != nil {
-		return res, err
-	}
-
-	if emptyFirst {
-		var deleted, failed int
-		var eerr error
-		if isForum {
-			deleted, failed, eerr = b.EmptyForum(ctx, forumID)
-		} else {
-			deleted, failed, eerr = b.EmptyTextChannel(ctx, forumID)
-		}
-		if eerr != nil {
-			return res, fmt.Errorf("could not empty Discord channel: %w", eerr)
-		}
-		res.Emptied = deleted
-		res.Errors += failed
-		// Clear saved post pointers on all open PRs sharing this channel so cards get freshly posted in order.
-		for _, it := range rawItems {
-			if it.CaseUUID == "" {
-				continue
-			}
-			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:forum_post", "", "merge_ready")
-			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", "", "merge_ready")
-			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:archived", "", "merge_ready")
-		}
-	}
-
-	var readyCandidates []store.MergeReadyItem
-	for _, it := range rawItems {
-		verdict, _ := effectiveMergeVerdict(it)
-		if verdict == "ready" && !prIsStale(it.HeadSHA, it.ReviewedSHA) {
-			readyCandidates = append(readyCandidates, it)
-		}
-	}
-	gatesByKey := s.fetchPRGates(ctx, wsByID, readyCandidates, 25*time.Second)
-
-	if !isForum {
-		orderedRes := s.syncMergeTextChannelOrdered(ctx, forumID, b, wsByID, rawItems, gatesByKey, 0, 0)
-		res.Created += orderedRes.Created
-		res.Updated += orderedRes.Updated
-		res.Removed += orderedRes.Removed
-		res.Errors += orderedRes.Errors
-		return res, nil
-	}
-
-	// Forum channel: post Red -> Yellow -> Green so newest threads (Green) sit at the top.
-	slices.SortFunc(rawItems, func(a, b store.MergeReadyItem) int {
-		tierOf := func(it store.MergeReadyItem) int {
-			gate := gatesByKey[fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)]
-			_, awaitingCI, _, hasConflict, _, _ := evaluatePRGate(gate, fmt.Sprintf("https://github.com/%s/pull/%d", ws.Name, it.Number))
-			return discordActionTier(hasConflict, awaitingCI)
-		}
-		if c := cmp.Compare(tierOf(b), tierOf(a)); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Number, b.Number)
-	})
-	for _, it := range rawItems {
-		gate := gatesByKey[fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)]
-		status, uerr := s.upsertMergeForumPost(ctx, ws, it, gate, false)
-		if uerr != nil {
-			res.Errors++
-			log.Printf("manual discord merge sync (%s #%d): %v", ws.Name, it.Number, uerr)
-			continue
-		}
-		switch status {
-		case "created":
-			res.Created++
-		case "updated":
-			res.Updated++
-		case "removed":
-			res.Removed++
-		}
-	}
-	return res, nil
-}
-
-// syncMergeChannelDiscord handles POST /w/{owner}/{repo}/settings/discord/merge-sync from Settings.
-func (s *Server) syncMergeChannelDiscord(w http.ResponseWriter, r *http.Request) {
-	ws, ok := s.openWorkspace(w, r)
-	if !ok {
-		return
-	}
-	if r.PostForm.Get("purge_chat") == "1" {
-		forumID, _, _, _ := s.mergeQueueConfig(ws.ID)
-		b, _ := s.bot(ws)
-		if forumID == "" || b == nil {
-			http.Redirect(w, r, ws.Path()+"/settings?discord_error="+url.QueryEscape("No Discord bot or merge channel is configured.")+"#discord", http.StatusSeeOther)
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), 24*time.Second)
-		defer cancel()
-		deleted, err := b.PurgeHumanMessagesOlderThan(ctx, forumID, 0, s.clockNow())
-		if err != nil {
-			http.Redirect(w, r, ws.Path()+"/settings?discord_error="+url.QueryEscape("Could not purge chat: "+err.Error())+"#discord", http.StatusSeeOther)
-			return
-		}
-		msg := fmt.Sprintf("Purged %d non-bot message(s) (bot cards and pinned notes preserved).", deleted)
-		_ = s.st.AddEvent(ws.ID, me(r), strings.ToLower(msg))
-		http.Redirect(w, r, ws.Path()+"/settings?discord_notice="+url.QueryEscape(msg)+"#discord", http.StatusSeeOther)
-		return
-	}
-	emptyFirst := r.PostForm.Get("empty") == "1"
-	ctx, cancel := context.WithTimeout(r.Context(), 24*time.Second)
-	defer cancel()
-	res, err := s.syncMergeQueueForWorkspace(ctx, ws, emptyFirst)
-	if err != nil {
-		http.Redirect(w, r, ws.Path()+"/settings?discord_error="+url.QueryEscape(err.Error())+"#discord", http.StatusSeeOther)
-		return
-	}
-	var parts []string
-	if emptyFirst {
-		parts = append(parts, fmt.Sprintf("cleared %d old posts", res.Emptied))
-	}
-	parts = append(parts, fmt.Sprintf("posted %d actionable PRs", res.Created))
-	if res.Updated > 0 {
-		parts = append(parts, fmt.Sprintf("updated %d", res.Updated))
-	}
-	if res.Removed > 0 {
-		parts = append(parts, fmt.Sprintf("removed %d stale/blocked", res.Removed))
-	}
-	if res.Errors > 0 {
-		parts = append(parts, fmt.Sprintf("%d errors (check logs)", res.Errors))
-	}
-	msg := "Synced Discord merge queue: " + strings.Join(parts, ", ") + "."
-	_ = s.st.AddEvent(ws.ID, me(r), strings.ToLower(msg))
-	http.Redirect(w, r, ws.Path()+"/settings?discord_notice="+url.QueryEscape(msg)+"#discord", http.StatusSeeOther)
-}
-
-// archiveMergeForumPost removes a PR's Action-Only Merge Queue forum post after merge so the
-// Discord channel only shows PRs waiting for a decision right now.
-func (s *Server) archiveMergeForumPost(ctx context.Context, ws *store.Workspace, num int, who, method, mergedSHA string) {
-	short := mergedSHA
-	if len(short) > 7 {
-		short = short[:7]
-	}
-	note := fmt.Sprintf("Merged (%s) by **%s**", method, who)
-	if short != "" {
-		note += " (`" + short + "`)"
-	}
-	s.removeMergeForumPost(ctx, ws, num, "", note)
-}
-
-// archiveMergeForumPostWithNote removes a PR's Action-Only Merge Queue forum post idempotently.
-func (s *Server) archiveMergeForumPostWithNote(ctx context.Context, ws *store.Workspace, num int, note string) {
-	s.removeMergeForumPost(ctx, ws, num, "", note)
-}
-
-// removeMergeForumPost removes the PR's Discord card completely so addressed items leave zero
-// clutter in the channel until another decision is needed:
-//   - In a regular #text channel: deletes the message (falling back to Slate edit on 403).
-//   - In a Forum channel: deletes the thread (falling back to Slate edit + locked archive on 403).
-func (s *Server) removeMergeForumPost(ctx context.Context, ws *store.Workspace, num int, fallbackThreadID, note string) {
-	s.mergeDiscordMu.Lock()
-	defer s.mergeDiscordMu.Unlock()
-	s.removeMergeForumPostLocked(ctx, ws, num, fallbackThreadID, note)
-}
-
-func (s *Server) removeMergeForumPostLocked(ctx context.Context, ws *store.Workspace, num int, fallbackThreadID, note string) {
-	channelID, _, _, _ := s.mergeQueueConfig(ws.ID)
-	if channelID == "" {
-		return
-	}
-	b, _ := s.bot(ws)
-	if b == nil {
-		return
-	}
-	it, err := s.st.MergeReadyPR(ws.ID, num)
-	if err != nil {
-		return
-	}
-	vals, err := s.st.CaseValues(it.CaseUUID)
-	if err != nil {
-		return
-	}
-	savedCh, msgID, _ := strings.Cut(vals["merge_ready:forum_post"], ":")
-	if vals["merge_ready:archived"] == "1" && savedCh == "" && fallbackThreadID == "" {
-		return
-	}
-	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
-	// Text channel path: NEVER delete the channel itself — delete only the PR's card message!
-	if !s.isMergeChannelForum(cctx, b, channelID) || savedCh == channelID {
-		targetCh := savedCh
-		if targetCh == "" {
-			targetCh = channelID
-		}
-		if msgID == "" {
-			return
-		}
-		if err := b.Delete(cctx, targetCh, msgID); err == nil {
-			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:forum_post", "", "merge_ready")
-			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", "", "merge_ready")
-			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:archived", "1", "merge_ready")
-			return
-		} else {
-			log.Printf("deleting merge-ready message %s/%s for %s #%d failed (%v); falling back to edit", targetCh, msgID, ws.Name, num, err)
-			superRef, _ := s.workspaceSuperModel(ws)
-			card := s.buildMergeCard(ws, *it, superRef, wsTestInfo{})
-			_ = b.Edit(cctx, targetCh, msgID, s.mergeReadyDiscordMessage(ws, card, note))
-			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:forum_post", "", "merge_ready")
-			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", "", "merge_ready")
-			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:archived", "1", "merge_ready")
-			return
-		}
-	}
-
-	// Forum channel path: delete the forum thread (or edit + lock & archive on 403).
-	threadID := savedCh
-	if threadID == "" {
-		threadID = fallbackThreadID
-	}
-	if threadID == "" || threadID == channelID {
-		return
-	}
-	if err := b.DeleteThread(cctx, threadID); err == nil {
-		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:forum_post", "", "merge_ready")
-		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", "", "merge_ready")
-		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:archived", "1", "merge_ready")
-		return
-	} else {
-		log.Printf("deleting merge-ready forum thread %s for %s #%d failed (%v); falling back to archive", threadID, ws.Name, num, err)
-	}
-
-	superRef, _ := s.workspaceSuperModel(ws)
-	card := s.buildMergeCard(ws, *it, superRef, wsTestInfo{})
-	if msgID != "" {
-		_ = b.Edit(cctx, threadID, msgID, s.mergeReadyDiscordMessage(ws, card, note))
-	}
-	mergedTags := matchingMergeForumTags(cctx, b, channelID, ws.Name, "merged", card)
-	if err := b.ArchiveThread(cctx, threadID, mergedTags, true); err != nil {
-		log.Printf("archiving merge-ready forum thread %s for %s #%d: %v", threadID, ws.Name, num, err)
-		return
-	}
-	_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:forum_post", "", "merge_ready")
-	_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:notified", "", "merge_ready")
-	_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:archived", "1", "merge_ready")
-}
-
-// conciseAuthorHistory distills explore.summary's author blurb into a single short, clean clause
-// for Discord cards (stripping redundant standing prefixes like "CONTRIBUTOR · " and verbose notes).
-func conciseAuthorHistory(raw, standing string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	// Strip leading GitHub association prefixes already shown in AuthorStanding.
-	for _, pfx := range []string{
-		"FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "CONTRIBUTOR", "COLLABORATOR", "MEMBER", "OWNER", "NONE",
-		standing,
-	} {
-		if pfx == "" {
-			continue
-		}
-		if len(s) >= len(pfx) && strings.EqualFold(s[:len(pfx)], pfx) {
-			rest := strings.TrimSpace(s[len(pfx):])
-			rest = strings.TrimLeft(rest, "·,;:-–— ")
-			s = strings.TrimSpace(rest)
-		}
-	}
-	if s == "" {
-		return ""
-	}
-	// Keep the first high-signal segment (before " · " or verbose ", mostly ..." / "commit authored").
-	if i := strings.Index(s, " · "); i > 0 {
-		s = strings.TrimSpace(s[:i])
-	}
-	if i := strings.Index(strings.ToLower(s), ", mostly "); i > 0 {
-		s = strings.TrimSpace(s[:i])
-	}
-	if i := strings.Index(strings.ToLower(s), ", only "); i > 0 {
-		s = strings.TrimSpace(s[:i])
-	}
-	if r := []rune(s); len(r) > 72 {
-		cut := string(r[:69])
-		if sp := strings.LastIndex(cut, " "); sp > 40 {
-			cut = cut[:sp]
-		}
-		s = strings.TrimRight(cut, ",;: ") + "…"
-	}
-	return s
-}
-
-// discordLabelANSIColor maps a GitHub label name to the closest Discord ANSI SGR color matching
-// its GitHub label color (red=bug/P0/P1, green=performance, yellow=P2/exp, blue=docs/area,
-// magenta=model/community, cyan=enhancement, white=neutral/touched areas).
-func discordLabelANSIColor(name string) string {
-	low := strings.ToLower(strings.TrimSpace(name))
-	switch labelTone(low) {
-	case "prio-p1", "bug":
-		return "\x1b[1;31m" // red
-	case "perf":
-		return "\x1b[1;32m" // green (#0E8A16 on GitHub)
-	case "prio-p2", "exp":
-		return "\x1b[1;33m" // yellow
-	case "docs", "area":
-		return "\x1b[1;34m" // blue
-	case "model":
-		return "\x1b[1;35m" // magenta/purple
-	case "feat":
-		return "\x1b[1;36m" // cyan (#a2eeef on GitHub)
-	}
-	switch low {
-	case "help wanted":
-		return "\x1b[1;32m" // teal/green
-	case "invalid":
-		return "\x1b[1;33m" // yellow
-	case "good first issue", "question", "community":
-		return "\x1b[1;35m" // purple/pink
-	default:
-		return "\x1b[0;37m" // crisp white
-	}
-}
-
-// formatDiscordANSITags renders a single-line Discord ```ansi block combining GitHub labels
-// (colored to match GitHub) and touched subsystems (deduplicated, max 8, excluding triage:*).
-// On Discord Mobile ANSI escapes are stripped automatically, leaving clean monospace text.
-func formatDiscordANSITags(touches, labels []string) string {
-	const (
-		ansiReset = "\x1b[0m"
-		ansiSep   = " \x1b[0;30m·\x1b[0m "
-	)
-	clean := strings.NewReplacer("`", "'", "\n", " ", "\r", " ", "\x1b", "")
-	var colored []string
-	seen := map[string]bool{}
-	add := func(raw, color string) {
-		v := strings.TrimSpace(clean.Replace(raw))
-		low := strings.ToLower(v)
-		if v == "" || seen[low] || len(colored) >= 8 {
-			return
-		}
-		seen[low] = true
-		colored = append(colored, color+v+ansiReset)
-	}
-	for _, l := range labels {
-		low := strings.ToLower(strings.TrimSpace(l))
-		if low == "" || strings.HasPrefix(low, "triage:") {
-			continue
-		}
-		add(l, discordLabelANSIColor(l))
-	}
-	for _, t := range touches {
-		add(t, "\x1b[0;37m")
-	}
-	if len(colored) == 0 {
-		return ""
-	}
-	return "```ansi\n" + strings.Join(colored, ansiSep) + "\n```"
-}
-
-// mergeReadyDiscordMessage builds a clean, low-clutter Discord Components V2 card (Container +
-// full-width Header + ANSI tags + Status/Author/Risk + Purpose + ActionRow) tailored for rapid scanning.
-func (s *Server) mergeReadyDiscordMessage(ws *store.Workspace, card mergeCard, addressedNote string) discord.Message {
-	const (
-		accentGreen = 0x22c55e // 🟢 Ready to Merge
-		accentAmber = 0xf59e0b // 🟡 Pending CI approval (or CI failed)
-		accentRed   = 0xef4444 // 🔴 Needs Rebase (merge conflicts)
-		accentSlate = 0x64748b // Addressed / archived fallback
-	)
-	accent := accentGreen
-	if addressedNote != "" {
-		accent = accentSlate
-	} else if card.HasConflicts {
-		accent = accentRed
-	} else if card.CIAwaitingApproval || card.CIFailed {
-		accent = accentAmber
-	}
-
-	// Block 1:
-	//   1) Full-width clickable PR title (with ":" instead of em-dash)
-	//   2) Colored ```ansi tags strip (GitHub labels + touched areas, right below the title link)
-	//   3) Action needed (Needs Rebase / Needs CI approval / Ready to Merge) + Diff
-	//   4) Author: 👤 **gh_name** · <@discord_id> · standing · concise history
-	//   5) Merge Risk on its own line with colored dot in front
-	safeTitle := strings.NewReplacer("[", "(", "]", ")").Replace(strings.TrimSpace(card.Title))
-	headerLines := []string{
-		fmt.Sprintf("### [%s #%d: %s](%s)", card.RepoShort, card.Number, safeTitle, card.PRURL),
-	}
-
-	if addressedNote != "" {
-		headerLines = append(headerLines, "✅ "+addressedNote)
-	} else {
-		if tagBlock := formatDiscordANSITags(card.Touches, card.Labels); tagBlock != "" {
-			headerLines = append(headerLines, tagBlock)
-		}
-
-		var sigParts []string
-		switch {
-		case card.HasConflicts:
-			sigParts = append(sigParts, "**Needs Rebase**")
-		case card.CIAwaitingApproval:
-			sigParts = append(sigParts, "**Needs CI approval**")
-		default:
-			sigParts = append(sigParts, "**Ready to Merge**")
-		}
-		if !card.CIAwaitingApproval && !card.HasConflicts {
-			if card.CIFailed {
-				sigParts = append(sigParts, "✗ **CI Failed**")
-			} else {
-				for _, gp := range card.GitHubGatePills {
-					if strings.Contains(gp.Label, "CI") {
-						sigParts = append(sigParts, gp.Label)
-						break
-					}
-				}
-			}
-		}
-		sigParts = append(sigParts, fmt.Sprintf("`+%d / -%d`", card.Additions, card.Deletions))
-		headerLines = append(headerLines, strings.Join(sigParts, " · "))
-
-		if card.Author != "" {
-			var authorParts []string
-			authorParts = append(authorParts, fmt.Sprintf("👤 **%s**", card.Author))
-			if card.AuthorDiscordID != "" {
-				// Native clickable Discord mention pill right after the GitHub handle (opens profile + DM box
-				// on click, zero ping because allowed_mentions.parse is always empty).
-				authorParts = append(authorParts, fmt.Sprintf("<@%s>", card.AuthorDiscordID))
-			} else if card.AuthorDiscord != "" {
-				authorParts = append(authorParts, "@"+card.AuthorDiscord)
-			}
-			if card.AuthorStanding != "" {
-				authorParts = append(authorParts, card.AuthorStanding)
-			}
-			if hist := conciseAuthorHistory(card.AuthorHistory, card.AuthorStanding); hist != "" {
-				authorParts = append(authorParts, hist)
-			}
-			headerLines = append(headerLines, strings.Join(authorParts, " · "))
-		}
-		if card.MergeRiskLabel != "" {
-			riskDot := "🟢"
-			switch card.MergeRiskTone {
-			case "risk-med":
-				riskDot = "🟡"
-			case "risk-high":
-				riskDot = "🔴"
-			}
-			headerLines = append(headerLines, fmt.Sprintf("%s **Merge Risk:** `%s`", riskDot, card.MergeRiskLabel))
-		}
-	}
-
-	// Block 2: Description (plain-English Purpose), followed by reviewer model and open findings.
-	var bodyLines []string
-	if addressedNote == "" {
-		if card.PurposePlain != "" {
-			bodyLines = append(bodyLines, card.PurposePlain)
-		} else if len(card.Bullets) > 0 {
-			bodyLines = append(bodyLines, card.Bullets[0])
-		}
-
-		var subParts []string
-		if card.FinalModel != "" {
-			subParts = append(subParts, "Reviewed by "+card.FinalModel)
-		} else if card.ModelsSummary != "" {
-			subParts = append(subParts, "Reviewed by "+card.ModelsSummary)
-		}
-		if len(card.Findings) > 0 {
-			var openParts []string
-			for _, f := range card.Findings {
-				if f.Count > 0 {
-					lbl := strings.ToLower(f.Label)
-					if f.Count == 1 {
-						lbl = strings.TrimSuffix(lbl, "s")
-					}
-					openParts = append(openParts, fmt.Sprintf("%d %s", f.Count, lbl))
-				}
-			}
-			if len(openParts) > 0 {
-				subParts = append(subParts, strings.Join(openParts, " · "))
-			} else {
-				subParts = append(subParts, "0 open items")
-			}
-		}
-		if card.ShortSHA != "" {
-			subParts = append(subParts, card.ShortSHA)
-		}
-		if len(subParts) > 0 {
-			if len(bodyLines) > 0 {
-				bodyLines = append(bodyLines, "")
-			}
-			bodyLines = append(bodyLines, "-# "+strings.Join(subParts, " · "))
-		}
-	}
-
-	// Block 3: Clean single bottom ActionRow (all actions together, no cramped header button).
-	shaPrefix := card.HeadSHA
-	if len(shaPrefix) > 12 {
-		shaPrefix = shaPrefix[:12]
-	}
-	var actionButtons []map[string]any
-	if addressedNote != "" {
-		actionButtons = append(actionButtons, map[string]any{
-			"type": 2, "style": 2, "label": "Addressed", "custom_id": "mr:done", "disabled": true,
-		})
-	} else {
-		switch {
-		case card.HasConflicts:
-			if !card.RebaseRequested {
-				actionButtons = append(actionButtons, map[string]any{
-					"type": 2, "style": 1, "label": "Ask Author to Rebase", "custom_id": fmt.Sprintf("rb:%d:%d:%s", ws.ID, card.Number, shaPrefix),
-				})
-			}
-			actionButtons = append(actionButtons, map[string]any{
-				"type": 2, "style": 5, "label": "View on GitHub", "url": card.PRURL + "#partial-pull-merging",
-			})
-		case card.CIAwaitingApproval:
-			actionButtons = append(actionButtons, map[string]any{
-				"type": 2, "style": 5, "label": "Approve CI on GitHub", "url": card.PRURL + "#partial-pull-merging",
-			})
-		default:
-			actionButtons = append(actionButtons, map[string]any{
-				"type": 2, "style": 5, "label": "Merge on GitHub", "url": card.PRURL + "#partial-pull-merging",
-			})
-		}
-
-		rwStyle := 1
-		if card.HasConflicts && !card.RebaseRequested {
-			rwStyle = 2
-		}
-		actionButtons = append(actionButtons, map[string]any{
-			"type": 2, "style": rwStyle, "label": "Request Re-Work", "custom_id": fmt.Sprintf("rw:%d:%d:%s", ws.ID, card.Number, shaPrefix),
-		})
-		if card.CanSuperReview && !card.AlreadySuper {
-			lbl := "Frontier Review"
-			if card.SuperModelLabel != "" {
-				cand := "Frontier Review (" + card.SuperModelLabel + ")"
-				if len(cand) <= 75 {
-					lbl = cand
-				}
-			}
-			actionButtons = append(actionButtons, map[string]any{
-				"type": 2, "style": 2, "label": lbl, "custom_id": fmt.Sprintf("fr:%d:%d:%s", ws.ID, card.Number, shaPrefix),
-			})
-		}
-	}
-	if base := strings.TrimRight(s.siteAddress(), "/"); base != "" {
-		showParam := ""
-		switch {
-		case card.HasConflicts:
-			showParam = "?show=blocked"
-		case card.CIAwaitingApproval:
-			showParam = "?show=awaiting_ci"
-		}
-		actionButtons = append(actionButtons, map[string]any{
-			"type": 2, "style": 5, "label": "Scorecard", "url": fmt.Sprintf("%s%s/merge-ready%s#pr-%d", base, ws.Path(), showParam, card.Number),
-		})
-	}
-	if addressedNote == "" && card.CIFailed && !card.CIAwaitingApproval && !card.HasConflicts && card.CIURL != "" && len(actionButtons) < 5 {
-		actionButtons = append(actionButtons, map[string]any{
-			"type": 2, "style": 5, "label": "CI Logs", "url": card.CIURL,
-		})
-	}
-
-	inner := []any{
-		map[string]any{"type": 10, "content": strings.Join(headerLines, "\n")},
-	}
-	if len(bodyLines) > 0 {
-		inner = append(inner,
-			map[string]any{"type": 14, "divider": true, "spacing": 1},
-			map[string]any{"type": 10, "content": strings.Join(bodyLines, "\n")},
-		)
-	}
-	if len(actionButtons) > 0 {
-		inner = append(inner, map[string]any{"type": 14, "divider": true, "spacing": 1})
-		if addressedNote == "" {
-			inner = append(inner, map[string]any{"type": 10, "content": "-# Maintainer actions"})
-		}
-		inner = append(inner, map[string]any{"type": 1, "components": actionButtons})
-	}
-
-	container := map[string]any{
-		"type":         17, // Container
-		"accent_color": accent,
-		"components":   inner,
-	}
-	return discord.Message{Components: []any{container}}
-}
-
-// discordMemberCanAct reports whether a Discord interaction caller is authorized to trigger
-// privileged PR actions (Request Re-Work / Frontier Review / Merge): server admin
-// (ADMINISTRATOR=0x8 or MANAGE_GUILD=0x20) OR holder of the workspace's configured DiscordMergeRole.
-func discordMemberCanAct(permsStr string, roles []string, requiredRole string) bool {
-	if requiredRole != "" && slices.Contains(roles, requiredRole) {
-		return true
-	}
-	if perms, err := strconv.ParseUint(permsStr, 10, 64); err == nil {
-		const permAdmin = 0x8
-		const permManageGuild = 0x20
-		if perms&(permAdmin|permManageGuild) != 0 {
-			return true
-		}
-	}
-	return false
-}
-
-type discordMergeAction struct {
-	action    string
-	targetWS  *store.Workspace
-	num       int
-	btnSHA    string
-	who       string
-	channelID string
-}
-
-type discordMemberPayload struct {
-	User        discordUser `json:"user"`
-	Permissions string      `json:"permissions"`
-	Roles       []string    `json:"roles"`
-}
-
-func (s *Server) resolveDiscordMergeAction(w http.ResponseWriter, ws *store.Workspace, channelID, customID string, member *discordMemberPayload, user *discordUser) (*discordMergeAction, bool) {
-	var u discordUser
-	var perms string
-	var roles []string
-	if member != nil {
-		u, perms, roles = member.User, member.Permissions, member.Roles
-	} else if user != nil {
-		u = *user
-	}
-	if u.ID == "" || u.Bot {
-		w.Write(discord.Private("Only a human maintainer can use this action."))
-		return nil, false
-	}
-	parts := strings.Split(customID, ":")
-	if len(parts) < 4 {
-		w.Write(discord.Private("This button is no longer valid."))
-		return nil, false
-	}
-	action := parts[0]
-	targetWSID, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil || targetWSID <= 0 {
-		w.Write(discord.Private("Invalid workspace on action."))
-		return nil, false
-	}
-	// Resolve target workspace; when multiple repos share one Discord bot application (same public
-	// key), Discord sends clicks to that app's single Interactions Endpoint URL, so allow cross-repo
-	// dispatch strictly when both workspaces share the exact verified public key.
-	targetWS := ws
-	if targetWSID != ws.ID {
-		other, oerr := s.st.WorkspaceByID(targetWSID)
-		if oerr != nil {
-			w.Write(discord.Private("That workspace no longer exists."))
-			return nil, false
-		}
-		_, sigKey, _ := s.st.DiscordBot(ws.ID)
-		_, otherKey, _ := s.st.DiscordBot(other.ID)
-		if sigKey == "" || otherKey != sigKey {
-			w.Write(discord.Private("This action does not belong to this Discord application."))
-			return nil, false
-		}
-		targetWS = other
-	}
-	_, reqRole, _, _ := s.mergeQueueConfig(targetWS.ID)
-	if !discordMemberCanAct(perms, roles, reqRole) {
-		w.Write(discord.Private("Only Discord server admins or the configured maintainer role can run this action from Discord. Use the Autobot Merge Dashboard instead."))
-		return nil, false
-	}
-	num, err := strconv.Atoi(parts[2])
-	if err != nil || num <= 0 {
-		w.Write(discord.Private("Invalid pull request number."))
-		return nil, false
-	}
-	who := u.GlobalName
-	if who == "" {
-		who = u.Username
-	}
-	return &discordMergeAction{
-		action:    action,
-		targetWS:  targetWS,
-		num:       num,
-		btnSHA:    parts[3],
-		who:       who,
-		channelID: channelID,
-	}, true
-}
-
-// mergeReadyClick handles interactive Discord button clicks:
-//   - "rw:<wsID>:<num>:<sha>" → opens native Discord Modal for Request Re-Work
-//   - "fr:<wsID>:<num>:<sha>" → opens native Discord Modal for steered Frontier Review
-//   - legacy "mr:..." / "sr:..." kept for backward compatibility with existing posts
-func (s *Server) mergeReadyClick(w http.ResponseWriter, ws *store.Workspace, body []byte) {
-	var in struct {
-		ChannelID string `json:"channel_id"`
-		Data      struct {
-			CustomID string `json:"custom_id"`
-		} `json:"data"`
-		Member *discordMemberPayload `json:"member"`
-		User   *discordUser          `json:"user"`
-	}
-	_ = json.Unmarshal(body, &in)
-	act, ok := s.resolveDiscordMergeAction(w, ws, in.ChannelID, in.Data.CustomID, in.Member, in.User)
-	if !ok {
-		return
-	}
-
-	switch act.action {
-	case "rw":
-		w.Write(discord.Modal(
-			fmt.Sprintf("rwm:%d:%d:%s", act.targetWS.ID, act.num, act.btnSHA),
-			fmt.Sprintf("Request Re-Work — #%d", act.num),
-			"note",
-			"What should Autobot ask to rework?",
-			"e.g. Fix the nits, address simplify items, add a regression test...",
-			true,
-		))
-		return
-
-	case "fr":
-		w.Write(discord.Modal(
-			fmt.Sprintf("frm:%d:%d:%s", act.targetWS.ID, act.num, act.btnSHA),
-			fmt.Sprintf("Frontier Review — #%d", act.num),
-			"steering",
-			"Optional steering for Frontier Review",
-			"Leave blank for a standard deep review, or focus on specific files/risks...",
-			false,
-		))
-		return
-
-	case "rb":
-		token, err := s.token(act.targetWS)
-		if err != nil || token == "" {
-			w.Write(discord.Private("This workspace has no GitHub token configured."))
-			return
-		}
-		it, err := s.st.MergeReadyPR(act.targetWS.ID, act.num)
-		if err != nil {
-			w.Write(discord.Private(fmt.Sprintf("Pull request #%d could not be loaded (it may already be closed).", act.num)))
-			return
-		}
-		baseRef := strings.TrimSpace(it.BaseRef)
-		if baseRef == "" {
-			baseRef = "main"
-		}
-		commentBody := rebaseRequestComment(it.Author, baseRef)
-		w.Write(discord.Private(fmt.Sprintf("Asking @%s to rebase PR #%d onto `%s` (GitHub + Discord DM, 7-day auto-close notice) and removing this card until they push.", it.Author, act.num, baseRef)))
-		go func(wsCopy *store.Workspace, itemCopy store.MergeReadyItem, tok, msgBody, base, who, threadID string) {
-			defer survive("discord rebase click", nil)
-			bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if _, _, cerr := s.gh.Comment(bgCtx, tok, wsCopy.Name, itemCopy.Number, msgBody); cerr != nil {
-				log.Printf("discord rebase comment (%s #%d): %v", wsCopy.Name, itemCopy.Number, cerr)
-				if b, _ := s.bot(wsCopy); b != nil && threadID != "" {
-					_, _ = b.Send(bgCtx, threadID, discord.Message{Text: fmt.Sprintf("⚠️ Could not post rebase request on PR #%d: %v", itemCopy.Number, cerr)})
-				}
-				return
-			}
-			shaMark := itemCopy.HeadSHA
-			if shaMark == "" {
-				shaMark = "requested"
-			}
-			_ = s.st.SetCaseValue(itemCopy.CaseUUID, "rebase_requested_sha", shaMark, "rebase")
-			_ = s.st.SetCaseValue(itemCopy.CaseUUID, "rebase_requested_at", s.clockNow().UTC().Format(time.RFC3339), "rebase")
-			if itemCopy.HeadSHA != "" {
-				_ = s.st.SetCaseValue(itemCopy.CaseUUID, "merge_ready:dismissed_sha", itemCopy.HeadSHA, "merge_ready")
-			}
-			s.sendAuthorDiscordDM(bgCtx, wsCopy, itemCopy.Author, itemCopy.AuthorDiscord, "", rebaseRequestDM(wsCopy.Name, itemCopy.Number, itemCopy.Title, base))
-			_ = s.st.AddEvent(wsCopy.ID, nil, fmt.Sprintf("asked @%s to rebase pull request #%d onto %s via Discord by %s", itemCopy.Author, itemCopy.Number, base, who))
-			s.removeMergeForumPost(bgCtx, wsCopy, itemCopy.Number, threadID, fmt.Sprintf("Asked @%s to rebase (%s)", itemCopy.Author, who))
-		}(act.targetWS, *it, token, commentBody, baseRef, act.who, act.channelID)
-		return
-
-	case "mr":
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		token, err := s.token(act.targetWS)
-		if err != nil || token == "" {
-			w.Write(discord.Private("This workspace has no GitHub token configured."))
-			return
-		}
-		it, err := s.st.MergeReadyPR(act.targetWS.ID, act.num)
-		if err != nil {
-			w.Write(discord.Private(fmt.Sprintf("Pull request #%d could not be loaded (it may already be closed).", act.num)))
-			return
-		}
-		if act.btnSHA != "" && it.HeadSHA != "" && !strings.HasPrefix(it.HeadSHA, act.btnSHA) {
-			w.Write(discord.Private(fmt.Sprintf("New commits were pushed to PR #%d since this alert (expected `%s`, now `%s`). Review the latest run in Autobot before merging.", act.num, act.btnSHA, it.HeadSHA[:min(7, len(it.HeadSHA))])))
-			return
-		}
-		mergedSHA, err := s.gh.MergePullRequest(ctx, token, act.targetWS.Name, act.num, it.HeadSHA, "squash")
-		if err != nil {
-			w.Write(discord.Private(fmt.Sprintf("Could not merge PR #%d: %v", act.num, err)))
-			return
-		}
-		_ = s.st.MarkItemMerged(act.targetWS.ID, act.num)
-		_ = s.st.AddEvent(act.targetWS.ID, nil, fmt.Sprintf("merged pull request #%d (squash) via Discord by %s", act.num, act.who))
-		superRef, _ := s.workspaceSuperModel(act.targetWS)
-		card := s.buildMergeCard(act.targetWS, *it, superRef, wsTestInfo{})
-		short := mergedSHA
-		if len(short) > 7 {
-			short = short[:7]
-		}
-		note := fmt.Sprintf("Merged (squash) by **%s** on Discord", act.who)
-		if short != "" {
-			note += " (`" + short + "`)"
-		}
-		w.Write(discord.Update(s.mergeReadyDiscordMessage(act.targetWS, card, note)))
-		go func(fallbackThread string) {
-			if strings.HasPrefix(discord.API, "https://discord.com") {
-				time.Sleep(1500 * time.Millisecond)
-			}
-			s.removeMergeForumPost(context.Background(), act.targetWS, act.num, fallbackThread, note)
-		}(act.channelID)
-
-	case "sr":
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		newRunID, err := s.startSuperReviewForPR(ctx, act.targetWS, act.num, act.who+" (Discord)", "")
-		if err != nil {
-			w.Write(discord.Private(fmt.Sprintf("Could not start Frontier Review for PR #%d: %v", act.num, err)))
-			return
-		}
-		if it, ierr := s.st.MergeReadyPR(act.targetWS.ID, act.num); ierr == nil && it != nil && it.HeadSHA != "" {
-			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:dismissed_sha", "super:"+it.HeadSHA, "merge_ready")
-		}
-		runLink := fmt.Sprintf("run #%d", newRunID)
-		if base := strings.TrimRight(s.siteAddress(), "/"); base != "" {
-			runLink = fmt.Sprintf("[run #%d](%s%s/workflow-runs/%d)", newRunID, base, act.targetWS.Path(), newRunID)
-		}
-		w.Write(discord.Private(fmt.Sprintf("Started Frontier Review for PR #%d (%s). Removing this post until the new review finishes.", act.num, runLink)))
-		go func(fallbackThread string) {
-			if strings.HasPrefix(discord.API, "https://discord.com") {
-				time.Sleep(1500 * time.Millisecond)
-			}
-			s.removeMergeForumPost(context.Background(), act.targetWS, act.num, fallbackThread, fmt.Sprintf("Frontier Review started by **%s** — awaiting results", act.who))
-		}(act.channelID)
-
-	default:
-		w.Write(discord.Private("Unknown action."))
-	}
-}
-
-// mergeReadyModalSubmit handles Discord MODAL_SUBMIT (type 5) payloads for:
-//   - "rwm:<wsID>:<num>:<sha>" → Autobot drafts & posts the re-work comment and removes the post
-//   - "frm:<wsID>:<num>:<sha>" → launches steered Frontier Review and removes the post until done
-func (s *Server) mergeReadyModalSubmit(w http.ResponseWriter, ws *store.Workspace, body []byte) {
-	var in struct {
-		ChannelID string `json:"channel_id"`
-		Data      struct {
-			CustomID   string `json:"custom_id"`
-			Components []struct {
-				Components []struct {
-					CustomID string `json:"custom_id"`
-					Value    string `json:"value"`
-				} `json:"components"`
-			} `json:"components"`
-		} `json:"data"`
-		Member *discordMemberPayload `json:"member"`
-		User   *discordUser          `json:"user"`
-	}
-	_ = json.Unmarshal(body, &in)
-	act, ok := s.resolveDiscordMergeAction(w, ws, in.ChannelID, in.Data.CustomID, in.Member, in.User)
-	if !ok {
-		return
-	}
-	fieldVal := func(id string) string {
-		for _, row := range in.Data.Components {
-			for _, comp := range row.Components {
-				if comp.CustomID == id {
-					return strings.TrimSpace(comp.Value)
-				}
-			}
-		}
-		return ""
-	}
-
-	switch act.action {
-	case "rwm":
-		note := fieldVal("note")
-		if note == "" {
-			w.Write(discord.Private("Enter a brief instruction telling Autobot what needs re-work (e.g. \"Fix the nits\")."))
-			return
-		}
-		token, err := s.token(act.targetWS)
-		if err != nil || token == "" {
-			w.Write(discord.Private("This workspace has no GitHub token configured."))
-			return
-		}
-		it, err := s.st.MergeReadyPR(act.targetWS.ID, act.num)
-		if err != nil {
-			w.Write(discord.Private(fmt.Sprintf("Pull request #%d could not be loaded (it may already be closed).", act.num)))
-			return
-		}
-		if act.btnSHA != "" && it.HeadSHA != "" && !strings.HasPrefix(it.HeadSHA, act.btnSHA) {
-			w.Write(discord.Private(fmt.Sprintf("New commits were pushed to PR #%d since this card (expected `%s`, now `%s`).", act.num, act.btnSHA, it.HeadSHA[:min(7, len(it.HeadSHA))])))
-			return
-		}
-		// Reply immediately within Discord's 3-second interaction window, then draft via LLM,
-		// post to GitHub as Autobot, and remove the Discord post asynchronously.
-		w.Write(discord.Private(fmt.Sprintf("Got it — Autobot is drafting and posting the re-work comment on PR #%d and removing this post.", act.num)))
-		go func(wsCopy *store.Workspace, itemCopy store.MergeReadyItem, tok, directive, who, threadID string) {
-			defer survive("discord rework modal", nil)
-			bgCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-			defer cancel()
-			commentBody, modelUsed, derr := s.draftReworkComment(bgCtx, wsCopy, &itemCopy, directive)
-			if derr != nil {
-				log.Printf("discord rework draft (%s #%d): %v", wsCopy.Name, itemCopy.Number, derr)
-				if b, _ := s.bot(wsCopy); b != nil && threadID != "" {
-					_, _ = b.Send(bgCtx, threadID, discord.Message{Text: fmt.Sprintf("⚠️ Could not draft re-work comment for PR #%d: %v", itemCopy.Number, derr)})
-				}
-				return
-			}
-			if _, _, cerr := s.gh.Comment(bgCtx, tok, wsCopy.Name, itemCopy.Number, commentBody); cerr != nil {
-				log.Printf("discord rework post (%s #%d): %v", wsCopy.Name, itemCopy.Number, cerr)
-				if b, _ := s.bot(wsCopy); b != nil && threadID != "" {
-					_, _ = b.Send(bgCtx, threadID, discord.Message{Text: fmt.Sprintf("⚠️ Could not post re-work comment on PR #%d: %v", itemCopy.Number, cerr)})
-				}
-				return
-			}
-			_ = s.st.SetCaseValue(itemCopy.CaseUUID, "rework_request", commentBody, "rework")
-			if itemCopy.HeadSHA != "" {
-				_ = s.st.SetCaseValue(itemCopy.CaseUUID, "rework_request_sha", itemCopy.HeadSHA, "rework")
-				_ = s.st.SetCaseValue(itemCopy.CaseUUID, "merge_ready:dismissed_sha", itemCopy.HeadSHA, "merge_ready")
-			}
-			_ = s.st.AddEvent(wsCopy.ID, nil, fmt.Sprintf("requested re-work on pull request #%d via Discord by %s (Autobot drafted via %s)", itemCopy.Number, who, modelUsed))
-			s.removeMergeForumPost(bgCtx, wsCopy, itemCopy.Number, threadID, fmt.Sprintf("Re-work requested by **%s** on Discord", who))
-		}(act.targetWS, *it, token, note, act.who, act.channelID)
-
-	case "frm":
-		steering := fieldVal("steering")
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		newRunID, err := s.startSuperReviewForPR(ctx, act.targetWS, act.num, act.who+" (Discord)", steering)
-		if err != nil {
-			w.Write(discord.Private(fmt.Sprintf("Could not start Frontier Review for PR #%d: %v", act.num, err)))
-			return
-		}
-		if it, ierr := s.st.MergeReadyPR(act.targetWS.ID, act.num); ierr == nil && it != nil && it.HeadSHA != "" {
-			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:dismissed_sha", "super:"+it.HeadSHA, "merge_ready")
-		}
-		runLink := fmt.Sprintf("run #%d", newRunID)
-		if base := strings.TrimRight(s.siteAddress(), "/"); base != "" {
-			runLink = fmt.Sprintf("[run #%d](%s%s/workflow-runs/%d)", newRunID, base, act.targetWS.Path(), newRunID)
-		}
-		w.Write(discord.Private(fmt.Sprintf("Started Frontier Review for PR #%d (%s). Removing this post until the new review finishes.", act.num, runLink)))
-		go func(fallbackThread string) {
-			if strings.HasPrefix(discord.API, "https://discord.com") {
-				time.Sleep(1500 * time.Millisecond)
-			}
-			s.removeMergeForumPost(context.Background(), act.targetWS, act.num, fallbackThread, fmt.Sprintf("Frontier Review started by **%s** — awaiting results", act.who))
-		}(act.channelID)
-
-	default:
-		w.Write(discord.Private("Unknown modal action."))
-	}
-}
-
 const (
-	conflictNudgeDelay  = 48 * time.Hour     // wait 2 days of merge conflicts before nudging author
-	conflictCloseDelay  = 7 * 24 * time.Hour // wait 7 days after rebase nudge before auto-closing
-	conflictHerdEvery   = 10 * time.Minute   // GraphQL conflict scan cadence per workspace
-	chatPurgeMaxAge     = 24 * time.Hour     // delete non-bot, non-pinned messages in #autobot after 24h
-	chatPurgeEvery      = 10 * time.Minute   // non-bot chat sweep cadence per #text merge channel
-	maxHerdActionsSweep = 5                  // burst cap on nudges/closes per workspace per sweep
+	conflictHerdEvery   = 10 * time.Minute // GraphQL conflict scan cadence per workspace
+	maxHerdActionsSweep = 5                // default burst cap on conflict triggers per workspace per sweep
 )
 
 func (s *Server) clockNow() time.Time {
@@ -4728,159 +3034,9 @@ func rebaseRequestComment(author, baseRef string) string {
 	)
 }
 
-func rebaseRequestDM(wsName string, number int, title, baseRef string) string {
-	if strings.TrimSpace(baseRef) == "" {
-		baseRef = "main"
-	}
-	prURL := fmt.Sprintf("https://github.com/%s/pull/%d", wsName, number)
-	label := fmt.Sprintf("**%s #%d**", wsName, number)
-	if t := strings.TrimSpace(title); t != "" {
-		label += fmt.Sprintf(" (%s)", t)
-	}
-	return fmt.Sprintf(
-		"Hi! Your PR %s currently has merge conflicts with `%s`:\n%s\n\n"+
-			"Could you please rebase onto `%s` and push an update when you get a chance? "+
-			"If it isn't rebased within **7 days**, Autobot will automatically close it (you can always rebase and reopen it anytime).",
-		label, baseRef, prURL, baseRef,
-	)
-}
-
-func autoCloseConflictComment(author, baseRef string) string {
-	if strings.TrimSpace(baseRef) == "" {
-		baseRef = "main"
-	}
-	mention := ""
-	if strings.TrimSpace(author) != "" {
-		mention = "@" + strings.TrimSpace(author) + " "
-	}
-	return fmt.Sprintf(
-		"Hi %s— closing this PR automatically because it has remained un-rebased with merge conflicts against `%s` for 7 days since the rebase reminder.\n\n"+
-			"Whenever you're ready, feel free to rebase onto `%s` and reopen it — Autobot will automatically pick it back up!",
-		mention, baseRef, baseRef,
-	)
-}
-
-func autoCloseConflictDM(wsName string, number int, title, baseRef string) string {
-	if strings.TrimSpace(baseRef) == "" {
-		baseRef = "main"
-	}
-	prURL := fmt.Sprintf("https://github.com/%s/pull/%d", wsName, number)
-	label := fmt.Sprintf("**%s #%d**", wsName, number)
-	if t := strings.TrimSpace(title); t != "" {
-		label += fmt.Sprintf(" (%s)", t)
-	}
-	return fmt.Sprintf(
-		"Heads up: Autobot just closed %s after 7 days with unresolved merge conflicts against `%s`:\n%s\n\n"+
-			"Feel free to rebase onto `%s` and reopen it anytime!",
-		label, baseRef, prURL, baseRef,
-	)
-}
-
-// sendAuthorDiscordDM resolves an author's Discord handle (from explicitHandle, PR body, or their
-// previous PRs) to a guild member ID and sends a direct message via the workspace's Discord bot.
-// Missing handles or closed DMs are logged quietly without failing the calling GitHub action.
-func (s *Server) sendAuthorDiscordDM(ctx context.Context, ws *store.Workspace, author, explicitHandle, prBody, text string) bool {
-	if ws == nil || strings.TrimSpace(text) == "" {
-		return false
-	}
-	forumID, _, _, _ := s.mergeQueueConfig(ws.ID)
-	b, _ := s.bot(ws)
-	if b == nil {
-		return false
-	}
-	if forumID == "" {
-		forumID, _ = s.st.DiscordForum(ws.ID)
-	}
-	if forumID == "" {
-		if chs := s.discordChannelsForWorkspace(ctx, ws); len(chs) > 0 {
-			forumID = chs[0].ID
-		}
-	}
-	if forumID == "" {
-		return false
-	}
-	handle := strings.TrimSpace(explicitHandle)
-	if handle == "" && prBody != "" {
-		handle = store.ParseDiscordHandle(prBody)
-	}
-	if handle == "" && author != "" {
-		handle = s.st.AuthorDiscordHandle(author)
-	}
-	if handle == "" {
-		return false
-	}
-	userID := s.resolveDiscordMemberID(ctx, b, forumID, handle)
-	if userID == "" {
-		return false
-	}
-	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if _, err := b.SendDM(dctx, userID, discord.Message{Text: text}); err != nil {
-		log.Printf("discord DM to @%s (%s) for %s: %v", handle, userID, ws.Name, err)
-		return false
-	}
-	return true
-}
-
-// maybePurgeMergeChannelChat periodically deletes non-bot, non-pinned human chat messages older
-// than the workspace's configured ChatPurgeHours (from its Merge Queue canvas block; 0 = disabled)
-// from a regular #text merge queue channel so the dashboard stays clean over time.
-func (s *Server) maybePurgeMergeChannelChat(ctx context.Context, channelID string, b *discord.Bot) {
-	if channelID == "" || b == nil {
-		return
-	}
-	now := s.clockNow()
-	s.herdMu.Lock()
-	if s.lastPurgeAt != nil {
-		if last := s.lastPurgeAt[channelID]; !last.IsZero() && now.Sub(last) < chatPurgeEvery {
-			s.herdMu.Unlock()
-			return
-		}
-	}
-	s.herdMu.Unlock()
-	// Resolve the active chat purge window from workspaces targeting channelID (smallest positive hours wins; 0 = off).
-	purgeHours := 0
-	if wss, err := s.st.AllWorkspaces(); err == nil {
-		for i := range wss {
-			ch, _, hrs, _ := s.mergeQueueConfig(wss[i].ID)
-			if ch == channelID && hrs > 0 && (purgeHours == 0 || hrs < purgeHours) {
-				purgeHours = hrs
-			}
-		}
-	}
-	s.maybePurgeMergeChannelChatWithHours(ctx, channelID, b, purgeHours)
-}
-
-func (s *Server) maybePurgeMergeChannelChatWithHours(ctx context.Context, channelID string, b *discord.Bot, purgeHours int) {
-	if channelID == "" || b == nil || purgeHours <= 0 {
-		return
-	}
-	maxAge := time.Duration(purgeHours) * time.Hour
-	now := s.clockNow()
-	s.herdMu.Lock()
-	if s.lastPurgeAt == nil {
-		s.lastPurgeAt = map[string]time.Time{}
-	}
-	if last := s.lastPurgeAt[channelID]; !last.IsZero() && now.Sub(last) < chatPurgeEvery {
-		s.herdMu.Unlock()
-		return
-	}
-	s.lastPurgeAt[channelID] = now
-	s.herdMu.Unlock()
-
-	deleted, err := b.PurgeHumanMessagesOlderThan(ctx, channelID, maxAge, now)
-	if err != nil {
-		log.Printf("purging old human messages in Discord merge channel %s: %v", channelID, err)
-		return
-	}
-	if deleted > 0 {
-		log.Printf("purged %d non-bot message(s) older than %dh from Discord merge channel %s", deleted, purgeHours, channelID)
-	}
-}
-
 // herdConflictedPRs scans open PRs every 10 minutes for workspaces whose live PR canvas has at
-// least one linked PR Conflict event block. All conflict nudges, DMs, delays, copy, and auto-close
-// rules live on the visual PR canvas — never hardcoded in Go.
+// least one linked PR Conflict event block. All conflict nudges, channel pings, delays, copy, and
+// auto-close rules live on the visual PR canvas — never hardcoded in Go.
 func (s *Server) herdConflictedPRs(ctx context.Context, wsByID map[int64]*store.Workspace) {
 	now := s.clockNow()
 	for id, ws := range wsByID {
@@ -4899,127 +3055,5 @@ func (s *Server) herdConflictedPRs(ctx context.Context, wsByID map[int64]*store.
 		s.herdMu.Unlock()
 
 		s.scanCanvasPRConflicts(ctx, ws)
-	}
-}
-
-func (s *Server) herdWorkspaceConflictedPRs(ctx context.Context, ws *store.Workspace) {
-	if ws == nil || s.facts(ctx, ws).private {
-		return
-	}
-	token, err := s.token(ws)
-	if err != nil || token == "" {
-		return
-	}
-	prs, err := s.gh.OpenPRConflicts(ctx, token, ws.Name)
-	if err != nil {
-		log.Printf("conflict herder (%s): %v", ws.Name, err)
-		return
-	}
-	now := s.clockNow()
-	actions := 0
-	for _, pr := range prs {
-		if ctx.Err() != nil {
-			return
-		}
-		if pr.Number <= 0 || pr.Draft || pr.HeadSHA == "" {
-			continue
-		}
-		switch pr.Mergeable {
-		case "MERGEABLE":
-			// Conflict resolved: reset any active conflict/rebase timers cleanly.
-			c, cerr := s.st.CaseByNumber(ws.ID, pr.Number)
-			if cerr != nil || c == nil {
-				continue
-			}
-			vals, _ := s.st.CaseValues(c.UUID)
-			for _, k := range []string{"conflict_first_seen_sha", "conflict_first_seen_at", "rebase_requested_sha", "rebase_requested_at", "auto_close_failed_sha"} {
-				if vals[k] != "" {
-					_ = s.st.SetCaseValue(c.UUID, k, "", "rebase")
-				}
-			}
-		case "CONFLICTING":
-			c, cerr := s.st.CaseByNumber(ws.ID, pr.Number)
-			if cerr != nil || c == nil {
-				c, _, cerr = s.st.OpenCase(ws, pr.Number, "pr", pr.Title, "")
-				if cerr != nil || c == nil {
-					continue
-				}
-			}
-			vals, _ := s.st.CaseValues(c.UUID)
-			if !strings.EqualFold(vals["conflict_first_seen_sha"], pr.HeadSHA) {
-				nowStr := now.UTC().Format(time.RFC3339)
-				_ = s.st.SetCaseValue(c.UUID, "conflict_first_seen_sha", pr.HeadSHA, "rebase")
-				_ = s.st.SetCaseValue(c.UUID, "conflict_first_seen_at", nowStr, "rebase")
-				// Only clear an earlier rebase request if the author pushed a new commit (SHA changed).
-				if vals["rebase_requested_sha"] != "" && !strings.EqualFold(vals["rebase_requested_sha"], pr.HeadSHA) {
-					_ = s.st.SetCaseValue(c.UUID, "rebase_requested_sha", "", "rebase")
-					_ = s.st.SetCaseValue(c.UUID, "rebase_requested_at", "", "rebase")
-					_ = s.st.SetCaseValue(c.UUID, "auto_close_failed_sha", "", "rebase")
-					vals["rebase_requested_sha"] = ""
-					vals["rebase_requested_at"] = ""
-					vals["auto_close_failed_sha"] = ""
-				}
-				vals["conflict_first_seen_sha"] = pr.HeadSHA
-				vals["conflict_first_seen_at"] = nowStr
-			}
-
-			if actions >= maxHerdActionsSweep {
-				continue
-			}
-			baseRef := strings.TrimSpace(pr.BaseRef)
-			if baseRef == "" {
-				baseRef = "main"
-			}
-
-			// Step 1: Not yet nudged for this SHA -> wait 2 full days, then ping on GitHub + Discord DM.
-			if !strings.EqualFold(vals["rebase_requested_sha"], pr.HeadSHA) {
-				firstSeen, perr := time.Parse(time.RFC3339, vals["conflict_first_seen_at"])
-				if perr != nil || now.Sub(firstSeen) < conflictNudgeDelay {
-					continue
-				}
-				if _, _, cerr := s.gh.Comment(ctx, token, ws.Name, pr.Number, rebaseRequestComment(pr.Author, baseRef)); cerr != nil {
-					log.Printf("conflict herder nudge comment (%s #%d): %v", ws.Name, pr.Number, cerr)
-					continue
-				}
-				nowStr := now.UTC().Format(time.RFC3339)
-				_ = s.st.SetCaseValue(c.UUID, "rebase_requested_sha", pr.HeadSHA, "rebase")
-				_ = s.st.SetCaseValue(c.UUID, "rebase_requested_at", nowStr, "rebase")
-				_ = s.st.SetCaseValue(c.UUID, "merge_ready:dismissed_sha", pr.HeadSHA, "merge_ready")
-				dmSent := s.sendAuthorDiscordDM(ctx, ws, pr.Author, "", pr.Body, rebaseRequestDM(ws.Name, pr.Number, pr.Title, baseRef))
-				_ = s.st.AddEvent(ws.ID, nil, fmt.Sprintf("auto-nudged @%s to rebase pull request #%d onto %s (discord_dm=%v, 7-day auto-close timer started)", pr.Author, pr.Number, baseRef, dmSent))
-				s.removeMergeForumPost(ctx, ws, pr.Number, "", fmt.Sprintf("Auto-nudged @%s to rebase (7-day timer started)", pr.Author))
-				actions++
-				continue
-			}
-
-			// Step 2: Already nudged for this SHA -> wait 7 full days, then auto-close cleanly.
-			if strings.EqualFold(vals["auto_close_failed_sha"], pr.HeadSHA) {
-				continue
-			}
-			requestedAt, perr := time.Parse(time.RFC3339, vals["rebase_requested_at"])
-			if perr != nil {
-				// Backfill timestamp for legacy manual rebase requests so every PR gets a full 7-day grace window.
-				_ = s.st.SetCaseValue(c.UUID, "rebase_requested_at", now.UTC().Format(time.RFC3339), "rebase")
-				continue
-			}
-			if now.Sub(requestedAt) < conflictCloseDelay {
-				continue
-			}
-			if cerr := s.gh.ClosePullRequest(ctx, token, ws.Name, pr.Number); cerr != nil {
-				log.Printf("conflict herder auto-close (%s #%d): %v", ws.Name, pr.Number, cerr)
-				if !github.IsTransient(cerr) {
-					_ = s.st.SetCaseValue(c.UUID, "auto_close_failed_sha", pr.HeadSHA, "rebase")
-				}
-				continue
-			}
-			if _, _, cerr := s.gh.Comment(ctx, token, ws.Name, pr.Number, autoCloseConflictComment(pr.Author, baseRef)); cerr != nil {
-				log.Printf("conflict herder closing comment (%s #%d): %v", ws.Name, pr.Number, cerr)
-			}
-			s.sendAuthorDiscordDM(ctx, ws, pr.Author, "", pr.Body, autoCloseConflictDM(ws.Name, pr.Number, pr.Title, baseRef))
-			_ = s.st.MarkItemClosed(ws.ID, pr.Number)
-			_ = s.st.AddEvent(ws.ID, nil, fmt.Sprintf("auto-closed pull request #%d after 7 days with unresolved merge conflicts", pr.Number))
-			s.removeMergeForumPost(ctx, ws, pr.Number, "", "Auto-closed after 7 days with unresolved merge conflicts")
-			actions++
-		}
 	}
 }

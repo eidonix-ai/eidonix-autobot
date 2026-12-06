@@ -15,7 +15,7 @@ import (
 // post (GitHub Comment, Post to Discord) are endpoints: they keep nothing under a tag.
 func HasOutput(typ string) bool {
 	switch typ {
-	case Agent, Decision, Classify, CaseEntry, Condition, TestRun, Approval, OpenPR, ClosePR, DiscordDM, MergeQueue, ApplyLabels:
+	case Agent, Decision, Classify, CaseEntry, Condition, TestRun, Approval, OpenPR, ClosePR, MergeQueue, ApplyLabels:
 		return true
 	}
 	return false
@@ -214,8 +214,6 @@ func defaultSettings(typ, kind string) any {
 		return DefaultOpenPR(kind)
 	case ClosePR:
 		return DefaultClosePR()
-	case DiscordDM:
-		return DefaultDiscordDM()
 	case MergeQueue:
 		return DefaultMergeQueue()
 	}

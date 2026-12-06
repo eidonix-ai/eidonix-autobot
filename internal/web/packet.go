@@ -361,7 +361,7 @@ func (p *packet) areasSection() string {
 		}
 		text += "\nNot mentioned in the description: " + list
 	}
-	if p.kind != workflow.PR {
+	if !workflow.IsPRKind(p.kind) {
 		text = strings.ReplaceAll(text, "in the description", "in the issue")
 		text = strings.ReplaceAll(text, "Not mentioned in the description", "Not named in the issue's text")
 	}

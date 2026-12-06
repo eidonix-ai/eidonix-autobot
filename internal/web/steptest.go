@@ -85,19 +85,13 @@ func (srv *Server) stepTemplates(n workflow.Node, kind string, defs workflow.Mod
 		if err == nil {
 			err = s.Check()
 		}
-		return s, []string{s.ReviewReport, s.ReviewSummary, s.ValueProp, s.MergeRisk, s.AuthorContext, s.TestReport, s.FollowUp}, err
+		return s, []string{s.ReviewReport, s.ReviewSummary, s.ValueProp, s.MergeRisk, s.AuthorContext, s.TestRecommendation, s.TestReport, s.FollowUp}, err
 	case workflow.ClosePR:
 		s, err := workflow.SettingsOf(n, workflow.DefaultClosePR())
 		if err == nil {
 			err = s.Check()
 		}
 		return s, []string{s.Comment}, err
-	case workflow.DiscordDM:
-		s, err := workflow.SettingsOf(n, workflow.DefaultDiscordDM())
-		if err == nil {
-			err = s.Check()
-		}
-		return s, []string{s.Message}, err
 	case workflow.OpenPR:
 		s, err := workflow.SettingsOf(n, workflow.DefaultOpenPR(kind))
 		if err == nil {
@@ -155,7 +149,7 @@ func (s *Server) renderTest(w http.ResponseWriter, r *http.Request, status int, 
 	for _, tpl := range templates {
 		for _, tag := range workflow.TemplateTags(tpl) {
 			tag = workflow.CanonicalTag(tag, kind)
-			if p := workflow.TagField(tag); p != "" && p != "discord" {
+			if p := workflow.TagField(tag); p != "" && p != "discord" && p != "test" {
 				tag = p
 			}
 			if seen[tag] {
@@ -232,10 +226,8 @@ func (s *Server) runTest(w http.ResponseWriter, r *http.Request) {
 		addSec("Test Report", st.TestReport)
 		addSec("Frontier Follow-up", st.FollowUp)
 		where := "Would update Merge Ready"
-		if st.DiscordChannel != "" && !st.Trial {
-			where += " + Discord channel " + st.DiscordChannel
-		} else if st.Trial {
-			where += " (trial: Discord skipped)"
+		if st.Trial {
+			where += " (trial)"
 		}
 		data["Where"], data["Preview"] = where, strings.Join(sections, "\n\n")
 	case workflow.ClosePRSettings:
@@ -244,12 +236,6 @@ func (s *Server) runTest(w http.ResponseWriter, r *http.Request) {
 			where += " (trial: would not close)"
 		}
 		data["Where"], data["Preview"] = where, workflow.Render(st.Comment, values)
-	case workflow.DiscordDMSettings:
-		where := "Would send Discord DM to author"
-		if st.Trial {
-			where += " (trial: would not send)"
-		}
-		data["Where"], data["Preview"] = where, workflow.Render(st.Message, values)
 	case workflow.OpenPRSettings:
 		where := "Would open pull request"
 		if st.Trial {
@@ -633,6 +619,11 @@ func (s *Server) fillFromItem(ctx context.Context, ws *store.Workspace, values m
 	if c, err := s.st.CaseByNumber(ws.ID, number); err == nil {
 		for k, v := range s.caseTags(kind, c) {
 			set(k, v)
+		}
+	}
+	if workflow.IsPRKind(kind) {
+		if qs, qerr := s.st.GetPRQueueState(ws.ID, number); qerr == nil && qs != nil && strings.TrimSpace(qs.TestRecommendation) != "" {
+			set("test:recommendation", strings.TrimSpace(qs.TestRecommendation))
 		}
 	}
 	return nil

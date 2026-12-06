@@ -85,7 +85,7 @@ func (s *Server) MigrateWorkflows() {
 		return
 	}
 	for i := range all {
-		for _, kind := range []string{workflow.PR, workflow.Issue, workflow.Discord} {
+		for _, kind := range []string{workflow.PR, workflow.Issue, workflow.Testing, workflow.Discord} {
 			if _, _, err := s.loadWorkflow(&all[i], kind); err != nil {
 				log.Printf("migrating %s's %s workflow: %v", all[i].Name, kind, err)
 			}
@@ -202,13 +202,9 @@ func (s *Server) nodeTemplates(n workflow.Node, kind string) []string {
 		if cp, err := workflow.SettingsOf(n, workflow.DefaultClosePR()); err == nil && cp.Comment != "" {
 			return []string{cp.Comment}
 		}
-	case workflow.DiscordDM:
-		if dm, err := workflow.SettingsOf(n, workflow.DefaultDiscordDM()); err == nil {
-			return []string{dm.Message}
-		}
 	case workflow.MergeQueue:
 		if mq, err := workflow.SettingsOf(n, workflow.DefaultMergeQueue()); err == nil {
-			return []string{mq.ReviewReport, mq.ReviewSummary, mq.ValueProp, mq.MergeRisk, mq.AuthorContext, mq.TestReport, mq.FollowUp}
+			return []string{mq.ReviewReport, mq.ReviewSummary, mq.ValueProp, mq.MergeRisk, mq.AuthorContext, mq.TestRecommendation, mq.TestReport, mq.FollowUp}
 		}
 	}
 	return nil
@@ -509,7 +505,7 @@ func (s *Server) pasteNode(w http.ResponseWriter, r *http.Request) {
 	}
 	t, ok := workflow.TypeOf(src.Type)
 	dstBase := workflow.BaseKind(kind)
-	if !ok || t.Hidden || (t.Kind != "" && t.Kind != dstBase) || (t.OnlyItems && dstBase == workflow.Discord) {
+	if !ok || t.Hidden || !t.AllowedIn(dstBase) {
 		jsonError(w, http.StatusBadRequest, fmt.Sprintf("A %s block cannot be pasted into a %s workflow.", t.Label, workflow.KindLabel(kind)))
 		return
 	}
@@ -703,7 +699,7 @@ func adaptCopiedNode(src workflow.Node, fromKind, toKind string) (workflow.Node,
 		if err != nil {
 			return out, err
 		}
-		if toKind != workflow.PR {
+		if !workflow.IsPRKind(toKind) {
 			c.Files, c.MoreLines = "", 0
 		}
 		if toKind == workflow.Discord {
@@ -763,14 +759,6 @@ func adaptCopiedNode(src workflow.Node, fromKind, toKind string) (workflow.Node,
 		cp.Comment = swap(cp.Comment)
 		out.Settings, err = json.Marshal(cp)
 		return out, err
-	case workflow.DiscordDM:
-		dm, err := workflow.SettingsOf(src, workflow.DefaultDiscordDM())
-		if err != nil {
-			return out, err
-		}
-		dm.Message = swap(dm.Message)
-		out.Settings, err = json.Marshal(dm)
-		return out, err
 	case workflow.MergeQueue:
 		mq, err := workflow.SettingsOf(src, workflow.DefaultMergeQueue())
 		if err != nil {
@@ -781,6 +769,7 @@ func adaptCopiedNode(src workflow.Node, fromKind, toKind string) (workflow.Node,
 		mq.ValueProp = swap(mq.ValueProp)
 		mq.MergeRisk = swap(mq.MergeRisk)
 		mq.AuthorContext = swap(mq.AuthorContext)
+		mq.TestRecommendation = swap(mq.TestRecommendation)
 		mq.TestReport = swap(mq.TestReport)
 		mq.FollowUp = swap(mq.FollowUp)
 		out.Settings, err = json.Marshal(mq)
@@ -1105,8 +1094,6 @@ func (s *Server) nodeSettings(w http.ResponseWriter, r *http.Request) {
 		settings, err = workflow.SettingsOf(n, workflow.DefaultOpenPR(kind))
 	case workflow.ClosePR:
 		settings, err = workflow.SettingsOf(n, workflow.DefaultClosePR())
-	case workflow.DiscordDM:
-		settings, err = workflow.SettingsOf(n, workflow.DefaultDiscordDM())
 	case workflow.MergeQueue:
 		settings, err = workflow.SettingsOf(n, workflow.DefaultMergeQueue())
 	case workflow.Junction:
@@ -1188,6 +1175,7 @@ func (s *Server) nodeForm(w http.ResponseWriter, r *http.Request, status int, ws
 		page = "node_case.html"
 	case workflow.PostSettings:
 		page = "node_post.html"
+		data["DiscordChannels"] = s.discordChannelsForWorkspace(r.Context(), ws)
 	case workflow.ConditionSettings:
 		page = "node_condition.html"
 	case workflow.ApprovalSettings:
@@ -1207,11 +1195,8 @@ func (s *Server) nodeForm(w http.ResponseWriter, r *http.Request, status int, ws
 		page = "node_open_pr.html"
 	case workflow.ClosePRSettings:
 		page = "node_close_pr.html"
-	case workflow.DiscordDMSettings:
-		page = "node_discord_dm.html"
 	case workflow.MergeQueueSettings:
 		page = "node_merge_queue.html"
-		data["DiscordChannels"] = s.discordChannelsForWorkspace(r.Context(), ws)
 	case workflow.JunctionSettings:
 		page = "node_junction.html"
 	case workflow.ModelOverrideSettings:
@@ -1510,16 +1495,10 @@ func (s *Server) saveNodeSettings(w http.ResponseWriter, r *http.Request) {
 			err = g.CheckNodeTemplates(kind, n.ID, cp.Comment)
 		}
 		settings = cp
-	case workflow.DiscordDM:
-		dm := workflow.DiscordDMFromForm(f.Get)
-		if err = dm.Check(); err == nil {
-			err = g.CheckNodeTemplates(kind, n.ID, dm.Message)
-		}
-		settings = dm
 	case workflow.MergeQueue:
 		mq := workflow.MergeQueueFromForm(f.Get)
 		if err = mq.Check(); err == nil {
-			err = g.CheckNodeTemplates(kind, n.ID, mq.ReviewReport, mq.ReviewSummary, mq.ValueProp, mq.MergeRisk, mq.AuthorContext, mq.TestReport, mq.FollowUp)
+			err = g.CheckNodeTemplates(kind, n.ID, mq.ReviewReport, mq.ReviewSummary, mq.ValueProp, mq.MergeRisk, mq.AuthorContext, mq.TestRecommendation, mq.TestReport, mq.FollowUp)
 		}
 		settings = mq
 	case workflow.Junction:

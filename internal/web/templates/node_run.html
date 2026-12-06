@@ -17,7 +17,7 @@
   <label>Recent channel context (optional) <textarea name="context" rows="3" placeholder="Optional earlier messages in the channel">{{.Form.Get "context"}}</textarea></label>
   <label class="check"><input type="checkbox" name="dry_run" checked> Dry run <span class="info" tabindex="0" data-tip="Runs the decisions and agents without posting to Discord.">ⓘ</span></label>
   {{else}}
-  <label>{{if eq .Kind "pr"}}Pull request{{else}}Issue{{end}} number <input name="item" value="{{.Form.Get "item"}}" placeholder="123" inputmode="numeric" required autocomplete="off"></label>
+  <label>{{if or (eq .Kind "pr") (eq .Kind "testing")}}Pull request{{else}}Issue{{end}} number <input name="item" value="{{.Form.Get "item"}}" placeholder="123" inputmode="numeric" required autocomplete="off"></label>
   <label class="check"><input type="checkbox" name="dry_run"{{if .Form.Get "dry_run"}} checked{{end}}> Dry run <span class="info" tabindex="0" data-tip="Runs the agents and decisions as a real run would, but into a case file of its own (not the item’s), with no output tags kept and nothing posted.">ⓘ</span></label>
   {{end}}
   <div class="row"><button>Run the workflow</button><button type="button" class="secondary" data-close>Close</button></div>

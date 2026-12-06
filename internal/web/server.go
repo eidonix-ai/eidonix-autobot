@@ -294,8 +294,6 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /discord/interactions/{owner}/{repo}", http.HandlerFunc(s.interaction))
 	s.mux.Handle("POST /w/{owner}/{repo}/settings/discord", s.auth(s.setForum))
 	s.mux.Handle("POST /w/{owner}/{repo}/settings/discord/attach", s.auth(s.attachWorkspaceDiscordBot))
-	s.mux.Handle("POST /w/{owner}/{repo}/settings/discord/merge-channel", s.auth(s.setMergeChannel))
-	s.mux.Handle("POST /w/{owner}/{repo}/settings/discord/merge-sync", s.auth(s.syncMergeChannelDiscord))
 	s.mux.Handle("POST /w/{owner}/{repo}/settings/discord/bot", s.auth(s.saveBot))
 	s.mux.Handle("POST /admin/users", s.admin(s.createUser))
 	s.mux.Handle("POST /admin/site-address", s.admin(s.saveSiteAddress))

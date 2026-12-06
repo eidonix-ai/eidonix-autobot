@@ -172,7 +172,7 @@ func (p *packet) byLabels(c cands) {
 
 // byFiles: pull requests that change the same files, open or merged.
 func (p *packet) byFiles(c cands) {
-	if p.kind != workflow.PR {
+	if !workflow.IsPRKind(p.kind) {
 		return
 	}
 	rel, err := p.ix.Related(p.number)

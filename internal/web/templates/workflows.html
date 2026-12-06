@@ -3,7 +3,7 @@
 <div class="wf-top">
   <p class="crumbs"><a href="/">Workspaces</a> / <a href="{{.WS.Path}}">{{.WS.Name}}</a> /</p>
   <nav class="tabs">{{range .Tabs}}<a href="{{$.WS.Path}}/workflows/{{.Kind}}"{{if eq .Kind $.ActiveTab}} class="on" aria-current="page"{{end}}>{{.Label}}</a>{{end}}</nav>
-  {{if and (ne .ActiveTab "discord") (ne .ActiveTab "lfa")}}<a href="{{.WS.Path}}/items/{{.Kind}}">{{range .Tabs}}{{if eq .Kind $.Kind}}{{.Label}}{{end}}{{end}}</a>{{end}}
+  {{if and (ne .ActiveTab "discord") (ne .ActiveTab "lfa")}}<a href="{{.WS.Path}}/items/{{if eq .Kind "testing"}}pr{{else}}{{.Kind}}{{end}}">{{if eq .Kind "testing"}}Pull requests{{else}}{{range .Tabs}}{{if eq .Kind $.Kind}}{{.Label}}{{end}}{{end}}{{end}}</a>{{end}}
   <a href="{{.WS.Path}}/workflow-runs">Runs</a>
   <span class="wf-status" id="wf-status" role="status"></span>
   {{if not .EmptyLFA}}

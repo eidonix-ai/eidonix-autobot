@@ -3,13 +3,11 @@ package workflow
 import (
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 )
 
-// MergeQueue publishes a PR's review outputs to the Merge Ready dashboard and optionally to a
-// Discord channel via the workspace's attached shared Discord bot, binding explicit canvas tags
-// instead of relying on hardcoded block names.
+// MergeQueue publishes a PR's structured review, test recommendation, test report, or follow-up
+// outputs atomically to the Merge Ready dashboard (pr_queue_state) via explicit canvas bindings.
 const MergeQueue = "merge_queue"
 
 // MergeQueueSettings are a Merge Queue output block's settings.
@@ -22,20 +20,16 @@ type MergeQueueSettings struct {
 	TestRecommendation string `json:"test_recommendation,omitempty"` // optional template for a risk-based test recommendation summary (what to cover, est. time, hardware, expected benefit)
 	TestReport         string `json:"test_report,omitempty"`         // optional template for a completed hardware/regression test report (e.g. {test_engineer.report})
 	FollowUp           string `json:"follow_up,omitempty"`           // optional template for appending a Frontier Follow-up answer without overwriting the main review (e.g. {input.report})
-	DiscordChannel     string `json:"discord_channel,omitempty"`     // optional Discord channel ID from the workspace's attached bot
-	MaintainerRoleID   string `json:"maintainer_role_id,omitempty"`  // optional Discord role ID allowed to click card action buttons
-	ChatPurgeHours     int    `json:"chat_purge_hours,omitempty"`    // hours after which non-bot chat in text channel is purged (0 = off)
-	Trial              bool   `json:"trial"`                         // true: updates web Merge Ready only, does not post/edit Discord
+	Trial              bool   `json:"trial"`                         // true: dry preview without persisting to Merge Ready
 	OutputTo           string `json:"output_to,omitempty"`
 }
 
 // DefaultMergeQueue returns sensible defaults for a new Merge Queue block (in trial mode).
 func DefaultMergeQueue() MergeQueueSettings {
 	return MergeQueueSettings{
-		ReviewReport:   "{input.report}",
-		ReviewSummary:  "{input.summary}",
-		ChatPurgeHours: 24,
-		Trial:          true,
+		ReviewReport:  "{input.report}",
+		ReviewSummary: "{input.summary}",
+		Trial:         true,
 	}
 }
 
@@ -52,15 +46,11 @@ func (s MergeQueueSettings) Check() error {
 			return fmt.Errorf("templates are limited to %d characters", maxTemplate)
 		}
 	}
-	if s.ChatPurgeHours < 0 || s.ChatPurgeHours > 24*30 {
-		return errors.New("chat purge window must be 0 to 720 hours")
-	}
 	return nil
 }
 
 // MergeQueueFromForm reads a Merge Queue block's settings from its form.
 func MergeQueueFromForm(get func(string) string) MergeQueueSettings {
-	purge, _ := strconv.Atoi(strings.TrimSpace(get("chat_purge_hours")))
 	return MergeQueueSettings{
 		ReviewReport:       strings.TrimSpace(get("review_report")),
 		ReviewSummary:      strings.TrimSpace(get("review_summary")),
@@ -70,9 +60,6 @@ func MergeQueueFromForm(get func(string) string) MergeQueueSettings {
 		TestRecommendation: strings.TrimSpace(get("test_recommendation")),
 		TestReport:         strings.TrimSpace(get("test_report")),
 		FollowUp:           strings.TrimSpace(get("follow_up")),
-		DiscordChannel:     strings.TrimSpace(get("discord_channel")),
-		MaintainerRoleID:   strings.TrimSpace(get("maintainer_role_id")),
-		ChatPurgeHours:     purge,
 		Trial:              get("trial") == "on",
 		OutputTo:           get("output_to"),
 	}
@@ -90,12 +77,8 @@ func (s MergeQueueSettings) Summary() string {
 			return "Merge Ready test recommendation"
 		}
 	}
-	line := "Merge Ready dashboard"
-	if s.DiscordChannel != "" {
-		line += " + Discord"
-	}
 	if s.Trial {
-		line += " (trial)"
+		return "Merge Ready dashboard (trial)"
 	}
-	return line
+	return "Merge Ready dashboard"
 }

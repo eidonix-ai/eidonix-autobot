@@ -37,15 +37,23 @@ CREATE TABLE pr_queue_state (
 CREATE INDEX pr_queue_state_ws_idx ON pr_queue_state (workspace_id, updated_at DESC);
 `
 
-// ParseTestReportOutcome inspects a Test Engineer report and returns "failed", "passed", or ""
-// when inconclusive. Any explicit FAIL verdict takes precedence so a failed hardware test can never
-// be misread as passing.
-func ParseTestReportOutcome(report string) string {
+// schemaPRQueuePostTestRisk adds post_test_risk to pr_queue_state so hardware testing outcomes
+// explicitly record how merge risk moved (e.g. Pre-Test High -> Post-Test Low, or Failed — Do Not Merge).
+const schemaPRQueuePostTestRisk = `
+ALTER TABLE pr_queue_state ADD COLUMN post_test_risk TEXT NOT NULL DEFAULT '';
+`
+
+// ParsePostTestRisk extracts the normalized post-test merge risk ("low", "medium", "medium_high",
+// "high", "do_not_merge", or "") from a Test Engineer report. If the report's verdict is "failed",
+// it always returns "do_not_merge".
+func ParsePostTestRisk(report string) string {
+	if ParseTestReportOutcome(report) == "failed" {
+		return "do_not_merge"
+	}
 	raw := strings.TrimSpace(report)
 	if raw == "" {
 		return ""
 	}
-	// Check structured verdict/status/result/assessment lines first.
 	for _, line := range strings.Split(raw, "\n") {
 		l := strings.ToLower(strings.TrimSpace(line))
 		if l == "" {
@@ -55,24 +63,131 @@ func ParseTestReportOutcome(report string) string {
 		l = strings.ReplaceAll(l, "**", "")
 		l = strings.ReplaceAll(l, "`", "")
 		l = strings.TrimSpace(l)
-		isHeader := strings.HasPrefix(l, "verdict") ||
-			strings.HasPrefix(l, "result") ||
-			strings.HasPrefix(l, "status") ||
-			strings.HasPrefix(l, "overall") ||
-			strings.HasPrefix(l, "assessment") ||
-			strings.HasPrefix(l, "pass/fail") ||
-			strings.HasPrefix(l, "pass / fail") ||
-			strings.HasPrefix(l, "outcome") ||
-			strings.HasPrefix(l, "recommendation")
-		if !isHeader {
+		if !strings.HasPrefix(l, "post-test risk") && !strings.HasPrefix(l, "post test risk") && !strings.HasPrefix(l, "residual risk") {
 			continue
 		}
-		if strings.Contains(l, "fail") || strings.Contains(l, "regress") || strings.Contains(l, "changes requested") || strings.Contains(l, "block") || strings.Contains(l, "do not merge") {
+		switch {
+		case strings.Contains(l, "do not merge") || strings.Contains(l, "fail"):
+			return "do_not_merge"
+		case strings.Contains(l, "medium-high") || strings.Contains(l, "medium_high"):
+			return "medium_high"
+		case strings.Contains(l, "high"):
+			return "high"
+		case strings.Contains(l, "medium"):
+			return "medium"
+		case strings.Contains(l, "low"):
+			return "low"
+		}
+	}
+	return ""
+}
+
+// classifyTestVerdictValue parses the value text AFTER a verdict/status/result header (or the
+// line immediately following a "## Verdict" heading) into "failed", "passed", or "".
+// Handles zero-failure counts ("0 failed", "no regressions", "no blocking") and negated passes
+// ("not passed", "did not pass", "inconclusive", "blocked", "partial pass") accurately.
+func classifyTestVerdictValue(val string) string {
+	v := strings.ToLower(strings.TrimSpace(val))
+	v = strings.TrimLeft(v, ":#*-•>—– ")
+	v = strings.ReplaceAll(v, "**", "")
+	v = strings.ReplaceAll(v, "`", "")
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	// Strip benign negations ("0 failed", "0 failures", "no failures", "no regressions", "no blocking")
+	// before checking for failure keywords so "12 passed, 0 failed" never triggers a false FAIL.
+	cleaned := v
+	for _, benign := range []string{
+		"0 failed", "0 failures", "0 fail", "zero failures", "zero failed",
+		"no failures", "no failure", "no failed", "no regressions", "no regression",
+		"no blocking", "no blockers", "without regressions", "without failures",
+	} {
+		cleaned = strings.ReplaceAll(cleaned, benign, "")
+	}
+	// Explicit inconclusive / blocked / error states never count as PASS.
+	for _, inc := range []string{"inconclusive", "unable to", "could not run", "skipped", "partial pass", "partially passed", "not run"} {
+		if strings.Contains(cleaned, inc) {
+			return ""
+		}
+	}
+	// Explicit failure or negated pass always returns "failed".
+	for _, negPass := range []string{"not pass", "did not pass", "didn't pass", "not ready"} {
+		if strings.Contains(cleaned, negPass) {
 			return "failed"
 		}
-		if strings.Contains(l, "pass") || strings.Contains(l, "ready to merge") || strings.Contains(l, "succeed") {
+	}
+	for _, bad := range []string{"fail", "regress", "changes requested", "do not merge", "block"} {
+		if strings.Contains(cleaned, bad) {
+			return "failed"
+		}
+	}
+	for _, good := range []string{"pass", "ready to merge", "succeed"} {
+		if strings.Contains(cleaned, good) {
 			return "passed"
 		}
+	}
+	return ""
+}
+
+// ParseTestReportOutcome inspects a Test Engineer report and returns "failed", "passed", or ""
+// when inconclusive. Only the verdict value (after the header colon or on the line immediately
+// following a "## Verdict" heading) is evaluated so headers like "Pass/Fail: PASS" never match
+// "fail" in the label.
+func ParseTestReportOutcome(report string) string {
+	raw := strings.TrimSpace(report)
+	if raw == "" {
+		return ""
+	}
+	verdictHeaders := []string{
+		"pass / fail", "pass/fail", "verdict", "result", "status", "overall", "assessment", "outcome", "recommendation",
+	}
+	lines := strings.Split(raw, "\n")
+	sawPass := false
+	for i, line := range lines {
+		l := strings.ToLower(strings.TrimSpace(line))
+		if l == "" {
+			continue
+		}
+		l = strings.TrimLeft(l, "#*-•> ")
+		l = strings.ReplaceAll(l, "**", "")
+		l = strings.ReplaceAll(l, "`", "")
+		l = strings.TrimSpace(l)
+		matchedHdr := ""
+		for _, h := range verdictHeaders {
+			if strings.HasPrefix(l, h) {
+				rest := l[len(h):]
+				if rest == "" || rest[0] == ':' || rest[0] == ' ' || rest[0] == '-' || rest[0] == '\t' {
+					matchedHdr = h
+					break
+				}
+			}
+		}
+		if matchedHdr == "" {
+			continue
+		}
+		after := strings.TrimSpace(l[len(matchedHdr):])
+		out := ""
+		if after == "" || after == ":" || after == "-" || after == "—" {
+			// Heading-only line (e.g. "## Verdict"): inspect the next non-empty line.
+			for j := i + 1; j < len(lines); j++ {
+				if next := strings.TrimSpace(lines[j]); next != "" {
+					out = classifyTestVerdictValue(next)
+					break
+				}
+			}
+		} else {
+			out = classifyTestVerdictValue(after)
+		}
+		if out == "failed" {
+			return "failed"
+		}
+		if out == "passed" {
+			sawPass = true
+		}
+	}
+	if sawPass {
+		return "passed"
 	}
 	return ""
 }
@@ -97,6 +212,7 @@ type PRQueueState struct {
 	TestReport            string
 	TestReportSHA         string
 	TestOutcome           string // "", "passed", "failed"
+	PostTestRisk          string // "", "low", "medium", "medium_high", "high", "do_not_merge"
 	UpdatedAt             time.Time
 }
 
@@ -141,15 +257,19 @@ func (s *Store) UpsertPRQueueReview(workspaceID int64, number int, u PRQueueRevi
 	var revAt, updAt int64
 	err = tx.QueryRow(`SELECT case_uuid, reviewed_sha, run_id, reviewed_at, review_summary, review_report,
 		value_prop, merge_risk, author_context, model, test_recommendation, test_recommendation_sha,
-		test_report, test_report_sha, test_outcome, updated_at
+		test_report, test_report_sha, test_outcome, post_test_risk, updated_at
 		FROM pr_queue_state WHERE workspace_id = ? AND number = ?`, workspaceID, number).
 		Scan(&cur.CaseUUID, &cur.ReviewedSHA, &cur.RunID, &revAt, &cur.ReviewSummary, &cur.ReviewReport,
 			&cur.ValueProp, &cur.MergeRisk, &cur.AuthorContext, &cur.Model,
-			&cur.TestRecommendation, &cur.TestRecommendationSHA, &cur.TestReport, &cur.TestReportSHA, &cur.TestOutcome, &updAt)
+			&cur.TestRecommendation, &cur.TestRecommendationSHA, &cur.TestReport, &cur.TestReportSHA, &cur.TestOutcome, &cur.PostTestRisk, &updAt)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	cur.WorkspaceID, cur.Number = workspaceID, number
+	// Reject out-of-order older runs so a slow earlier review can never regress a newer run's state.
+	if cur.RunID > 0 && u.RunID > 0 && u.RunID < cur.RunID {
+		return tx.Commit()
+	}
 	if u.CaseUUID != "" {
 		cur.CaseUUID = u.CaseUUID
 	}
@@ -184,7 +304,7 @@ func (s *Store) UpsertPRQueueReview(workspaceID int64, number int, u PRQueueRevi
 		} else {
 			cur.TestRecommendationSHA = ""
 		}
-	} else if shaChanged {
+	} else if shaChanged && cur.TestRecommendationSHA != "" && cur.TestRecommendationSHA != cur.ReviewedSHA {
 		cur.TestRecommendation = ""
 		cur.TestRecommendationSHA = ""
 	}
@@ -193,21 +313,24 @@ func (s *Store) UpsertPRQueueReview(workspaceID int64, number int, u PRQueueRevi
 		if u.TestReport != "" {
 			cur.TestReportSHA = cur.ReviewedSHA
 			cur.TestOutcome = ParseTestReportOutcome(u.TestReport)
+			cur.PostTestRisk = ParsePostTestRisk(u.TestReport)
 		} else {
 			cur.TestReportSHA = ""
 			cur.TestOutcome = ""
+			cur.PostTestRisk = ""
 		}
 	} else if shaChanged && cur.TestReportSHA != "" && cur.TestReportSHA != cur.ReviewedSHA {
 		cur.TestReport = ""
 		cur.TestReportSHA = ""
 		cur.TestOutcome = ""
+		cur.PostTestRisk = ""
 	}
 	ts := now()
 	_, err = tx.Exec(`INSERT INTO pr_queue_state (
 		workspace_id, number, case_uuid, reviewed_sha, run_id, reviewed_at,
 		review_summary, review_report, value_prop, merge_risk, author_context, model,
-		test_recommendation, test_recommendation_sha, test_report, test_report_sha, test_outcome, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		test_recommendation, test_recommendation_sha, test_report, test_report_sha, test_outcome, post_test_risk, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT (workspace_id, number) DO UPDATE SET
 		case_uuid = excluded.case_uuid,
 		reviewed_sha = excluded.reviewed_sha,
@@ -224,10 +347,11 @@ func (s *Store) UpsertPRQueueReview(workspaceID int64, number int, u PRQueueRevi
 		test_report = excluded.test_report,
 		test_report_sha = excluded.test_report_sha,
 		test_outcome = excluded.test_outcome,
+		post_test_risk = excluded.post_test_risk,
 		updated_at = excluded.updated_at`,
 		workspaceID, number, cur.CaseUUID, cur.ReviewedSHA, cur.RunID, revAt,
 		cur.ReviewSummary, cur.ReviewReport, cur.ValueProp, cur.MergeRisk, cur.AuthorContext, cur.Model,
-		cur.TestRecommendation, cur.TestRecommendationSHA, cur.TestReport, cur.TestReportSHA, cur.TestOutcome, ts)
+		cur.TestRecommendation, cur.TestRecommendationSHA, cur.TestReport, cur.TestReportSHA, cur.TestOutcome, cur.PostTestRisk, ts)
 	if err != nil {
 		return err
 	}
@@ -245,6 +369,13 @@ func (s *Store) SetPRQueueTestRecommendation(workspaceID int64, number int, case
 	recSHA := strings.TrimSpace(sha)
 	if recommendation == "" {
 		recSHA = ""
+	}
+	// Never let a stale run on an older commit overwrite test_recommendation for a newer PR head_sha.
+	if recSHA != "" {
+		var curHead string
+		if s.db.QueryRow(`SELECT head_sha FROM items WHERE workspace_id = ? AND number = ? AND kind = 'pr'`, workspaceID, number).Scan(&curHead) == nil && curHead != "" && curHead != recSHA {
+			return nil
+		}
 	}
 	ts := now()
 	_, err := s.db.Exec(`INSERT INTO pr_queue_state (
@@ -270,22 +401,32 @@ func (s *Store) SetPRQueueTestReport(workspaceID int64, number int, caseUUID, sh
 	report = strings.TrimSpace(report)
 	repSHA := strings.TrimSpace(sha)
 	outcome := ""
+	postRisk := ""
 	if report == "" {
 		repSHA = ""
 	} else {
 		outcome = ParseTestReportOutcome(report)
+		postRisk = ParsePostTestRisk(report)
+	}
+	// Never let a stale Testing run on an older commit overwrite test_report for a newer PR head_sha.
+	if repSHA != "" {
+		var curHead string
+		if s.db.QueryRow(`SELECT head_sha FROM items WHERE workspace_id = ? AND number = ? AND kind = 'pr'`, workspaceID, number).Scan(&curHead) == nil && curHead != "" && curHead != repSHA {
+			return nil
+		}
 	}
 	ts := now()
 	_, err := s.db.Exec(`INSERT INTO pr_queue_state (
-		workspace_id, number, case_uuid, test_report, test_report_sha, test_outcome, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?)
+		workspace_id, number, case_uuid, test_report, test_report_sha, test_outcome, post_test_risk, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT (workspace_id, number) DO UPDATE SET
 		case_uuid = CASE WHEN excluded.case_uuid != '' THEN excluded.case_uuid ELSE pr_queue_state.case_uuid END,
 		test_report = excluded.test_report,
 		test_report_sha = excluded.test_report_sha,
 		test_outcome = excluded.test_outcome,
+		post_test_risk = excluded.post_test_risk,
 		updated_at = excluded.updated_at`,
-		workspaceID, number, caseUUID, report, repSHA, outcome, ts)
+		workspaceID, number, caseUUID, report, repSHA, outcome, postRisk, ts)
 	return err
 }
 
@@ -295,11 +436,11 @@ func (s *Store) GetPRQueueState(workspaceID int64, number int) (*PRQueueState, e
 	var revAt, updAt int64
 	err := s.db.QueryRow(`SELECT workspace_id, number, case_uuid, reviewed_sha, run_id, reviewed_at,
 		review_summary, review_report, value_prop, merge_risk, author_context, model,
-		test_recommendation, test_recommendation_sha, test_report, test_report_sha, test_outcome, updated_at
+		test_recommendation, test_recommendation_sha, test_report, test_report_sha, test_outcome, post_test_risk, updated_at
 		FROM pr_queue_state WHERE workspace_id = ? AND number = ?`, workspaceID, number).
 		Scan(&st.WorkspaceID, &st.Number, &st.CaseUUID, &st.ReviewedSHA, &st.RunID, &revAt,
 			&st.ReviewSummary, &st.ReviewReport, &st.ValueProp, &st.MergeRisk, &st.AuthorContext, &st.Model,
-			&st.TestRecommendation, &st.TestRecommendationSHA, &st.TestReport, &st.TestReportSHA, &st.TestOutcome, &updAt)
+			&st.TestRecommendation, &st.TestRecommendationSHA, &st.TestReport, &st.TestReportSHA, &st.TestOutcome, &st.PostTestRisk, &updAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -363,7 +504,7 @@ func (s *Store) CheckStateInvariants(workspaceID int64) ([]StateInvariantIssue, 
 		}
 	}
 
-	// Check for running PR runs whose MergeQueue step completed without updating pr_queue_state.
+	// Check for running PR runs whose main review MergeQueue step completed without updating pr_queue_state.
 	mrows, err := s.db.Query(`SELECT r.item, r.id, r.head_sha
 		FROM workflow_runs r
 		JOIN workflow_steps st ON st.run_id = r.id
@@ -371,47 +512,49 @@ func (s *Store) CheckStateInvariants(workspaceID int64) ([]StateInvariantIssue, 
 		LEFT JOIN pr_queue_state q ON q.workspace_id = r.workspace_id AND q.number = r.item
 		WHERE r.workspace_id = ? AND r.kind = 'pr' AND r.dry_run = 0 AND r.status = 'running' AND r.head_sha != ''
 		  AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0
-		  AND st.status = 'done' AND st.output LIKE 'Published to Merge Ready%'
+		  AND st.status = 'done' AND (st.output = 'Published to Merge Ready' OR st.output LIKE 'Published to Merge Ready +%')
 		  AND (q.reviewed_sha IS NULL OR q.reviewed_sha != r.head_sha)`, workspaceID)
-	if err == nil {
-		for mrows.Next() {
-			var num int
-			var runID int64
-			var sha string
-			if mrows.Scan(&num, &runID, &sha) == nil {
-				issues = append(issues, StateInvariantIssue{
-					Code:    "orphan_running_mq",
-					Number:  num,
-					Message: fmt.Sprintf("PR #%d run #%d finished Merge Queue for %s but pr_queue_state is not updated", num, runID, sha),
-				})
-			}
-		}
-		mrows.Close()
+	if err != nil {
+		return nil, err
 	}
+	for mrows.Next() {
+		var num int
+		var runID int64
+		var sha string
+		if mrows.Scan(&num, &runID, &sha) == nil {
+			issues = append(issues, StateInvariantIssue{
+				Code:    "orphan_running_mq",
+				Number:  num,
+				Message: fmt.Sprintf("PR #%d run #%d finished Merge Queue for %s but pr_queue_state is not updated", num, runID, sha),
+			})
+		}
+	}
+	mrows.Close()
 
-	// Check for empty case files on open PRs with no entries, no queue state, and no active run.
+	// Check for empty case files on open PRs with zero non-system contributions, no queue state, and no active run.
 	erows, err := s.db.Query(`SELECT c.number, c.uuid
 		FROM cases c
 		JOIN items i ON i.workspace_id = c.workspace_id AND i.number = c.number
 		LEFT JOIN pr_queue_state q ON q.workspace_id = c.workspace_id AND q.number = c.number
 		WHERE c.workspace_id = ? AND c.dry_run_of = 0 AND i.kind = 'pr' AND i.state = 'open'
 		  AND q.number IS NULL
-		  AND NOT EXISTS (SELECT 1 FROM case_entries e WHERE e.case_uuid = c.uuid)
+		  AND NOT EXISTS (SELECT 1 FROM case_contributions e WHERE e.case_uuid = c.uuid AND e.kind != 'system')
 		  AND NOT EXISTS (SELECT 1 FROM workflow_runs r WHERE r.workspace_id = c.workspace_id AND r.item = c.number AND r.dry_run = 0 AND r.status IN ('queued','running'))`, workspaceID)
-	if err == nil {
-		for erows.Next() {
-			var num int
-			var uuid string
-			if erows.Scan(&num, &uuid) == nil {
-				issues = append(issues, StateInvariantIssue{
-					Code:    "empty_case_file",
-					Number:  num,
-					Message: fmt.Sprintf("PR #%d has empty case file %s with zero entries and no active run", num, uuid),
-				})
-			}
-		}
-		erows.Close()
+	if err != nil {
+		return nil, err
 	}
+	for erows.Next() {
+		var num int
+		var uuid string
+		if erows.Scan(&num, &uuid) == nil {
+			issues = append(issues, StateInvariantIssue{
+				Code:    "empty_case_file",
+				Number:  num,
+				Message: fmt.Sprintf("PR #%d has empty case file %s with zero entries and no active run", num, uuid),
+			})
+		}
+	}
+	erows.Close()
 
 	return issues, nil
 }

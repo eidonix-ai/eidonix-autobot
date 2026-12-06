@@ -14,7 +14,7 @@
   </div>
   {{template "tagline" .}}
   <fieldset class="rules">
-    {{if eq .Kind "pr"}}
+    {{if or (eq .Kind "pr") (eq .Kind "testing")}}
     <div class="rule"><label class="check"><input type="checkbox" name="on_files"{{if .S.Files}} checked{{end}}> A changed file matches</label><input name="files" value="{{.S.Files}}" placeholder="kernels/* or *.cu" autocomplete="off"></div>
     <div class="rule"><label class="check"><input type="checkbox" name="on_lines"{{if .S.MoreLines}} checked{{end}}> Changed lines, more than</label><input type="number" name="more_lines" min="0" value="{{if .S.MoreLines}}{{.S.MoreLines}}{{else}}500{{end}}"></div>
     {{end}}

@@ -602,12 +602,11 @@ Head commit: {pr:head_sha}
 				NoCaseEntry: true,
 			})},
 			{ID: "prmergeq0001", Type: MergeQueue, Name: "Merge Queue", X: 3640, Y: -280, Settings: mustRaw(MergeQueueSettings{
-				ReviewReport:   "{input.report}",
-				ValueProp:      "{value_proposition.report}",
-				MergeRisk:      "{merge_risk}",
-				AuthorContext:  "{explore.summary}",
-				ChatPurgeHours: 24,
-				Trial:          true,
+				ReviewReport:  "{input.report}",
+				ValueProp:     "{value_proposition.report}",
+				MergeRisk:     "{merge_risk}",
+				AuthorContext: "{explore.summary}",
+				Trial:         true,
 			})},
 			{ID: "prfollowup01", Type: PRFollowUp, Name: "PR Follow-up", X: -1563, Y: 360, Settings: mustRaw(EventSettings{})},
 			{ID: "prfollowag01", Type: Agent, Name: "Frontier Follow-up", X: -1203, Y: 360, Settings: mustRaw(AgentSettings{

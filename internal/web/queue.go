@@ -257,7 +257,7 @@ func (s *Server) startQueued(id int64) {
 		s.releaseSlot(id)
 		return
 	}
-	if !rs.run.DryRun && rs.run.StartedByID == 0 && (rs.run.Kind == workflow.PR || rs.run.Kind == workflow.Issue) {
+	if !rs.run.DryRun && rs.run.StartedByID == 0 && (workflow.IsPRKind(rs.run.Kind) || rs.run.Kind == workflow.Issue) {
 		if rs.it != nil && rs.it.state != "open" {
 			reason := "closed on GitHub"
 			if rs.it.pr != nil && rs.it.pr.Merged {
