@@ -488,8 +488,8 @@ func TestMCPCanvasFirstBlocksAndTrialGuard(t *testing.T) {
 		"ops": []map[string]any{
 			{"op": "add_node", "node_id": "mq1", "type": "merge_queue", "name": "Merge Queue",
 				"settings": map[string]any{"review_report": "{input.report}", "trial": true}},
-			{"op": "add_node", "node_id": "cf1", "type": "pr_conflict", "name": "Conflict 48h",
-				"settings": map[string]any{"conflict_after_hours": 48, "conflict_max_per_sweep": 5}},
+			{"op": "add_node", "node_id": "cf1", "type": "pr_conflict", "name": "Conflict 5m",
+				"settings": map[string]any{"conflict_after_hours": 0, "conflict_after_minutes": 5, "conflict_max_per_sweep": 5}},
 			{"op": "add_node", "node_id": "dc1", "type": "post", "name": "Ping Author in Discord",
 				"settings": map[string]any{"message": "{pr:author_discord} please rebase {pr}", "github": false, "discord": true, "discord_channel": "ch-autobot", "trial": true}},
 			{"op": "add_node", "node_id": "cl1", "type": "close_pr", "name": "Close Stale PR",
@@ -940,11 +940,20 @@ func TestExternalReviewMCPWorkerEndToEnd(t *testing.T) {
 		t.Fatalf("ready token should be able to claim again: err=%v res=%v raw=%s", reErr, reRes, reRaw)
 	}
 
-	// 8. Public /contribute landing page: strict model allowlist, pending inert token, maintainer approval activates it!
+	// 8. Public /contribute landing hub: strict model allowlist, pending inert token, maintainer approval, + hardware/inference cross-links!
 	anon := e.browser()
 	gCode, gHTML := anon.get("/contribute")
 	if gCode != http.StatusOK || !strings.Contains(gHTML, "gemini-4-neon") || !strings.Contains(gHTML, "gpt-6.2-astra") || !strings.Contains(gHTML, "gpt-6.0-astra") {
 		t.Fatalf("GET /contribute missing expected dropdown models: code=%d", gCode)
+	}
+	if !strings.Contains(gHTML, "/contribute/hardware") || !strings.Contains(gHTML, "/contribute/inference") {
+		t.Fatalf("GET /contribute missing cross-links to hardware/inference pages")
+	}
+	if hwCode, hwHTML := anon.get("/contribute/hardware"); hwCode != http.StatusOK || !strings.Contains(hwHTML, "connector check") || !strings.Contains(hwHTML, "/contribute/inference") {
+		t.Fatalf("GET /contribute/hardware failed: code=%d", hwCode)
+	}
+	if infCode, infHTML := anon.get("/contribute/inference"); infCode != http.StatusOK || !strings.Contains(infHTML, "OpenAI-compatible") || !strings.Contains(infHTML, "/contribute/hardware") {
+		t.Fatalf("GET /contribute/inference failed: code=%d", infCode)
 	}
 	// Reject unlisted model on public /contribute.
 	badCode, _, _ := anon.post("/contribute", url.Values{
@@ -964,25 +973,25 @@ func TestExternalReviewMCPWorkerEndToEnd(t *testing.T) {
 		t.Fatalf("POST /contribute failed: code=%d", okCode)
 	}
 	// Extract the raw ab_... token from the HTML and verify /mcp refuses it with pending message.
-	idx := strings.Index(okHTML, `<pre class="code">ab_`)
+	idx := strings.Index(okHTML, `id="tok-val" class="code">ab_`)
 	if idx < 0 {
 		t.Fatalf("POST /contribute did not render raw ab_ token")
 	}
-	rest := okHTML[idx+len(`<pre class="code">`):]
+	rest := okHTML[idx+len(`id="tok-val" class="code">`):]
 	pendingTok := rest[:strings.Index(rest, "</pre>")]
 	pStatus, pResp := mcpCall(t, e.srv, pendingTok, "tools/list", nil)
 	if pStatus != http.StatusForbidden || pResp.Error == nil || !strings.Contains(pResp.Error.Message, "pending maintainer approval") {
 		t.Fatalf("pending token must be refused with pending message: status=%d resp=%+v", pStatus, pResp)
 	}
-	// Workspace member bob approves the request in /account -> same raw token immediately works!
+	// Workspace member bob approves the request for explicit multi-repo subset (ws + ws2) -> token immediately works!
 	reqs, err := e.st.PendingReviewerRequests([]int64{ws.ID, ws2.ID}, false)
 	if err != nil || len(reqs) != 1 {
 		t.Fatalf("expected 1 pending reviewer request, got %+v err=%v", reqs, err)
 	}
 	appCode, appLoc, _ := cb.post(fmt.Sprintf("/account/reviewer-requests/%d/approve", reqs[0].ID), url.Values{
-		"csrf":         {cb.csrf()},
-		"workspace_id": {"0"},
-		"ttl_days":     {"90"},
+		"csrf":          {cb.csrf()},
+		"workspace_ids": {fmt.Sprint(ws.ID), fmt.Sprint(ws2.ID)},
+		"ttl_days":      {"90"},
 	})
 	if appCode != http.StatusSeeOther || !strings.Contains(appLoc, "approved=1") {
 		t.Fatalf("POST approve reviewer request: code=%d loc=%q", appCode, appLoc)
@@ -990,5 +999,9 @@ func TestExternalReviewMCPWorkerEndToEnd(t *testing.T) {
 	aStatus, aResp := mcpCall(t, e.srv, pendingTok, "tools/list", nil)
 	if aStatus != http.StatusOK || aResp.Error != nil {
 		t.Fatalf("approved contributor token should work immediately on /mcp: status=%d resp=%+v", aStatus, aResp)
+	}
+	// Multi-select allowlist must allow ws2 and reject wsSecret.
+	if tokRec, _, terr := e.st.AuthenticateAPIToken(pendingTok); terr != nil || !tokRec.AllowsWorkspace(ws.ID) || !tokRec.AllowsWorkspace(ws2.ID) || tokRec.AllowsWorkspace(wsSecret.ID) {
+		t.Fatalf("expected multi-select workspace allowlist [ws, ws2], got tok=%+v err=%v", tokRec, terr)
 	}
 }

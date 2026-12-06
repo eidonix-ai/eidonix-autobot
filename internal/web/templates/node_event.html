@@ -52,10 +52,11 @@
   <p class="hint">Optional automatic entry point on the <strong>Testing</strong> canvas fired whenever a PR review's <strong>Merge Queue</strong> block publishes a non-empty <code>Test recommendation</code>. Leave this block off the canvas if you only want manual on-demand testing via <strong>Test Requested</strong>.</p>
   <p class="hint">Exposes <code>{test:recommendation}</code>, <code>{machines}</code>, <code>{case}</code>, and all <code>{pr:*}</code> tags.</p>
   {{else if eq .Node.Type "pr_conflict"}}
-  <p class="hint">Scans open pull requests every 10 minutes (single GraphQL call) and fires when a PR stays conflicted against its base branch on the same commit for at least the delay below. Timers reset automatically if the author pushes a new commit or resolves the conflict.</p>
+  <p class="hint">Scans open pull requests every 2 minutes (single GraphQL call) and fires when a PR stays conflicted against its base branch on the same commit for at least the delay below. Timers reset automatically if the author pushes a new commit or resolves the conflict.</p>
   <div class="row">
     <label>Wait hours conflicted <input type="number" name="conflict_after_hours" min="0" max="2160" value="{{.S.ConflictAfterHours}}" required></label>
-    <label>Max PRs per 10m sweep <input type="number" name="conflict_max_per_sweep" min="1" max="50" value="{{if .S.ConflictMaxPerSweep}}{{.S.ConflictMaxPerSweep}}{{else}}5{{end}}" required></label>
+    <label>Minutes <input type="number" name="conflict_after_minutes" min="0" max="1440" value="{{.S.ConflictAfterMinutes}}"></label>
+    <label>Max PRs per sweep <input type="number" name="conflict_max_per_sweep" min="1" max="50" value="{{if .S.ConflictMaxPerSweep}}{{.S.ConflictMaxPerSweep}}{{else}}5{{end}}" required></label>
   </div>
   <label><span class="lbl">Measure wait after prior step tag (optional) <span class="info" tabindex="0" data-tip="Leave blank to measure from when merge conflicts were first detected on the current commit. Or enter an earlier step's tag or conflict node ID (e.g. rebase_nudge) to wait this many hours AFTER that reminder fired on the same commit.">ⓘ</span></span>
     <input name="conflict_after_tag" value="{{.S.ConflictAfterTag}}" placeholder="Leave blank for first conflict detection (or e.g. rebase_nudge)" autocomplete="off" spellcheck="false"></label>

@@ -784,7 +784,7 @@ func (s *Server) scanCanvasPRConflicts(ctx context.Context, ws *store.Workspace)
 					}
 					baseTime = parsed
 				}
-				delay := time.Duration(ev.ConflictAfterHours) * time.Hour
+				delay := ev.ConflictDelay()
 				if now.Sub(baseTime) < delay {
 					continue
 				}

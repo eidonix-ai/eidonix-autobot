@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -32,9 +34,10 @@ type APIToken struct {
 	Name             string
 	Prefix           string
 	Scope            string
-	WorkspaceID      int64  // 0 means all workspaces the user may access
-	WorkspaceName    string // filled when WorkspaceID > 0
-	ReviewerDiscord  string // Discord username bound to a reviewer-scoped token
+	WorkspaceID      int64    // 0 means all workspaces (unless WorkspaceIDs is non-empty)
+	WorkspaceIDs     []int64  // optional explicit multi-repo allowlist
+	WorkspaceName    string   // display label for single or multi-repo scope
+	ReviewerDiscord  string   // Discord username bound to a reviewer-scoped token
 	ReviewerModel    string // agreed frontier model bound to a reviewer-scoped token
 	WorkerState      string // ready, busy, exhausted, cooldown, or ""
 	QuotaShortPct    int    // 0..100 remaining in short/5h window, or -1 if unknown
@@ -91,7 +94,45 @@ func (t APIToken) CanLive() bool {
 
 // AllowsWorkspace reports whether the token may access workspaceID (given user auth already passed).
 func (t APIToken) AllowsWorkspace(workspaceID int64) bool {
+	if len(t.WorkspaceIDs) > 0 {
+		return slices.Contains(t.WorkspaceIDs, workspaceID)
+	}
 	return t.WorkspaceID == 0 || t.WorkspaceID == workspaceID
+}
+
+func parseWorkspaceIDList(raw string) []int64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	seen := map[int64]bool{}
+	var out []int64
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if id, err := strconv.ParseInt(part, 10, 64); err == nil && id > 0 && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func formatWorkspaceIDList(ids []int64) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	seen := map[int64]bool{}
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			parts = append(parts, strconv.FormatInt(id, 10))
+		}
+	}
+	return strings.Join(parts, ",")
 }
 
 func hashAPIToken(raw string) string {
@@ -202,8 +243,9 @@ func scanAPIToken(row scanner) (*APIToken, error) {
 	var t APIToken
 	var created, expires, lastUsed, revoked, shortReset, weeklyReset, cooldownUntil, workerUpd int64
 	var wsName sql.NullString
+	var wsIDsRaw string
 	err := row.Scan(
-		&t.ID, &t.UserID, &t.Name, &t.Prefix, &t.Scope, &t.WorkspaceID, &wsName,
+		&t.ID, &t.UserID, &t.Name, &t.Prefix, &t.Scope, &t.WorkspaceID, &wsIDsRaw, &wsName,
 		&t.ReviewerDiscord, &t.ReviewerModel,
 		&t.WorkerState, &t.QuotaShortPct, &shortReset, &t.QuotaWeeklyPct, &weeklyReset, &cooldownUntil, &t.WorkerClient, &t.WorkerNote, &workerUpd,
 		&created, &expires, &lastUsed, &revoked,
@@ -214,6 +256,7 @@ func scanAPIToken(row scanner) (*APIToken, error) {
 	if err != nil {
 		return nil, err
 	}
+	t.WorkspaceIDs = parseWorkspaceIDList(wsIDsRaw)
 	t.WorkspaceName = wsName.String
 	t.CreatedAt = time.Unix(created, 0)
 	if shortReset != 0 {
@@ -240,11 +283,26 @@ func scanAPIToken(row scanner) (*APIToken, error) {
 	return &t, nil
 }
 
-const apiTokenSelect = `SELECT t.id, t.user_id, t.name, t.prefix, t.scope, t.workspace_id, w.name,
+const apiTokenSelect = `SELECT t.id, t.user_id, t.name, t.prefix, t.scope, t.workspace_id, t.workspace_ids, w.name,
 	t.reviewer_discord, t.reviewer_model,
 	t.worker_state, t.quota_short_pct, t.quota_short_reset, t.quota_weekly_pct, t.quota_weekly_reset, t.cooldown_until, t.worker_client, t.worker_note, t.worker_updated_at,
 	t.created_at, t.expires_at, t.last_used_at, t.revoked_at
 	FROM api_tokens t LEFT JOIN workspaces w ON w.id = t.workspace_id`
+
+func (s *Store) fillTokenWorkspaceLabel(t *APIToken) {
+	if t == nil || len(t.WorkspaceIDs) == 0 {
+		return
+	}
+	var names []string
+	for _, id := range t.WorkspaceIDs {
+		if ws, err := s.WorkspaceByID(id); err == nil && ws != nil {
+			names = append(names, ws.Name)
+		}
+	}
+	if len(names) > 0 {
+		t.WorkspaceName = strings.Join(names, ", ")
+	}
+}
 
 func (s *Store) apiTokenByID(id int64) (*APIToken, error) {
 	return scanAPIToken(s.db.QueryRow(apiTokenSelect+` WHERE t.id = ?`, id))
@@ -263,6 +321,7 @@ func (s *Store) APITokens(userID int64) ([]APIToken, error) {
 		if err != nil {
 			return nil, err
 		}
+		s.fillTokenWorkspaceLabel(t)
 		out = append(out, *t)
 	}
 	return out, rows.Err()
@@ -459,9 +518,23 @@ func (s *Store) ActiveReviewerTokens(workspaceIDs []int64) ([]APIToken, error) {
 		if err != nil {
 			return nil, err
 		}
-		if len(allow) > 0 && t.WorkspaceID > 0 && !allow[t.WorkspaceID] {
-			continue
+		if len(allow) > 0 {
+			if len(t.WorkspaceIDs) > 0 {
+				matched := false
+				for _, id := range t.WorkspaceIDs {
+					if allow[id] {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+			} else if t.WorkspaceID > 0 && !allow[t.WorkspaceID] {
+				continue
+			}
 		}
+		s.fillTokenWorkspaceLabel(t)
 		out = append(out, *t)
 	}
 	return out, rows.Err()

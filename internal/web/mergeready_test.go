@@ -797,6 +797,104 @@ func TestDiscordChannelPostHerdingPing(t *testing.T) {
 	}
 }
 
+func TestPRConflictSubHourMinutesSplit(t *testing.T) {
+	md := startMockMergeDiscord(t)
+	e := newEnv(t)
+	gh := &recordingMergeGH{}
+	e.ui.gh = gh
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	e.ui.nowFn = func() time.Time { return now }
+
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, _ := ed25519.GenerateKey(nil)
+	if err := e.st.SetDiscordBot(ws, "good-token", hex.EncodeToString(pub), derek); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+	g := workflow.Graph{
+		Nodes: []workflow.Node{
+			{ID: "cf_dc", Type: workflow.PRConflict, Name: "PR Conflict (5m Discord)", Settings: raw(workflow.EventSettings{
+				ConflictAfterHours: 0, ConflictAfterMinutes: 5, ConflictMaxPerSweep: 5,
+			})},
+			{ID: "dc1", Type: workflow.Post, Name: "Ping in #autobot", Settings: raw(workflow.PostSettings{
+				Trial: false, Discord: true, DiscordChannel: "ch-autobot",
+				Message: "{pr:author_discord} PR #{pr:number} needs rebase!",
+			})},
+			{ID: "cf_gh", Type: workflow.PRConflict, Name: "PR Conflict (24h GitHub)", Settings: raw(workflow.EventSettings{
+				ConflictAfterHours: 24, ConflictAfterMinutes: 0, ConflictMaxPerSweep: 5,
+			})},
+			{ID: "gh1", Type: workflow.Post, Name: "GitHub Rebase Comment", Settings: raw(workflow.PostSettings{
+				Trial: false, GitHub: true,
+				Message: "Please rebase PR #{pr:number}.",
+			})},
+		},
+		Links: []workflow.Link{
+			{From: "cf_dc", Out: "out", To: "dc1", In: "in"},
+			{From: "cf_gh", Out: "out", To: "gh1", In: "in"},
+		},
+	}
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(raw(g)), derek); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetWorkflowLive(ws.ID, workflow.PR, true, derek); err != nil {
+		t.Fatal(err)
+	}
+	_ = e.st.SaveItem(ws.ID, store.Item{
+		Number: 56, Kind: "pr", Title: "Fast conflict", State: "open", Author: "jcartu",
+		Body: "Discord: jcartu_dc", HeadSHA: "aaaa111122223333444455556666777788889999",
+		Created: now, Updated: now,
+	}, nil)
+	gh.conflicts = []github.OpenPRConflict{
+		{Number: 56, Title: "Fast conflict", Author: "jcartu", HeadSHA: "aaaa111122223333444455556666777788889999", Mergeable: "CONFLICTING"},
+	}
+
+	// t=0: conflict first detected; neither 5m Discord nor 24h GitHub fires.
+	e.ui.scanCanvasPRConflicts(t.Context(), ws)
+	if len(md.snapshot()) != 0 {
+		t.Fatalf("t=0 should not fire Discord yet: %+v", md.snapshot())
+	}
+
+	// t=6m: 5m Discord fires, 24h GitHub stays quiet.
+	now = now.Add(6 * time.Minute)
+	e.ui.scanCanvasPRConflicts(t.Context(), ws)
+	waitFor(t, "5m discord ping sent", func() bool {
+		for _, r := range md.snapshot() {
+			if r.Method == http.MethodPost && r.Path == "/channels/ch-autobot/messages" {
+				return true
+			}
+		}
+		return false
+	})
+	waitFor(t, "5m run done", func() bool {
+		active, _ := e.st.ItemHasActiveRun(ws.ID, workflow.PR, 56)
+		return !active
+	})
+	watch6m := e.ui.loadConflictWatch(ws.ID)
+	if watch6m[56].FiredAt["cf_dc"] == "" {
+		t.Fatalf("expected cf_dc to have fired at t=6m, got %+v", watch6m[56].FiredAt)
+	}
+	if watch6m[56].FiredAt["cf_gh"] != "" {
+		t.Fatalf("expected cf_gh NOT to fire at t=6m, got %+v", watch6m[56].FiredAt)
+	}
+
+	// t=25h: 24h GitHub comment now fires.
+	now = now.Add(25 * time.Hour)
+	e.ui.scanCanvasPRConflicts(t.Context(), ws)
+	watch25h := e.ui.loadConflictWatch(ws.ID)
+	if watch25h[56].FiredAt["cf_gh"] == "" {
+		t.Fatalf("expected cf_gh to fire at t=25h, got %+v", watch25h[56].FiredAt)
+	}
+	waitFor(t, "24h run done", func() bool {
+		active, _ := e.st.ItemHasActiveRun(ws.ID, workflow.PR, 56)
+		return !active
+	})
+}
+
 // TestPRConflictLeavesHeadSHAEmptyNoCaseAndRespectsCommentOptOut verifies that PR Conflict runs:
 // 1. Leave workflow_runs.head_sha empty so HasReviewedHead & BacklogCount still treat unreviewed PRs as unreviewed.
 // 2. Never auto-open a bogus case file via DiscordDM / ClosePR (trial or live).

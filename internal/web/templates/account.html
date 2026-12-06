@@ -80,13 +80,14 @@
   <td>{{if .Note}}{{.Note}}{{else}}<span class="muted">—</span>{{end}}</td>
   <td>{{tsShort .CreatedAt}}</td>
   <td>
-    <form method="post" action="/account/reviewer-requests/{{.ID}}/approve" class="row">
+    <form method="post" action="/account/reviewer-requests/{{.ID}}/approve">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
-      <select name="workspace_id" aria-label="Workspace scope">
-        <option value="0"{{if eq .WorkspaceID 0}} selected{{end}}>All your workspaces</option>
-        {{$reqWS := .WorkspaceID}}
-        {{range $.Workspaces}}<option value="{{.ID}}"{{if eq $reqWS .ID}} selected{{end}}>{{.Name}}</option>{{end}}
-      </select>
+      <div class="approve-ws-list">
+        {{$req := .}}
+        {{range $.Workspaces}}
+        <label class="approve-ws-opt"><input type="checkbox" name="workspace_ids" value="{{.ID}}"{{if $req.HasWorkspace .ID}} checked{{end}}> {{.Name}}</label>
+        {{end}}
+      </div>
       <input type="hidden" name="ttl_days" value="90">
       <button>Approve</button>
     </form>

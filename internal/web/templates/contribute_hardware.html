@@ -1,0 +1,132 @@
+{{define "head"}}<script src="/static/contribute.js" defer></script>{{end}}
+{{define "content"}}
+<nav class="contrib-nav" aria-label="Ways to contribute">
+  <a href="/contribute" class="contrib-tab">Frontier Reviews</a>
+  <a href="/contribute/hardware" class="contrib-tab active" aria-current="page">Donate Test Hardware</a>
+  <a href="/contribute/inference" class="contrib-tab">Donate Inference</a>
+</nav>
+
+<div class="contrib-hero">
+  <span class="contrib-kicker">Community Hardware</span>
+  <h1>Donate GPU hardware for PR testing</h1>
+  <p class="contrib-lead">Help verify pull requests on real hardware by attaching a dedicated Linux GPU machine using Autobot's outbound-only Docker connector. Test jobs run inside ephemeral isolated containers — no inbound ports, no SSH access, and you can stop the connector at any time.</p>
+  {{if .PublicWorkspaces}}
+  <div class="contrib-repos" aria-label="Participating repositories">
+    <span class="muted">Active repositories:</span>
+    {{range .PublicWorkspaces}}<span class="contrib-repo-pill">{{.Name}}</span>{{end}}
+  </div>
+  {{end}}
+</div>
+
+<div class="contrib-steps" aria-label="How it works">
+  <div class="contrib-step">
+    <span class="contrib-num">1</span>
+    <div>
+      <strong>Get a machine token</strong>
+      <p>Ask a repository maintainer in Discord to add your machine (or add it directly from the workspace page if you already have an Autobot account).</p>
+    </div>
+  </div>
+  <div class="contrib-step">
+    <span class="contrib-num">2</span>
+    <div>
+      <strong>Start the Docker connector</strong>
+      <p>Pull the lightweight <code>autobot-connector</code> compose stack on a dedicated Docker + NVIDIA Container Toolkit host and paste your token into <code>.env</code>.</p>
+    </div>
+  </div>
+  <div class="contrib-step">
+    <span class="contrib-num">3</span>
+    <div>
+      <strong>Verify container isolation</strong>
+      <p>Run <code>docker compose run --rm connector check</code>. Once it reports isolated and ready, the workspace can dispatch sandboxed PR test runs to it.</p>
+    </div>
+  </div>
+</div>
+
+<div class="contrib-grid">
+  <section class="panel">
+    <h2>Quickstart Connector Setup</h2>
+    <p class="hint">Requires a dedicated Linux machine with Docker and the NVIDIA Container Toolkit. Run these commands in a fresh folder on your test host:</p>
+
+    <div class="contrib-block">
+      <div class="contrib-block-head">
+        <strong>1. Download the connector stack</strong>
+        <button type="button" class="secondary contrib-copy" data-copy="hw-fetch">Copy commands</button>
+      </div>
+      <pre id="hw-fetch" class="code">curl -fsSLO https://raw.githubusercontent.com/eidonix-ai/autobot/main/deploy/connector/compose.yml
+curl -fsSL -o .env https://raw.githubusercontent.com/eidonix-ai/autobot/main/deploy/connector/example.env
+chmod 600 .env</pre>
+    </div>
+
+    <div class="contrib-block">
+      <div class="contrib-block-head">
+        <strong>2. Configure <code>.env</code> with your machine token</strong>
+        <button type="button" class="secondary contrib-copy" data-copy="hw-env">Copy template</button>
+      </div>
+      <pre id="hw-env" class="code">AUTOBOT_URL={{.AutobotURL}}
+CONNECTOR_TOKEN=&lt;YOUR_MACHINE_TOKEN&gt;
+WORK_IMAGE=flare-donor-work:local
+MODELS_DIR=/home/you/.cache/huggingface/hub</pre>
+    </div>
+
+    <div class="contrib-block">
+      <div class="contrib-block-head">
+        <strong>3. Start and verify isolation</strong>
+        <button type="button" class="secondary contrib-copy" data-copy="hw-run">Copy commands</button>
+      </div>
+      <pre id="hw-run" class="code">docker compose pull &amp;&amp; docker compose up -d
+docker compose run --rm connector check</pre>
+    </div>
+
+    <p class="hint spaced">The check must end with <code>The job container is isolated as required.</code> To pause or stop donating at any time, simply run <code>docker compose down</code>.</p>
+
+    <div class="contrib-cta-row">
+      {{if .LoggedIn}}
+      <a href="/" class="contrib-btn">Open Workspaces to Add a Machine</a>
+      {{else}}
+      <a href="/login" class="contrib-btn">Sign in to Autobot</a>
+      <span class="hint">Don't have an account yet? Ping a maintainer in Discord with your GPU model and the repositories you'd like to test.</span>
+      {{end}}
+    </div>
+  </section>
+
+  <aside class="panel contrib-info-card">
+    <h2>Built for Hardware Safety</h2>
+    <ul class="contrib-checks">
+      <li>
+        <strong>Outbound-only connection</strong>
+        <span>Your machine connects out to Autobot over HTTPS. You never open firewall ports or give anyone SSH access.</span>
+      </li>
+      <li>
+        <strong>Strict container isolation</strong>
+        <span>Every test run executes inside a fresh, hard-capped, ephemeral container verified by <code>connector check</code> before accepting any job.</span>
+      </li>
+      <li>
+        <strong>Read-only model cache</strong>
+        <span>Mount your local HuggingFace cache (<code>MODELS_DIR</code>) read-only so tests don't re-download weights on every run.</span>
+      </li>
+      <li>
+        <strong>Dedicated &amp; revocable</strong>
+        <span>Stop the stack anytime with <code>docker compose down</code>, or remove the machine token in Autobot for immediate disconnect.</span>
+      </li>
+      <li>
+        <strong>Visible health &amp; telemetry</strong>
+        <span>Live GPU memory, driver, and busy/idle status appear on the workspace dashboard so maintainers know what hardware is available.</span>
+      </li>
+    </ul>
+  </aside>
+</div>
+
+<section class="contrib-more" aria-label="Other ways to help">
+  <h2>Other ways to relieve load</h2>
+  <div class="contrib-other-grid">
+    <a href="/contribute" class="panel contrib-other-card">
+      <strong>Donate Frontier PR Reviews &rarr;</strong>
+      <p>Use spare capacity in your own official Antigravity (<code>agy</code>) or Codex client to review open-source PRs over sandboxed MCP.</p>
+    </a>
+    <a href="/contribute/inference" class="panel contrib-other-card">
+      <strong>Donate Inference on Your Hardware &rarr;</strong>
+      <p>Serve open-weight review models (such as DeepSeek or GLM) from your own GPUs via any OpenAI-compatible endpoint.</p>
+    </a>
+  </div>
+</section>
+{{end}}

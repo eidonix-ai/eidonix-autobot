@@ -1,0 +1,122 @@
+{{define "head"}}<script src="/static/contribute.js" defer></script>{{end}}
+{{define "content"}}
+<nav class="contrib-nav" aria-label="Ways to contribute">
+  <a href="/contribute" class="contrib-tab">Frontier Reviews</a>
+  <a href="/contribute/hardware" class="contrib-tab">Donate Test Hardware</a>
+  <a href="/contribute/inference" class="contrib-tab active" aria-current="page">Donate Inference</a>
+</nav>
+
+<div class="contrib-hero">
+  <span class="contrib-kicker">Community Inference Pool</span>
+  <h1>Donate local LLM inference on your hardware</h1>
+  <p class="contrib-lead">Already running GPUs with <strong>vLLM</strong>, <strong>SGLang</strong>, <strong>llama.cpp</strong>, or <strong>Ollama</strong>? Lend spare OpenAI-compatible inference capacity to Autobot's provider pool to speed up first-pass code lenses, triage, and PR summaries while keeping full control of concurrency and access.</p>
+  {{if .PublicWorkspaces}}
+  <div class="contrib-repos" aria-label="Participating repositories">
+    <span class="muted">Active repositories:</span>
+    {{range .PublicWorkspaces}}<span class="contrib-repo-pill">{{.Name}}</span>{{end}}
+  </div>
+  {{end}}
+</div>
+
+<div class="contrib-steps" aria-label="How it works">
+  <div class="contrib-step">
+    <span class="contrib-num">1</span>
+    <div>
+      <strong>Serve an OpenAI-compatible endpoint</strong>
+      <p>Expose your local GPU server over HTTPS (for example via Cloudflare Tunnel, Tailscale Funnel, or a reverse proxy) with a bearer API key.</p>
+    </div>
+  </div>
+  <div class="contrib-step">
+    <span class="contrib-num">2</span>
+    <div>
+      <strong>Register it in Providers</strong>
+      <p>In Autobot, add a Custom OpenAI-compatible provider, discover available models, opt in only the models you want to share, and set your <code>Max concurrent</code> limit.</p>
+    </div>
+  </div>
+  <div class="contrib-step">
+    <span class="contrib-num">3</span>
+    <div>
+      <strong>Lend to chosen repositories</strong>
+      <p>Choose exactly which workspaces may borrow your endpoint. Autobot load-balances across donated endpoints automatically and fails over cleanly if you go offline.</p>
+    </div>
+  </div>
+</div>
+
+<div class="contrib-grid">
+  <section class="panel">
+    <h2>What Works Best</h2>
+    <p class="hint">Autobot runs high-volume first-pass review lenses (correctness, simplicity, gates &amp; contracts, intake triage) on fast open-weight models so frontier models focus on final adjudication.</p>
+
+    <div class="contrib-block">
+      <div class="contrib-block-head">
+        <strong>Recommended models &amp; context</strong>
+      </div>
+      <ul class="contrib-list">
+        <li><strong>Fast open-weight coding models</strong> — e.g. DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3-Coder, or similar tool-calling capable models with &ge;64K context.</li>
+        <li><strong>Standard API shape</strong> — any OpenAI-compatible <code>/v1/chat/completions</code> + <code>/v1/models</code> endpoint with tool calling enabled.</li>
+        <li><strong>TLS + Bearer auth</strong> — put a simple bearer token on your endpoint; Autobot encrypts your key at rest and never displays it again.</li>
+      </ul>
+    </div>
+
+    <div class="contrib-block">
+      <div class="contrib-block-head">
+        <strong>Example: verify your endpoint before lending</strong>
+        <button type="button" class="secondary contrib-copy" data-copy="inf-check">Copy curl</button>
+      </div>
+      <pre id="inf-check" class="code">curl -fsS https://your-llm.example.com/v1/models \
+  -H "Authorization: Bearer &lt;YOUR_ENDPOINT_KEY&gt;"</pre>
+    </div>
+
+    <p class="hint spaced">Once verified, open <strong>Providers &rarr; Add a provider</strong>, pick <em>Custom (OpenAI-compatible)</em>, click <strong>Discover models</strong>, set <strong>Max concurrent</strong> (e.g. <code>2</code> or <code>4</code>), and check the workspaces you'd like to support.</p>
+
+    <div class="contrib-cta-row">
+      {{if .LoggedIn}}
+      <a href="/providers" class="contrib-btn">Open Providers to Lend Inference</a>
+      {{else}}
+      <a href="/login" class="contrib-btn">Sign in to Autobot</a>
+      <span class="hint">Need an Autobot account to register your provider? Ping a maintainer in Discord with your handle and the models you're serving.</span>
+      {{end}}
+    </div>
+  </section>
+
+  <aside class="panel contrib-info-card">
+    <h2>Built for Owner Control</h2>
+    <ul class="contrib-checks">
+      <li>
+        <strong>Strict concurrency cap</strong>
+        <span>Set <code>Max concurrent</code> on your provider so Autobot never sends more simultaneous requests than your GPUs can comfortably handle.</span>
+      </li>
+      <li>
+        <strong>Models &amp; workspaces are opt-in</strong>
+        <span>Nothing is used until you explicitly permit specific models and lend the provider to specific workspaces.</span>
+      </li>
+      <li>
+        <strong>You stay sole owner</strong>
+        <span>Your endpoint config and encrypted API key belong exclusively to your account — not even instance admins can edit your provider or read your key.</span>
+      </li>
+      <li>
+        <strong>Automatic failover when you stop</strong>
+        <span>Take your GPUs offline for personal work or unlend a workspace anytime. Autobot's provider pool automatically routes traffic to other healthy backends.</span>
+      </li>
+      <li>
+        <strong>No inbound open-public requirement</strong>
+        <span>Protect your endpoint with a strong bearer key and optional reverse-proxy IP allowlist or tunnel.</span>
+      </li>
+    </ul>
+  </aside>
+</div>
+
+<section class="contrib-more" aria-label="Other ways to help">
+  <h2>Other ways to relieve load</h2>
+  <div class="contrib-other-grid">
+    <a href="/contribute" class="panel contrib-other-card">
+      <strong>Donate Frontier PR Reviews &rarr;</strong>
+      <p>Use spare capacity in your own official Antigravity (<code>agy</code>) or Codex client to review open-source PRs over sandboxed MCP.</p>
+    </a>
+    <a href="/contribute/hardware" class="panel contrib-other-card">
+      <strong>Donate Test Hardware &rarr;</strong>
+      <p>Attach a dedicated GPU host via Autobot's outbound-only isolated Docker connector to run real PR verification tests.</p>
+    </a>
+  </div>
+</section>
+{{end}}

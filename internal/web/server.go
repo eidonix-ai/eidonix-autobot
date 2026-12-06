@@ -185,6 +185,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /login", s.login)
 	s.mux.HandleFunc("GET /contribute", s.contributePage)
 	s.mux.HandleFunc("POST /contribute", s.submitContribute)
+	s.mux.HandleFunc("GET /contribute/hardware", s.contributeHardwarePage)
+	s.mux.HandleFunc("GET /contribute/inference", s.contributeInferencePage)
 	s.mux.Handle("POST /logout", s.auth(s.logout))
 	s.mux.Handle("GET /account", s.auth(s.account))
 	s.mux.Handle("POST /account/password", s.auth(s.changePassword))

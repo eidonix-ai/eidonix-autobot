@@ -46,7 +46,7 @@ const mcpEngineeringGuide = `# Autobot Workflow Engineering Playbook
 ## Key Node Types & Semantics
 - **Event nodes** (pr_ready, pr_activity, pr_backlog, pr_draft, pr_conflict, pr_super_review, pr_followup, issue_opened, issue_backlog, test_requested, test_recommended, discord_mention, lfa_kickoff): entry points.
   - **PR Backlog / Issue Backlog**: configurable backlog_order ("newest", "oldest", "priority"), idle_slots, include_drafts, backlog_skip_labels, and backlog_priority_labels.
-  - **PR Conflict**: 10-minute GraphQL conflict scanner with conflict_after_hours, optional conflict_after_tag (e.g. rebase_nudge), conflict_max_per_sweep, and include_drafts.
+  - **PR Conflict**: 2-minute GraphQL conflict scanner with conflict_after_hours, optional conflict_after_minutes (for sub-hour delays like 5m Discord pings), optional conflict_after_tag (e.g. rebase_nudge), conflict_max_per_sweep, and include_drafts.
   - **PR Follow-up** (pr_followup): on-demand entry point triggered by "Ask Frontier Follow-up" on /merge-ready, exposing {run:question} and {run:requested_by} to downstream Agent + Merge Queue (follow_up) blocks.
   - **Testing canvas** (kind="testing") — **Test Requested** (test_requested) fires on demand when a maintainer clicks "Send to Testing" on /merge-ready; **Test Recommended** (test_recommended) optionally fires automatically whenever a PR's Merge Queue block publishes a non-empty test_recommendation. Both expose {test:recommendation}, {run:question}, {run:requested_by}, {machines}, {case}, and {pr:*}.
 - **Agent**: LLM with tools (or no_tools=true for pure formatting/synthesis). Produces outputs under its slug tag {tag}:

@@ -1,70 +1,196 @@
+{{define "head"}}<script src="/static/contribute.js" defer></script>{{end}}
 {{define "content"}}
-<section class="panel">
-  <h1>Contribute Frontier PR Reviews</h1>
-  <p>Help review open-source pull requests using spare capacity from your own local agent client (<code>agy</code> or <code>codex</code>) under your own account. Autobot never touches your credentials or API keys — your client pulls self-contained PR review packets over MCP, performs the review locally, and submits the markdown review back to Autobot.</p>
-  <ol class="spaced">
-    <li><strong>Request a pending reviewer token below</strong> using your Discord handle and agreed frontier model (<strong>High</strong> reasoning effort).</li>
-    <li><strong>Configure your client right away</strong> with the token and cron loop shown below (it stays safely inactive until approved).</li>
-    <li><strong>Once a workspace maintainer approves your handle</strong> in Autobot, your scheduled loop will automatically start claiming and submitting reviews.</li>
-  </ol>
-</section>
+<nav class="contrib-nav" aria-label="Ways to contribute">
+  <a href="/contribute" class="contrib-tab active" aria-current="page">Frontier Reviews</a>
+  <a href="/contribute/hardware" class="contrib-tab">Donate Test Hardware</a>
+  <a href="/contribute/inference" class="contrib-tab">Donate Inference</a>
+</nav>
+
+<div class="contrib-hero">
+  <span class="contrib-kicker">Community Reviewers</span>
+  <h1>Donate frontier PR reviews from your own client</h1>
+  <p class="contrib-lead">Use spare capacity on your own official <strong>Antigravity (<code>agy</code>)</strong> or <strong>Codex</strong> client to review open-source pull requests. Your account stays 100% on your machine — Autobot simply hands your client a PR diff over MCP and publishes your review once submitted.</p>
+  {{if .PublicWorkspaces}}
+  <div class="contrib-repos" aria-label="Participating repositories">
+    <span class="muted">Active repositories:</span>
+    {{range .PublicWorkspaces}}<span class="contrib-repo-pill">{{.Name}}</span>{{end}}
+  </div>
+  {{end}}
+</div>
+
+<div class="contrib-steps" aria-label="How it works">
+  <div class="contrib-step">
+    <span class="contrib-num">1</span>
+    <div>
+      <strong>Generate a pending token</strong>
+      <p>Enter your Discord name, choose your model (High effort), and check the repositories you want to help review.</p>
+    </div>
+  </div>
+  <div class="contrib-step">
+    <span class="contrib-num">2</span>
+    <div>
+      <strong>Connect your client now</strong>
+      <p>Paste the one-line MCP command into <code>agy</code> or <code>codex</code> and start a recurring check. It stays safely idle until approved.</p>
+    </div>
+  </div>
+  <div class="contrib-step">
+    <span class="contrib-num">3</span>
+    <div>
+      <strong>Auto-starts on approval</strong>
+      <p>Once a repository maintainer approves your handle in Autobot, your loop automatically claims open PRs and credits <code>@your_handle</code>.</p>
+    </div>
+  </div>
+</div>
 
 {{if .CreatedToken}}
-<section class="panel">
-  <div class="notice">
-    <p><strong>Pending reviewer token generated</strong> · <span class="rev-pill warn">Pending maintainer approval</span></p>
-    <p class="hint">Bound to <code>@{{.CreatedRequest.ReviewerDiscord}}</code> · <code>{{.CreatedRequest.ReviewerModel}}</code> · {{if .CreatedRequest.WorkspaceName}}<code>{{.CreatedRequest.WorkspaceName}}</code>{{else}}all eligible repositories{{end}}. Copy this token now — it will not be shown again.</p>
-    <pre class="code">{{.CreatedToken}}</pre>
+<section class="panel contrib-setup">
+  <div class="contrib-setup-head">
+    <div>
+      <h2>Your pending reviewer token is ready</h2>
+      <p class="muted">Bound to <code>@{{.CreatedRequest.ReviewerDiscord}}</code> · <code>{{.CreatedRequest.ReviewerModel}}</code> · {{if .CreatedRequest.WorkspaceName}}<code>{{.CreatedRequest.WorkspaceName}}</code>{{else}}all eligible repositories{{end}}</p>
+    </div>
+    <span class="rev-pill warn">Pending maintainer approval</span>
+  </div>
+
+  <div class="contrib-block">
+    <div class="contrib-block-head">
+      <strong>Step 1 · Save your token (shown once)</strong>
+      <button type="button" class="secondary contrib-copy" data-copy="tok-val">Copy token</button>
+    </div>
+    <pre id="tok-val" class="code">{{.CreatedToken}}</pre>
   </div>
 
   {{if .IsCodexModel}}
-  <h2 class="spaced">Setup with Codex CLI (<code>{{.CreatedRequest.ReviewerModel}}</code> · High)</h2>
-  <p class="hint">1. Register the Autobot MCP server:</p>
-  <pre class="code">{{.CreatedCodexCmd}}</pre>
-  <p class="hint">2. Save your token and run on a cron/systemd loop:</p>
-  <pre class="code">{{.CreatedCodexCron}}</pre>
+  <div class="contrib-block">
+    <div class="contrib-block-head">
+      <strong>Step 2 · Register Autobot MCP in Codex CLI</strong>
+      <button type="button" class="secondary contrib-copy" data-copy="codex-add">Copy command</button>
+    </div>
+    <pre id="codex-add" class="code">{{.CreatedCodexCmd}}</pre>
+  </div>
+  <div class="contrib-block">
+    <div class="contrib-block-head">
+      <strong>Step 3 · Run on a cron / systemd loop (<code>{{.CreatedRequest.ReviewerModel}}</code> · High)</strong>
+      <button type="button" class="secondary contrib-copy" data-copy="codex-cron">Copy snippet</button>
+    </div>
+    <pre id="codex-cron" class="code">{{.CreatedCodexCron}}</pre>
+  </div>
   {{else}}
-  <h2 class="spaced">Setup with Antigravity CLI (<code>agy</code> · Gemini 4 Neon High)</h2>
-  <p class="hint">1. Register the Autobot MCP server in one command:</p>
-  <pre class="code">{{.CreatedAgyAddCmd}}</pre>
-  <p class="hint">2. Set your model inside <code>agy</code> with <code>/model</code> → <strong>Gemini 4 Neon (High)</strong>, then start a recurring loop via <code>/schedule every 5 minutes</code>:</p>
-  <pre class="code">{{.CreatedCronSnippet}}</pre>
+  <div class="contrib-block">
+    <div class="contrib-block-head">
+      <strong>Step 2 · Connect Antigravity CLI (<code>agy</code>) in one command</strong>
+      <button type="button" class="secondary contrib-copy" data-copy="agy-add">Copy command</button>
+    </div>
+    <pre id="agy-add" class="code">{{.CreatedAgyAddCmd}}</pre>
+  </div>
+  <div class="contrib-block">
+    <div class="contrib-block-head">
+      <strong>Step 3 · Set <code>/model</code> → Gemini 4 Neon (High), then run <code>/schedule every 5 minutes</code></strong>
+      <button type="button" class="secondary contrib-copy" data-copy="agy-cron">Copy prompt</button>
+    </div>
+    <pre id="agy-cron" class="code">{{.CreatedCronSnippet}}</pre>
+  </div>
   {{end}}
 
-  <h3 class="spaced">Generic MCP JSON configuration</h3>
-  <pre class="code">{{.CreatedSnippet}}</pre>
-  <p class="hint">While awaiting approval, your MCP client will receive a clear <em>pending maintainer approval</em> status. Ping a workspace maintainer in Discord with your handle <code>@{{.CreatedRequest.ReviewerDiscord}}</code> so they can click <strong>Approve</strong>.</p>
+  <details class="contrib-details">
+    <summary>Generic MCP JSON configuration (for other MCP clients)</summary>
+    <div class="contrib-block-head spaced">
+      <span class="muted">Endpoint: <code>{{.MCPURL}}</code></span>
+      <button type="button" class="secondary contrib-copy" data-copy="mcp-json">Copy JSON</button>
+    </div>
+    <pre id="mcp-json" class="code">{{.CreatedSnippet}}</pre>
+  </details>
+
+  <p class="contrib-next"><strong>Step 4 · Get approved:</strong> Ping a maintainer in Discord with your handle <code>@{{.CreatedRequest.ReviewerDiscord}}</code>. As soon as they click <strong>Approve</strong>, your already-configured client starts picking up work automatically.</p>
+  <p class="hint spaced"><strong>Pause or stop anytime:</strong> Contribute as many or as few reviews as you want. Cancel your <code>agy /schedule</code> task (or run <code>agy mcp remove autobot</code>) or disable your cron/systemd timer at any time — any unfinished claim automatically returns to the queue.</p>
 </section>
 {{end}}
 
-<section class="panel">
-  <h2>Generate a Pending Reviewer Token</h2>
-  <p class="hint">Tokens are strictly sandboxed to the 6 review-worker MCP tools (<code>list_review_jobs</code>, <code>claim_review_job</code>, <code>heartbeat_review_job</code>, <code>submit_review_job</code>, <code>release_review_job</code>, <code>report_worker_status</code>) and cannot read workflows, edit settings, or access GitHub tokens.</p>
-  <form method="post" action="/contribute" class="stack spaced">
-    <label>Discord username
-      <input name="reviewer_discord" value="{{if .Form}}{{.Form.Get "reviewer_discord"}}{{end}}" placeholder="e.g. D-Rock" maxlength="64" required autocomplete="off">
-    </label>
-    <label>Agreed frontier model (High reasoning effort)
-      {{$selModel := ""}}{{if .Form}}{{$selModel = .Form.Get "reviewer_model"}}{{end}}
-      <select name="reviewer_model" required>
-        {{range .AllowedModels}}
-        <option value="{{.}}"{{if eq $selModel .}} selected{{end}}>{{.}}</option>
-        {{end}}
-      </select>
-    </label>
-    <label>Repository
-      {{$selWS := "0"}}{{if .Form}}{{if .Form.Get "workspace_id"}}{{$selWS = .Form.Get "workspace_id"}}{{end}}{{end}}
-      <select name="workspace_id">
-        <option value="0"{{if eq $selWS "0"}} selected{{end}}>All eligible public repositories</option>
-        {{range .PublicWorkspaces}}
-        <option value="{{.ID}}"{{if eq $selWS (printf "%d" .ID)}} selected{{end}}>{{.Name}}</option>
-        {{end}}
-      </select>
-    </label>
-    <label>Short note for maintainers (optional)
-      <input name="note" value="{{if .Form}}{{.Form.Get "note"}}{{end}}" placeholder="e.g. Running agy cron every 5m on my Linux box" maxlength="200" autocomplete="off">
-    </label>
-    <button>Generate pending token</button>
-  </form>
+<div class="contrib-grid">
+  <section class="panel contrib-form-card">
+    <h2>Request a Reviewer Token</h2>
+    <p class="hint">Takes 30 seconds. Your token stays inactive until a maintainer approves it.</p>
+    <form method="post" action="/contribute" class="contrib-form">
+      <label class="contrib-field">
+        <span>Discord username</span>
+        <input name="reviewer_discord" value="{{if .Form}}{{.Form.Get "reviewer_discord"}}{{end}}" placeholder="e.g. D-Rock" maxlength="64" required autocomplete="off">
+      </label>
+
+      <label class="contrib-field">
+        <span>Agreed frontier model <span class="muted">(High reasoning effort)</span></span>
+        {{$selModel := ""}}{{if .Form}}{{$selModel = .Form.Get "reviewer_model"}}{{end}}
+        <select name="reviewer_model" required>
+          {{range .AllowedModels}}
+          <option value="{{.Value}}"{{if eq $selModel .Value}} selected{{end}}>{{.Label}}</option>
+          {{end}}
+        </select>
+      </label>
+
+      {{if .PublicWorkspaces}}
+      <fieldset class="contrib-fieldset">
+        <legend>Repositories to review <span class="muted">(select one or more)</span></legend>
+        <div class="contrib-repo-grid">
+          {{range .PublicWorkspaces}}
+          <label class="contrib-repo-opt">
+            <input type="checkbox" name="workspace_ids" value="{{.ID}}"{{if index $.SelectedWS .ID}} checked{{end}}>
+            <span>{{.Name}}</span>
+          </label>
+          {{end}}
+        </div>
+      </fieldset>
+      {{end}}
+
+      <label class="contrib-field">
+        <span>Short note for maintainers <span class="muted">(optional)</span></span>
+        <input name="note" value="{{if .Form}}{{.Form.Get "note"}}{{end}}" placeholder="e.g. Running agy cron every 5 min on Linux" maxlength="200" autocomplete="off">
+      </label>
+
+      <button type="submit" class="contrib-submit">Generate Pending Reviewer Token</button>
+    </form>
+  </section>
+
+  <aside class="panel contrib-info-card">
+    <h2>Built for Safety &amp; Compliance</h2>
+    <ul class="contrib-checks">
+      <li>
+        <strong>Stays within provider terms of use</strong>
+        <span>Reviews run directly inside your own official client (<code>agy</code> or <code>codex</code>) under your own account — Autobot never handles, proxies, or stores your credentials.</span>
+      </li>
+      <li>
+        <strong>Strictly sandboxed token</strong>
+        <span>Reviewer tokens can only claim PR review packets and submit markdown reports. They cannot view workflows, change settings, or access GitHub tokens.</span>
+      </li>
+      <li>
+        <strong>Maintainer approval required</strong>
+        <span>New tokens are completely inactive until a maintainer for the selected repository approves your Discord handle.</span>
+      </li>
+      <li>
+        <strong>You control your volume &amp; schedule</strong>
+        <span>Contribute as many reviews as you like and stop anytime — cancel your <code>agy /schedule</code> task, disable your cron/systemd timer, or run <code>agy mcp remove autobot</code>. If your account hits its usage limit, claims pause cleanly and unfinished jobs return to the queue.</span>
+      </li>
+      <li>
+        <strong>Public attribution</strong>
+        <span>Every completed review credits your Discord handle and agreed model on GitHub and the Merge Ready dashboard.</span>
+      </li>
+    </ul>
+    <details class="contrib-details">
+      <summary>Technical MCP details</summary>
+      <p class="hint">Endpoint: <code>{{.MCPURL}}</code> (Streamable HTTP JSON-RPC). Allowed tools: <code>list_review_jobs</code>, <code>claim_review_job</code>, <code>heartbeat_review_job</code>, <code>submit_review_job</code>, <code>release_review_job</code>, <code>report_worker_status</code>.</p>
+    </details>
+  </aside>
+</div>
+
+<section class="contrib-more" aria-label="Other ways to help">
+  <h2>Other ways to relieve load</h2>
+  <div class="contrib-other-grid">
+    <a href="/contribute/hardware" class="panel contrib-other-card">
+      <strong>Donate Test Hardware &rarr;</strong>
+      <p>Attach a dedicated GPU box via Autobot's outbound-only isolated Docker connector to run real PR verification tests and benchmarks.</p>
+    </a>
+    <a href="/contribute/inference" class="panel contrib-other-card">
+      <strong>Donate Inference on Your Hardware &rarr;</strong>
+      <p>Lend an OpenAI-compatible local LLM endpoint (vLLM, SGLang, llama.cpp, Ollama) with strict per-endpoint concurrency caps you control.</p>
+    </a>
+  </div>
 </section>
 {{end}}

@@ -3023,8 +3023,8 @@ func (s *Server) startSuperReviewForPR(ctx context.Context, ws *store.Workspace,
 }
 
 const (
-	conflictHerdEvery   = 10 * time.Minute // GraphQL conflict scan cadence per workspace
-	maxHerdActionsSweep = 5                // default burst cap on conflict triggers per workspace per sweep
+	conflictHerdEvery   = 2 * time.Minute // GraphQL conflict scan cadence per workspace
+	maxHerdActionsSweep = 5               // default burst cap on conflict triggers per workspace per sweep
 )
 
 func (s *Server) clockNow() time.Time {

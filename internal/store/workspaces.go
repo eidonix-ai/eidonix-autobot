@@ -372,6 +372,47 @@ func (s *Store) DeleteWorkspace(id int64) error {
 	if _, err := tx.Exec(`UPDATE api_tokens SET revoked_at = ? WHERE workspace_id = ? AND revoked_at = 0`, ts, id); err != nil {
 		return err
 	}
+	// Strip deleted workspace ID from any multi-repo workspace_ids list; revoke if none remain.
+	tRows, err := tx.Query(`SELECT id, workspace_ids FROM api_tokens WHERE workspace_ids != '' AND revoked_at = 0`)
+	if err != nil {
+		return err
+	}
+	type idPair struct {
+		id  int64
+		raw string
+	}
+	var toFix []idPair
+	for tRows.Next() {
+		var p idPair
+		if err := tRows.Scan(&p.id, &p.raw); err == nil {
+			toFix = append(toFix, p)
+		}
+	}
+	tRows.Close()
+	for _, p := range toFix {
+		ids := parseWorkspaceIDList(p.raw)
+		var kept []int64
+		removed := false
+		for _, wid := range ids {
+			if wid == id {
+				removed = true
+				continue
+			}
+			kept = append(kept, wid)
+		}
+		if !removed {
+			continue
+		}
+		if len(kept) == 0 {
+			if _, err := tx.Exec(`UPDATE api_tokens SET workspace_ids = '', revoked_at = ? WHERE id = ?`, ts, p.id); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(`UPDATE api_tokens SET workspace_ids = ? WHERE id = ?`, formatWorkspaceIDList(kept), p.id); err != nil {
+				return err
+			}
+		}
+	}
 	if _, err := tx.Exec(`UPDATE reviewer_requests SET status = 'rejected', decided_at = ? WHERE workspace_id = ? AND status = 'pending'`, ts, id); err != nil {
 		return err
 	}

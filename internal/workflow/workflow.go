@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // The workflow kinds, one tab each.
@@ -496,9 +497,10 @@ type EventSettings struct {
 	BacklogPriorityLabels string `json:"backlog_priority_labels,omitempty"` // comma-separated priority label order, highest first (blank = built-in defaults)
 
 	// PR Conflict only: fires when an open PR remains CONFLICTING on the same SHA.
-	ConflictAfterHours  int    `json:"conflict_after_hours,omitempty"`   // hours conflicted (or since ConflictAfterTag) before firing
-	ConflictAfterTag    string `json:"conflict_after_tag,omitempty"`     // optional prior step tag whose timestamp starts the clock
-	ConflictMaxPerSweep int    `json:"conflict_max_per_sweep,omitempty"` // max PRs triggered per 10-minute sweep (default 5)
+	ConflictAfterHours   int    `json:"conflict_after_hours,omitempty"`   // hours conflicted (or since ConflictAfterTag) before firing
+	ConflictAfterMinutes int    `json:"conflict_after_minutes,omitempty"` // optional additional minutes conflicted (e.g. 0h + 5m for rapid Discord pings)
+	ConflictAfterTag     string `json:"conflict_after_tag,omitempty"`     // optional prior step tag whose timestamp starts the clock
+	ConflictMaxPerSweep  int    `json:"conflict_max_per_sweep,omitempty"` // max PRs triggered per sweep (default 5)
 
 	// LFA Kick Off only: optional prompt guide shown in the Kick Off modal.
 	KickOffGuide string `json:"kickoff_guide,omitempty"`
@@ -510,6 +512,11 @@ type EventSettings struct {
 	AllowAuthor      bool       `json:"allow_author,omitempty"`      // PR initiator may trigger via GitHub comment
 	AllowContributor bool       `json:"allow_contributor,omitempty"` // repo contributors (merged PR / CONTRIBUTOR) may trigger
 	AllowMaintainer  bool       `json:"allow_maintainer,omitempty"`  // repo maintainers & collaborators may trigger
+}
+
+// ConflictDelay returns the total configured delay for a PR Conflict event node.
+func (s EventSettings) ConflictDelay() time.Duration {
+	return time.Duration(s.ConflictAfterHours)*time.Hour + time.Duration(s.ConflictAfterMinutes)*time.Minute
 }
 
 // Activities are the kinds of activity on an open pull request that can run PR Activity, in the
@@ -638,6 +645,9 @@ func (s EventSettings) Check(typ string) error {
 	if typ == PRConflict {
 		if s.ConflictAfterHours < 0 || s.ConflictAfterHours > 24*90 {
 			return errors.New("conflict delay must be 0 to 2160 hours")
+		}
+		if s.ConflictAfterMinutes < 0 || s.ConflictAfterMinutes > 24*60 {
+			return errors.New("conflict delay minutes must be 0 to 1440")
 		}
 		if s.ConflictMaxPerSweep < 0 || s.ConflictMaxPerSweep > 50 {
 			return errors.New("max per sweep must be 0 to 50")
@@ -787,11 +797,19 @@ func (s EventSettings) SummaryFor(typ string) string {
 	}
 	if typ == PRConflict {
 		h := s.ConflictAfterHours
+		m := s.ConflictAfterMinutes
 		var when string
-		if h >= 24 && h%24 == 0 {
+		switch {
+		case h == 0 && m == 0:
+			when = "Immediately on conflict"
+		case h == 0 && m > 0:
+			when = fmt.Sprintf("After %dm conflicted", m)
+		case m == 0 && h >= 24 && h%24 == 0:
 			when = fmt.Sprintf("After %dd conflicted", h/24)
-		} else {
+		case m == 0:
 			when = fmt.Sprintf("After %dh conflicted", h)
+		default:
+			when = fmt.Sprintf("After %dh %dm conflicted", h, m)
 		}
 		if strings.TrimSpace(s.ConflictAfterTag) != "" {
 			when += " since " + strings.TrimSpace(s.ConflictAfterTag)
@@ -925,15 +943,17 @@ func EventFromForm(typ string, get func(string) string, all func(string) []strin
 	}
 	if typ == PRConflict {
 		h, _ := strconv.Atoi(strings.TrimSpace(get("conflict_after_hours")))
+		m, _ := strconv.Atoi(strings.TrimSpace(get("conflict_after_minutes")))
 		capN, _ := strconv.Atoi(strings.TrimSpace(get("conflict_max_per_sweep")))
 		if capN <= 0 {
 			capN = 5
 		}
 		return EventSettings{
-			ConflictAfterHours:  h,
-			ConflictAfterTag:    strings.TrimSpace(get("conflict_after_tag")),
-			ConflictMaxPerSweep: capN,
-			IncludeDrafts:       get("include_drafts") == "on",
+			ConflictAfterHours:   h,
+			ConflictAfterMinutes: m,
+			ConflictAfterTag:     strings.TrimSpace(get("conflict_after_tag")),
+			ConflictMaxPerSweep:  capN,
+			IncludeDrafts:        get("include_drafts") == "on",
 		}
 	}
 	if typ == PRSuperReview {
