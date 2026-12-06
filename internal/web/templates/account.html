@@ -51,7 +51,7 @@
   <td>{{.Scope}}</td>
   <td>{{if .WorkspaceName}}{{.WorkspaceName}}{{else}}<span class="muted">all yours</span>{{end}}</td>
   <td>{{if .IsReviewer}}<code>@{{.ReviewerDiscord}}</code> · <code>{{.ReviewerModel}}</code>{{else}}<span class="muted">—</span>{{end}}</td>
-  <td>{{if .IsReviewer}}{{with index $.ReviewerStatuses .ID}}<span class="rev-pill {{.Tone}}">{{.State}}</span>{{if .QuotaText}} <span class="muted">{{.QuotaText}}</span>{{end}}{{if .ResetText}} <span class="muted">· {{.ResetText}}</span>{{end}}{{if .Note}}<div class="muted">{{.Note}}</div>{{end}}{{end}}{{else}}<span class="muted">—</span>{{end}}</td>
+  <td>{{if .IsReviewer}}{{with index $.ReviewerStatuses .ID}}<span class="rev-pill {{.Tone}}">{{.State}}</span>{{if .QuotaText}} <span class="muted">{{.QuotaText}}</span>{{end}}{{if .ResetText}} <span class="muted">· {{.ResetText}}</span>{{end}}{{if .Client}}<div class="muted">Client: <code>{{.Client}}</code></div>{{end}}{{if .Note}}<div class="muted">{{.Note}}</div>{{end}}{{end}}{{else}}<span class="muted">—</span>{{end}}</td>
   <td>{{if not .LastUsedAt.IsZero}}{{tsShort .LastUsedAt}}{{else}}<span class="muted">never</span>{{end}}</td>
   <td>{{if not .RevokedAt.IsZero}}<span class="muted">revoked</span>{{else if not .Active}}<span class="muted">expired</span>{{else}}<span class="dot on"></span> active{{if not .ExpiresAt.IsZero}} <span class="muted">(until {{tsShort .ExpiresAt}})</span>{{end}}{{end}}</td>
   <td>{{if .Active}}<form method="post" action="/account/tokens/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="danger">Revoke</button></form>{{end}}</td>
@@ -64,27 +64,66 @@
 <p class="muted">No API tokens yet.</p>
 {{end}}
 
+{{if .PendingReviewerRequests}}
+<h3 id="reviewer-requests" class="spaced">Pending Community Reviewer Requests ({{len .PendingReviewerRequests}})</h3>
+<p class="hint">Contributors generated these tokens via <a href="/contribute">/contribute</a>. Tokens stay completely inactive until a workspace member approves them here.</p>
+<div class="scroll">
+<table class="list">
+<thead><tr><th>Discord</th><th>Agreed model</th><th>Prefix</th><th>Requested scope</th><th>Note</th><th>Requested</th><th>Decision</th></tr></thead>
+<tbody>
+{{range .PendingReviewerRequests}}
+<tr>
+  <td><code>@{{.ReviewerDiscord}}</code></td>
+  <td><code>{{.ReviewerModel}}</code></td>
+  <td><code>{{.Prefix}}…</code></td>
+  <td>{{if .WorkspaceName}}{{.WorkspaceName}}{{else}}<span class="muted">all eligible repos</span>{{end}}</td>
+  <td>{{if .Note}}{{.Note}}{{else}}<span class="muted">—</span>{{end}}</td>
+  <td>{{tsShort .CreatedAt}}</td>
+  <td>
+    <form method="post" action="/account/reviewer-requests/{{.ID}}/approve" class="row">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <select name="workspace_id" aria-label="Workspace scope">
+        <option value="0"{{if eq .WorkspaceID 0}} selected{{end}}>All your workspaces</option>
+        {{$reqWS := .WorkspaceID}}
+        {{range $.Workspaces}}<option value="{{.ID}}"{{if eq $reqWS .ID}} selected{{end}}>{{.Name}}</option>{{end}}
+      </select>
+      <input type="hidden" name="ttl_days" value="90">
+      <button>Approve</button>
+    </form>
+    <form method="post" action="/account/reviewer-requests/{{.ID}}/reject" class="spaced">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <button class="danger">Reject</button>
+    </form>
+  </td>
+</tr>
+{{end}}
+</tbody>
+</table>
+</div>
+{{end}}
+
 <h3 id="reviewer-tokens" class="spaced">External Reviewer MCP Token</h3>
-<p class="hint">Issue a tightly sandboxed <code>reviewer</code> MCP token for a trusted contributor running their own local client (such as <code>agy</code> on a cron loop) under their own account. Reviewer tokens are bound to one Discord handle and one agreed model (across all workspaces you have access to, or pinned to a single workspace), and can ONLY call <code>list_review_jobs</code>, <code>claim_review_job</code>, <code>heartbeat_review_job</code>, <code>submit_review_job</code>, and <code>release_review_job</code>.</p>
+<p class="hint">Issue a tightly sandboxed <code>reviewer</code> MCP token directly, or share <a href="/contribute">/contribute</a> so trusted contributors can generate their own pending token for you to approve above.</p>
 <form method="post" action="/account/tokens" class="stack spaced">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <input type="hidden" name="scope" value="reviewer">
+  {{$revWS := "0"}}{{$revTTL := "90"}}{{if .Form}}{{if eq (.Form.Get "scope") "reviewer"}}{{if .Form.Get "workspace_id"}}{{$revWS = .Form.Get "workspace_id"}}{{end}}{{if .Form.Get "ttl_days"}}{{$revTTL = .Form.Get "ttl_days"}}{{end}}{{end}}{{end}}
   <label>Workspace access
     <select name="workspace_id">
-      <option value="0" selected>All workspaces you have access to</option>
-      {{range .Workspaces}}<option value="{{.ID}}">{{.Name}}</option>{{end}}
+      <option value="0"{{if eq $revWS "0"}} selected{{end}}>All workspaces you have access to</option>
+      {{range .Workspaces}}<option value="{{.ID}}"{{if eq $revWS (printf "%d" .ID)}} selected{{end}}>{{.Name}}</option>{{end}}
     </select>
   </label>
-  <label>Reviewer Discord username <input name="reviewer_discord" value="{{.Form.Get "reviewer_discord"}}" placeholder="e.g. D-Rock" maxlength="64" required autocomplete="off"></label>
-  <label>Agreed model <input name="reviewer_model" value="{{.Form.Get "reviewer_model"}}" placeholder="e.g. gemini-4-neon, claude-opus-5.5, gpt-6.2-astra" maxlength="120" required autocomplete="off"></label>
-  <label>Token label (optional) <input name="name" value="{{.Form.Get "name"}}" placeholder="Auto-filled from Discord handle &amp; model if left blank" maxlength="80" autocomplete="off"></label>
+  <label>Reviewer Discord username <input name="reviewer_discord" value="{{if .Form}}{{.Form.Get "reviewer_discord"}}{{end}}" placeholder="e.g. D-Rock" maxlength="64" required autocomplete="off"></label>
+  <label>Agreed model <input name="reviewer_model" value="{{if .Form}}{{.Form.Get "reviewer_model"}}{{end}}" placeholder="e.g. gemini-4-neon, gpt-6.2-astra, gpt-6.0-astra" maxlength="120" required autocomplete="off"></label>
+  <label>Token label (optional) <input name="name" value="{{if .Form}}{{if eq (.Form.Get "scope") "reviewer"}}{{.Form.Get "name"}}{{end}}{{end}}" placeholder="Auto-filled from Discord handle &amp; model if left blank" maxlength="80" autocomplete="off"></label>
   <label>Expiration
     <select name="ttl_days">
-      <option value="90" selected>90 days</option>
-      <option value="30">30 days</option>
-      <option value="7">7 days</option>
-      <option value="365">1 year</option>
-      <option value="0">Never</option>
+      <option value="90"{{if eq $revTTL "90"}} selected{{end}}>90 days</option>
+      <option value="30"{{if eq $revTTL "30"}} selected{{end}}>30 days</option>
+      <option value="7"{{if eq $revTTL "7"}} selected{{end}}>7 days</option>
+      <option value="365"{{if eq $revTTL "365"}} selected{{end}}>1 year</option>
+      <option value="0"{{if eq $revTTL "0"}} selected{{end}}>Never</option>
     </select>
   </label>
   <button>Generate reviewer token</button>

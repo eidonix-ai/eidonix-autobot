@@ -359,16 +359,30 @@ func (s *Store) RenameWorkspace(id int64, name string, actor *User) (*Workspace,
 	return cur, nil
 }
 
-// DeleteWorkspace removes a workspace with its charter, history and assignments.
+// DeleteWorkspace removes a workspace with its charter, history and assignments, revoking any
+// API tokens or pending reviewer requests pinned to that workspace ID so a reused SQLite rowid
+// can never inherit a deleted workspace's credentials.
 func (s *Store) DeleteWorkspace(id int64) error {
-	res, err := s.db.Exec(`DELETE FROM workspaces WHERE id = ?`, id)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	ts := now()
+	if _, err := tx.Exec(`UPDATE api_tokens SET revoked_at = ? WHERE workspace_id = ? AND revoked_at = 0`, ts, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE reviewer_requests SET status = 'rejected', decided_at = ? WHERE workspace_id = ? AND status = 'pending'`, ts, id); err != nil {
+		return err
+	}
+	res, err := tx.Exec(`DELETE FROM workspaces WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
 // SetMembers replaces the set of users assigned to a workspace and records each change in its

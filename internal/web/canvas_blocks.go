@@ -401,16 +401,14 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 	testReport := render(mq.TestReport)
 	modelName := firstCleanModel(values["input.model"])
 	if modelName == "" && !rs.run.DryRun {
-		if job, jerr := s.st.LatestCompletedReviewJobForRun(rs.run.ID); jerr == nil && job != nil {
+		if job := s.upstreamExternalReviewJob(rs, n.ID); job != nil {
 			modelName = firstCleanModel(job.SubmittedModel)
 		}
 	}
 	headSHA := strings.TrimSpace(rs.run.HeadSHA)
-	// For Testing runs (especially queued ones where PR head moved before execution), prefer the
-	// actual commit loaded and tested in rs.it.pr.HeadSHA over the enqueue-time rs.run.HeadSHA.
-	if rs.run.Kind == workflow.Testing && rs.it != nil && rs.it.pr != nil && strings.TrimSpace(rs.it.pr.HeadSHA) != "" {
-		headSHA = strings.TrimSpace(rs.it.pr.HeadSHA)
-	} else if headSHA == "" && rs.it != nil && rs.it.pr != nil {
+	// Always prefer the actual PR head SHA loaded and reviewed by this run over enqueue-time
+	// rs.run.HeadSHA (which may be older if new commits landed while the run was queued).
+	if rs.it != nil && rs.it.pr != nil && strings.TrimSpace(rs.it.pr.HeadSHA) != "" {
 		headSHA = strings.TrimSpace(rs.it.pr.HeadSHA)
 	}
 	nowUTC := s.clockNow().UTC()

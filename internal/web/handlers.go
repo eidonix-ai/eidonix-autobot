@@ -152,19 +152,31 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, status int,
 	if data == nil {
 		data = map[string]any{}
 	}
+	claimCounts, _ := s.st.ActiveClaimCountsByToken()
 	revStatuses := map[int64]ReviewerStatusView{}
 	nowT := s.clockNow()
 	for _, t := range tokens {
 		if t.IsReviewer() {
-			revStatuses[t.ID] = formatReviewerStatus(t, nowT)
+			revStatuses[t.ID] = formatReviewerStatus(t, claimCounts[t.ID], nowT)
 		}
 	}
-	data["Title"], data["Workspaces"], data["Tokens"], data["ReviewerStatuses"], data["MCPURL"] = "Your account", wss, tokens, revStatuses, s.mcpEndpointURL(r)
+	wsIDs := make([]int64, 0, len(wss))
+	for _, w := range wss {
+		wsIDs = append(wsIDs, w.ID)
+	}
+	pendingReqs, _ := s.st.PendingReviewerRequests(wsIDs, me(r).IsAdmin)
+	data["Title"], data["Workspaces"], data["Tokens"], data["ReviewerStatuses"], data["PendingReviewerRequests"], data["MCPURL"] = "Your account", wss, tokens, revStatuses, pendingReqs, s.mcpEndpointURL(r)
 	if r.URL.Query().Has("changed") {
 		data["Notice"] = "Your password has been changed. Your other sessions were signed out."
 	}
 	if r.URL.Query().Has("revoked") {
 		data["Notice"] = "API token revoked."
+	}
+	if r.URL.Query().Has("approved") {
+		data["Notice"] = "Reviewer token approved — the contributor's client is now active."
+	}
+	if r.URL.Query().Has("rejected") {
+		data["Notice"] = "Reviewer token request rejected."
 	}
 	s.render(w, r, status, "account.html", data)
 }

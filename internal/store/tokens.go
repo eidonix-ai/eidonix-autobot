@@ -41,6 +41,8 @@ type APIToken struct {
 	QuotaShortReset  time.Time
 	QuotaWeeklyPct   int // 0..100 remaining in weekly window, or -1 if unknown
 	QuotaWeeklyReset time.Time
+	CooldownUntil    time.Time // explicit deadline while worker_state is exhausted or cooldown
+	WorkerClient     string    // MCP clientInfo name/version (e.g. antigravity-cli/1.5.25)
 	WorkerNote       string
 	WorkerUpdatedAt  time.Time
 	CreatedAt        time.Time
@@ -51,12 +53,14 @@ type APIToken struct {
 
 // ReviewerStatusUpdate carries live quota and health telemetry from a reviewer worker.
 type ReviewerStatusUpdate struct {
-	State       string // ready, busy, exhausted, cooldown
-	ShortPct    *int   // nil = leave unchanged; -1 = clear/unknown; 0..100
-	ShortReset  *time.Time
-	WeeklyPct   *int // nil = leave unchanged; -1 = clear/unknown; 0..100
-	WeeklyReset *time.Time
-	Note        string
+	State         string // ready, busy, exhausted, cooldown
+	ShortPct      *int   // nil = leave unchanged; -1 = clear/unknown; 0..100
+	ShortReset    *time.Time
+	WeeklyPct     *int // nil = leave unchanged; -1 = clear/unknown; 0..100
+	WeeklyReset   *time.Time
+	CooldownUntil *time.Time // optional explicit cooldown deadline; computed from depleted window if nil
+	ClearCooldown bool       // explicitly clear an active cooldown when transitioning back to ready
+	Note          string
 }
 
 // Active reports whether the token is neither revoked nor expired.
@@ -196,12 +200,12 @@ func (s *Store) createAPIToken(user *User, name, scope string, workspaceID int64
 
 func scanAPIToken(row scanner) (*APIToken, error) {
 	var t APIToken
-	var created, expires, lastUsed, revoked, shortReset, weeklyReset, workerUpd int64
+	var created, expires, lastUsed, revoked, shortReset, weeklyReset, cooldownUntil, workerUpd int64
 	var wsName sql.NullString
 	err := row.Scan(
 		&t.ID, &t.UserID, &t.Name, &t.Prefix, &t.Scope, &t.WorkspaceID, &wsName,
 		&t.ReviewerDiscord, &t.ReviewerModel,
-		&t.WorkerState, &t.QuotaShortPct, &shortReset, &t.QuotaWeeklyPct, &weeklyReset, &t.WorkerNote, &workerUpd,
+		&t.WorkerState, &t.QuotaShortPct, &shortReset, &t.QuotaWeeklyPct, &weeklyReset, &cooldownUntil, &t.WorkerClient, &t.WorkerNote, &workerUpd,
 		&created, &expires, &lastUsed, &revoked,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -217,6 +221,9 @@ func scanAPIToken(row scanner) (*APIToken, error) {
 	}
 	if weeklyReset != 0 {
 		t.QuotaWeeklyReset = time.Unix(weeklyReset, 0)
+	}
+	if cooldownUntil != 0 {
+		t.CooldownUntil = time.Unix(cooldownUntil, 0)
 	}
 	if workerUpd != 0 {
 		t.WorkerUpdatedAt = time.Unix(workerUpd, 0)
@@ -235,7 +242,7 @@ func scanAPIToken(row scanner) (*APIToken, error) {
 
 const apiTokenSelect = `SELECT t.id, t.user_id, t.name, t.prefix, t.scope, t.workspace_id, w.name,
 	t.reviewer_discord, t.reviewer_model,
-	t.worker_state, t.quota_short_pct, t.quota_short_reset, t.quota_weekly_pct, t.quota_weekly_reset, t.worker_note, t.worker_updated_at,
+	t.worker_state, t.quota_short_pct, t.quota_short_reset, t.quota_weekly_pct, t.quota_weekly_reset, t.cooldown_until, t.worker_client, t.worker_note, t.worker_updated_at,
 	t.created_at, t.expires_at, t.last_used_at, t.revoked_at
 	FROM api_tokens t LEFT JOIN workspaces w ON w.id = t.workspace_id`
 
@@ -364,13 +371,70 @@ func (s *Store) UpdateReviewerStatus(tokenID int64, upd ReviewerStatusUpdate) (*
 		note = string([]rune(note)[:200])
 	}
 	ts := now()
+	var cooldownUntil int64
+	if !cur.CooldownUntil.IsZero() && cur.CooldownUntil.Unix() > ts {
+		cooldownUntil = cur.CooldownUntil.Unix()
+	}
+
+	// Guard against a healthy sibling slot accidentally clearing an active cooldown/exhausted state.
+	switch state {
+	case "exhausted", "cooldown":
+		if upd.CooldownUntil != nil && !upd.CooldownUntil.IsZero() {
+			if upd.CooldownUntil.Unix() > cooldownUntil {
+				cooldownUntil = upd.CooldownUntil.Unix()
+			}
+		} else {
+			// Derive exact deadline from whichever window is actually depleted (never a healthy weekly window!).
+			var derived int64
+			if weeklyPct >= 0 && weeklyPct <= 5 && weeklyReset > ts {
+				derived = weeklyReset
+			} else if shortPct >= 0 && shortPct <= 5 && shortReset > ts {
+				derived = shortReset
+			} else if shortReset > ts {
+				derived = shortReset
+			} else if weeklyReset > ts && state == "exhausted" {
+				derived = weeklyReset
+			} else {
+				derived = ts + 15*60
+			}
+			if derived > cooldownUntil {
+				cooldownUntil = derived
+			}
+		}
+	case "ready", "busy":
+		// Only clear an active cooldown if explicitly cleared OR verified healthy quota (>5%) OR expired.
+		verifiedHealthy := upd.ShortPct != nil && shortPct > 5 && (weeklyPct < 0 || weeklyPct > 5)
+		if cooldownUntil > ts && !upd.ClearCooldown && !verifiedHealthy {
+			// Preserve existing exhausted/cooldown state & note so a sibling slot cannot clear it!
+			state = cur.WorkerState
+			if note == "" {
+				note = cur.WorkerNote
+			}
+		} else {
+			cooldownUntil = 0
+		}
+	}
+
 	if _, err := s.db.Exec(`UPDATE api_tokens
 		SET worker_state = ?, quota_short_pct = ?, quota_short_reset = ?,
-		    quota_weekly_pct = ?, quota_weekly_reset = ?, worker_note = ?, worker_updated_at = ?
-		WHERE id = ?`, state, shortPct, shortReset, weeklyPct, weeklyReset, note, ts, tokenID); err != nil {
+		    quota_weekly_pct = ?, quota_weekly_reset = ?, cooldown_until = ?, worker_note = ?, worker_updated_at = ?
+		WHERE id = ?`, state, shortPct, shortReset, weeklyPct, weeklyReset, cooldownUntil, note, ts, tokenID); err != nil {
 		return nil, err
 	}
 	return s.apiTokenByID(tokenID)
+}
+
+// RecordAPITokenClient stores the MCP client harness name/version observed for tokenID
+// (e.g. "antigravity-cli/1.5.25" or "codex/0.174.0").
+func (s *Store) RecordAPITokenClient(tokenID int64, client string) {
+	client = strings.TrimSpace(client)
+	if tokenID <= 0 || client == "" {
+		return
+	}
+	if utf8.RuneCountInString(client) > 80 {
+		client = string([]rune(client)[:80])
+	}
+	_, _ = s.db.Exec(`UPDATE api_tokens SET worker_client = ? WHERE id = ? AND worker_client != ?`, client, tokenID, client)
 }
 
 // ActiveReviewerTokens lists all active (non-revoked, non-expired, enabled-user) reviewer-scoped

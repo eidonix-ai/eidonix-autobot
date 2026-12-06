@@ -1010,6 +1010,11 @@ func (s *Server) keepTag(rs *runState, n workflow.Node, output string, parts map
 	if rs.run.DryRun || rs.run.Kind == workflow.Discord { // dry runs and Discord mentions keep tags in memory
 		return
 	}
+	// External Review with "Do not write to the case file" (NoCaseEntry) keeps tags strictly in
+	// memory for downstream blocks in this run, even when a case file already exists.
+	if n.Type == workflow.ExternalReview && !nodeOpensCase(n, rs.run.Kind) {
+		return
+	}
 	c, err := s.runCase(rs)
 	if errors.Is(err, store.ErrNotFound) {
 		if !nodeOpensCase(n, rs.run.Kind) {

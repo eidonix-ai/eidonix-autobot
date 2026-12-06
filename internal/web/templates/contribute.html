@@ -1,0 +1,70 @@
+{{define "content"}}
+<section class="panel">
+  <h1>Contribute Frontier PR Reviews</h1>
+  <p>Help review open-source pull requests using spare capacity from your own local agent client (<code>agy</code> or <code>codex</code>) under your own account. Autobot never touches your credentials or API keys — your client pulls self-contained PR review packets over MCP, performs the review locally, and submits the markdown review back to Autobot.</p>
+  <ol class="spaced">
+    <li><strong>Request a pending reviewer token below</strong> using your Discord handle and agreed frontier model (<strong>High</strong> reasoning effort).</li>
+    <li><strong>Configure your client right away</strong> with the token and cron loop shown below (it stays safely inactive until approved).</li>
+    <li><strong>Once a workspace maintainer approves your handle</strong> in Autobot, your scheduled loop will automatically start claiming and submitting reviews.</li>
+  </ol>
+</section>
+
+{{if .CreatedToken}}
+<section class="panel">
+  <div class="notice">
+    <p><strong>Pending reviewer token generated</strong> · <span class="rev-pill warn">Pending maintainer approval</span></p>
+    <p class="hint">Bound to <code>@{{.CreatedRequest.ReviewerDiscord}}</code> · <code>{{.CreatedRequest.ReviewerModel}}</code> · {{if .CreatedRequest.WorkspaceName}}<code>{{.CreatedRequest.WorkspaceName}}</code>{{else}}all eligible repositories{{end}}. Copy this token now — it will not be shown again.</p>
+    <pre class="code">{{.CreatedToken}}</pre>
+  </div>
+
+  {{if .IsCodexModel}}
+  <h2 class="spaced">Setup with Codex CLI (<code>{{.CreatedRequest.ReviewerModel}}</code> · High)</h2>
+  <p class="hint">1. Register the Autobot MCP server:</p>
+  <pre class="code">{{.CreatedCodexCmd}}</pre>
+  <p class="hint">2. Save your token and run on a cron/systemd loop:</p>
+  <pre class="code">{{.CreatedCodexCron}}</pre>
+  {{else}}
+  <h2 class="spaced">Setup with Antigravity CLI (<code>agy</code> · Gemini 4 Neon High)</h2>
+  <p class="hint">1. Register the Autobot MCP server in one command:</p>
+  <pre class="code">{{.CreatedAgyAddCmd}}</pre>
+  <p class="hint">2. Set your model inside <code>agy</code> with <code>/model</code> → <strong>Gemini 4 Neon (High)</strong>, then start a recurring loop via <code>/schedule every 5 minutes</code>:</p>
+  <pre class="code">{{.CreatedCronSnippet}}</pre>
+  {{end}}
+
+  <h3 class="spaced">Generic MCP JSON configuration</h3>
+  <pre class="code">{{.CreatedSnippet}}</pre>
+  <p class="hint">While awaiting approval, your MCP client will receive a clear <em>pending maintainer approval</em> status. Ping a workspace maintainer in Discord with your handle <code>@{{.CreatedRequest.ReviewerDiscord}}</code> so they can click <strong>Approve</strong>.</p>
+</section>
+{{end}}
+
+<section class="panel">
+  <h2>Generate a Pending Reviewer Token</h2>
+  <p class="hint">Tokens are strictly sandboxed to the 6 review-worker MCP tools (<code>list_review_jobs</code>, <code>claim_review_job</code>, <code>heartbeat_review_job</code>, <code>submit_review_job</code>, <code>release_review_job</code>, <code>report_worker_status</code>) and cannot read workflows, edit settings, or access GitHub tokens.</p>
+  <form method="post" action="/contribute" class="stack spaced">
+    <label>Discord username
+      <input name="reviewer_discord" value="{{if .Form}}{{.Form.Get "reviewer_discord"}}{{end}}" placeholder="e.g. D-Rock" maxlength="64" required autocomplete="off">
+    </label>
+    <label>Agreed frontier model (High reasoning effort)
+      {{$selModel := ""}}{{if .Form}}{{$selModel = .Form.Get "reviewer_model"}}{{end}}
+      <select name="reviewer_model" required>
+        {{range .AllowedModels}}
+        <option value="{{.}}"{{if eq $selModel .}} selected{{end}}>{{.}}</option>
+        {{end}}
+      </select>
+    </label>
+    <label>Repository
+      {{$selWS := "0"}}{{if .Form}}{{if .Form.Get "workspace_id"}}{{$selWS = .Form.Get "workspace_id"}}{{end}}{{end}}
+      <select name="workspace_id">
+        <option value="0"{{if eq $selWS "0"}} selected{{end}}>All eligible public repositories</option>
+        {{range .PublicWorkspaces}}
+        <option value="{{.ID}}"{{if eq $selWS (printf "%d" .ID)}} selected{{end}}>{{.Name}}</option>
+        {{end}}
+      </select>
+    </label>
+    <label>Short note for maintainers (optional)
+      <input name="note" value="{{if .Form}}{{.Form.Get "note"}}{{end}}" placeholder="e.g. Running agy cron every 5m on my Linux box" maxlength="200" autocomplete="off">
+    </label>
+    <button>Generate pending token</button>
+  </form>
+</section>
+{{end}}

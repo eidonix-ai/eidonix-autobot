@@ -870,41 +870,63 @@ func TestExternalReviewMCPWorkerEndToEnd(t *testing.T) {
 		t.Fatalf("multi-repo claim_review_job failed: err=%v res=%v raw=%s", mcErr, mcRes, mcRaw)
 	}
 
-	// 7. Reporting exhausted/cooldown atomically releases claimed jobs back to open, blocks further
-	//    claims until reset/ready, and surfaces live quota & reset time on /merge-ready and /account.
+	// 7. Reporting exhausted/cooldown blocks NEW claims without cancelling healthy sibling slots'
+	//    in-flight claims; explicit release_review_job(job_id, claim_id) releases only that slot's job.
+	claimID2, _ := mcRes["claim_id"].(string)
+	if claimID2 == "" {
+		t.Fatalf("claim_review_job must return non-empty claim_id; got %+v", mcRes)
+	}
 	resetAt := time.Now().UTC().Add(3 * time.Hour).Truncate(time.Second)
-	exErr, exRes, exRaw := mcpToolCall(t, e.srv, multiTok, "report_worker_status", map[string]any{
+	exErr, _, exRaw := mcpToolCall(t, e.srv, multiTok, "report_worker_status", map[string]any{
 		"state":          "exhausted",
 		"short_pct":      0,
 		"short_reset_at": resetAt.Format(time.RFC3339),
 		"weekly_pct":     50,
 		"note":           "5-hour limit reached",
 	})
-	if exErr || exRes["released_jobs"].(float64) != 1 {
-		t.Fatalf("report_worker_status(exhausted) must release 1 claimed job: err=%v res=%v raw=%s", exErr, exRes, exRaw)
+	if exErr {
+		t.Fatalf("report_worker_status(exhausted): %s", exRaw)
 	}
-	// Job j2 must be back in open state immediately.
+	// Sibling slot's active claim j2 must STILL be claimed (not cancelled by cooldown report!).
+	j2Still, err := e.st.ReviewJobByID(j2.ID)
+	if err != nil || j2Still.Status != "claimed" {
+		t.Fatalf("exhausted status must NOT cancel sibling slot's claimed job j2; got %+v err=%v", j2Still, err)
+	}
+	// Release j2 explicitly using its exact (job_id, claim_id).
+	relErr, _, relRaw := mcpToolCall(t, e.srv, multiTok, "release_review_job", map[string]any{
+		"job_id": j2.ID, "claim_id": claimID2,
+	})
+	if relErr {
+		t.Fatalf("release_review_job(j2, claim_id): %s", relRaw)
+	}
 	j2After, err := e.st.ReviewJobByID(j2.ID)
 	if err != nil || j2After.Status != "open" {
-		t.Fatalf("expected j2 returned to open after exhausted status, got %+v err=%v", j2After, err)
+		t.Fatalf("expected j2 returned to open after explicit release, got %+v err=%v", j2After, err)
 	}
 	// Exhausted token MUST be refused if it tries to claim work before reset.
 	blkErr, _, blkRaw := mcpToolCall(t, e.srv, multiTok, "claim_review_job", map[string]any{})
 	if !blkErr || !strings.Contains(blkRaw, "exhausted") {
 		t.Fatalf("exhausted token must be refused claim_review_job: err=%v raw=%s", blkErr, blkRaw)
 	}
-	// /merge-ready and /account must display Exhausted + quota + reset time.
+	// Record MCP clientInfo via initialize and verify /merge-ready & /account display it alongside Exhausted.
+	_, initResp := mcpCall(t, e.srv, multiTok, "initialize", map[string]any{
+		"protocolVersion": "2025-03-26",
+		"clientInfo":      map[string]any{"name": "antigravity-cli", "version": "1.5.25"},
+	})
+	if initResp.Error != nil {
+		t.Fatalf("initialize with clientInfo: %+v", initResp.Error)
+	}
 	_, mrHTML := cb.get("/merge-ready")
-	for _, want := range []string{"Frontier Reviewers", "Exhausted", "gemini-4-neon", "@multi_dc", "resets "} {
+	for _, want := range []string{"Frontier Reviewers", "Exhausted", "gemini-4-neon", "@multi_dc", "antigravity-cli/1.5.25", "resets "} {
 		if !strings.Contains(mrHTML, want) {
 			t.Fatalf("GET /merge-ready missing reviewer status %q", want)
 		}
 	}
 	_, accHTML := cb.get("/account")
-	if !strings.Contains(accHTML, "Exhausted") || !strings.Contains(accHTML, "50% (wk)") {
-		t.Fatalf("GET /account missing exhausted quota status")
+	if !strings.Contains(accHTML, "Exhausted") || !strings.Contains(accHTML, "50% (wk)") || !strings.Contains(accHTML, "antigravity-cli/1.5.25") {
+		t.Fatalf("GET /account missing exhausted quota or clientInfo status")
 	}
-	// Reporting ready clears the block so the worker can claim again.
+	// Reporting ready with verified healthy quota (>5%) clears the block so the worker can claim again.
 	rdErr, _, rdRaw := mcpToolCall(t, e.srv, multiTok, "report_worker_status", map[string]any{
 		"state":      "ready",
 		"short_pct":  50,
@@ -916,5 +938,57 @@ func TestExternalReviewMCPWorkerEndToEnd(t *testing.T) {
 	reErr, reRes, reRaw := mcpToolCall(t, e.srv, multiTok, "claim_review_job", map[string]any{})
 	if reErr || reRes["claimed"] != true {
 		t.Fatalf("ready token should be able to claim again: err=%v res=%v raw=%s", reErr, reRes, reRaw)
+	}
+
+	// 8. Public /contribute landing page: strict model allowlist, pending inert token, maintainer approval activates it!
+	anon := e.browser()
+	gCode, gHTML := anon.get("/contribute")
+	if gCode != http.StatusOK || !strings.Contains(gHTML, "gemini-4-neon") || !strings.Contains(gHTML, "gpt-6.2-astra") || !strings.Contains(gHTML, "gpt-6.0-astra") {
+		t.Fatalf("GET /contribute missing expected dropdown models: code=%d", gCode)
+	}
+	// Reject unlisted model on public /contribute.
+	badCode, _, _ := anon.post("/contribute", url.Values{
+		"reviewer_discord": {"outsider_dc"},
+		"reviewer_model":   {"cheap-local-7b"},
+	})
+	if badCode != http.StatusBadRequest {
+		t.Fatalf("POST /contribute with disallowed model: want 400, got %d", badCode)
+	}
+	// Valid public request generates an inert pending token.
+	okCode, _, okHTML := anon.post("/contribute", url.Values{
+		"reviewer_discord": {"community_dev"},
+		"reviewer_model":   {"gpt-6.2-astra"},
+		"note":             {"Running codex on my workstation"},
+	})
+	if okCode != http.StatusOK || !strings.Contains(okHTML, "Pending maintainer approval") {
+		t.Fatalf("POST /contribute failed: code=%d", okCode)
+	}
+	// Extract the raw ab_... token from the HTML and verify /mcp refuses it with pending message.
+	idx := strings.Index(okHTML, `<pre class="code">ab_`)
+	if idx < 0 {
+		t.Fatalf("POST /contribute did not render raw ab_ token")
+	}
+	rest := okHTML[idx+len(`<pre class="code">`):]
+	pendingTok := rest[:strings.Index(rest, "</pre>")]
+	pStatus, pResp := mcpCall(t, e.srv, pendingTok, "tools/list", nil)
+	if pStatus != http.StatusForbidden || pResp.Error == nil || !strings.Contains(pResp.Error.Message, "pending maintainer approval") {
+		t.Fatalf("pending token must be refused with pending message: status=%d resp=%+v", pStatus, pResp)
+	}
+	// Workspace member bob approves the request in /account -> same raw token immediately works!
+	reqs, err := e.st.PendingReviewerRequests([]int64{ws.ID, ws2.ID}, false)
+	if err != nil || len(reqs) != 1 {
+		t.Fatalf("expected 1 pending reviewer request, got %+v err=%v", reqs, err)
+	}
+	appCode, appLoc, _ := cb.post(fmt.Sprintf("/account/reviewer-requests/%d/approve", reqs[0].ID), url.Values{
+		"csrf":         {cb.csrf()},
+		"workspace_id": {"0"},
+		"ttl_days":     {"90"},
+	})
+	if appCode != http.StatusSeeOther || !strings.Contains(appLoc, "approved=1") {
+		t.Fatalf("POST approve reviewer request: code=%d loc=%q", appCode, appLoc)
+	}
+	aStatus, aResp := mcpCall(t, e.srv, pendingTok, "tools/list", nil)
+	if aStatus != http.StatusOK || aResp.Error != nil {
+		t.Fatalf("approved contributor token should work immediately on /mcp: status=%d resp=%+v", aStatus, aResp)
 	}
 }

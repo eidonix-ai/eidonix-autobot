@@ -104,17 +104,25 @@ func TestReviewerTokensAndReviewJobsLifecycle(t *testing.T) {
 	}
 
 	// Model spoof on submit must be rejected.
-	if _, err := st.SubmitReviewJob(job.ID, tokOpus, "ok", "looks good", "gpt-99"); err == nil {
+	if _, err := st.SubmitReviewJob(job.ID, claimed.ClaimID, tokOpus, "ok", "looks good", "gpt-99"); err == nil {
 		t.Fatalf("expected model mismatch rejection on SubmitReviewJob")
 	}
 
-	// Release returns job to open; second claim + lease expiry auto-requeues.
-	rel, err := st.ReleaseReviewJob(job.ID, tokOpus)
+	// Stale claim_id must NOT be able to release or submit another slot's fresh lease!
+	oldClaimID := claimed.ClaimID
+	rel, err := st.ReleaseReviewJob(job.ID, oldClaimID, tokOpus)
 	if err != nil || rel.Status != "open" {
 		t.Fatalf("ReleaseReviewJob: job=%+v err=%v", rel, err)
 	}
-	if _, err := st.ClaimReviewJob(ws.ID, job.ID, tokOpus, 15); err != nil {
-		t.Fatalf("second ClaimReviewJob: %v", err)
+	reclaimed, err := st.ClaimReviewJob(ws.ID, job.ID, tokOpus, 15)
+	if err != nil || reclaimed.ClaimID == "" || reclaimed.ClaimID == oldClaimID {
+		t.Fatalf("second ClaimReviewJob should mint a distinct claim_id: old=%q new=%+v err=%v", oldClaimID, reclaimed, err)
+	}
+	if _, err := st.SubmitReviewJob(job.ID, oldClaimID, tokOpus, "stale", "stale report", "claude-opus-5.5"); err == nil {
+		t.Fatalf("stale claim_id must be rejected on SubmitReviewJob")
+	}
+	if _, err := st.ReleaseReviewJob(job.ID, oldClaimID, tokOpus); err == nil {
+		t.Fatalf("stale claim_id must be rejected on ReleaseReviewJob")
 	}
 	// Simulate lease expiry in DB and verify ListReviewJobs / ClaimReviewJob re-opens it.
 	if _, err := st.db.Exec(`UPDATE review_jobs SET lease_expires = ? WHERE id = ?`, now()-10, job.ID); err != nil {
@@ -125,14 +133,15 @@ func TestReviewerTokensAndReviewJobsLifecycle(t *testing.T) {
 		t.Fatalf("expected expired lease to return job to open; got %+v err=%v", openJobs, err)
 	}
 
-	// Re-claim, heartbeat, and submit cleanly.
-	if _, err := st.ClaimReviewJob(ws.ID, job.ID, tokOpus, 15); err != nil {
+	// Re-claim, heartbeat, and submit cleanly with matching claim_id.
+	finalClaim, err := st.ClaimReviewJob(ws.ID, job.ID, tokOpus, 15)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if hb, err := st.HeartbeatReviewJob(job.ID, tokOpus, 30); err != nil || hb.LeaseExpires.Before(time.Now().Add(20*time.Minute)) {
+	if hb, err := st.HeartbeatReviewJob(job.ID, finalClaim.ClaimID, tokOpus, 30); err != nil || hb.LeaseExpires.Before(time.Now().Add(20*time.Minute)) {
 		t.Fatalf("HeartbeatReviewJob failed: hb=%+v err=%v", hb, err)
 	}
-	done, err := st.SubmitReviewJob(job.ID, tokOpus, "", "### Recommendation: Ready To Merge\n\nAll good.", "claude-opus-5.5")
+	done, err := st.SubmitReviewJob(job.ID, finalClaim.ClaimID, tokOpus, "", "### Recommendation: Ready To Merge\n\nAll good.", "claude-opus-5.5")
 	if err != nil {
 		t.Fatalf("SubmitReviewJob: %v", err)
 	}
@@ -154,7 +163,8 @@ func TestReviewerTokensAndReviewJobsLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.ClaimReviewJob(ws.ID, job2.ID, tokOpus, 15); err != nil {
+	c2, err := st.ClaimReviewJob(ws.ID, job2.ID, tokOpus, 15)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if stopped, _, err := st.StopWorkflowRun(run2, "derek"); err != nil || !stopped {
@@ -164,7 +174,15 @@ func TestReviewerTokensAndReviewJobsLifecycle(t *testing.T) {
 	if err != nil || got2.Status != "cancelled" {
 		t.Fatalf("expected cancelled job after StopWorkflowRun, got %+v err=%v", got2, err)
 	}
-	if _, err := st.SubmitReviewJob(job2.ID, tokOpus, "ok", "late review", "claude-opus-5.5"); err == nil {
+	if _, err := st.SubmitReviewJob(job2.ID, c2.ClaimID, tokOpus, "ok", "late review", "claude-opus-5.5"); err == nil {
 		t.Fatalf("late SubmitReviewJob on cancelled job must fail")
+	}
+
+	// Deleting a workspace revokes tokens pinned to that workspace ID so a reused rowid can never inherit them.
+	if err := st.DeleteWorkspace(ws.ID); err != nil {
+		t.Fatalf("DeleteWorkspace: %v", err)
+	}
+	if _, _, err := st.AuthenticateAPIToken(rawOpus); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected pinned reviewer token to be revoked after DeleteWorkspace, got err=%v", err)
 	}
 }

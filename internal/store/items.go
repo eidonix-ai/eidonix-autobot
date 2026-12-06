@@ -287,6 +287,9 @@ func (s *Store) SavePull(ws int64, number int, p PullInfo) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
+	if p.HeadSHA != "" {
+		_ = s.CancelSupersededReviewJobs(ws, number, p.HeadSHA)
+	}
 	return nil
 }
 

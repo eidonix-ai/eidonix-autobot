@@ -141,6 +141,27 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	auth, ok := s.authenticateMCP(r)
 	if !ok {
+		// Check if the caller presented a pending public /contribute reviewer token so they get a
+		// clear status message instead of a generic auth error (leaks zero workspace data).
+		hdr := strings.TrimSpace(r.Header.Get("Authorization"))
+		raw, hasBearer := strings.CutPrefix(hdr, "Bearer ")
+		if !hasBearer {
+			raw, hasBearer = strings.CutPrefix(hdr, "bearer ")
+		}
+		if hasBearer {
+			if req, rerr := s.st.PendingReviewerRequestByRawToken(raw); rerr == nil && req != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(rpcResponse{
+					JSONRPC: "2.0",
+					Error: &rpcError{
+						Code:    -32001,
+						Message: fmt.Sprintf("reviewer token for @%s (%s) is pending maintainer approval; once approved it will activate automatically", req.ReviewerDiscord, req.ReviewerModel),
+					},
+				})
+				return
+			}
+		}
 		w.Header().Set("WWW-Authenticate", `Bearer realm="autobot-mcp"`)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
@@ -183,8 +204,23 @@ func (s *Server) dispatchMCP(ctx context.Context, auth *mcpAuth, req rpcRequest)
 	case "initialize":
 		var params struct {
 			ProtocolVersion string `json:"protocolVersion"`
+			ClientInfo      struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			} `json:"clientInfo"`
 		}
 		_ = json.Unmarshal(req.Params, &params)
+		if name := strings.TrimSpace(params.ClientInfo.Name); name != "" {
+			client := name
+			if ver := strings.TrimSpace(params.ClientInfo.Version); ver != "" {
+				client += "/" + ver
+			}
+			s.st.RecordAPITokenClient(auth.tok.ID, client)
+		} else if auth.r != nil && auth.tok.WorkerClient == "" {
+			if ua := strings.TrimSpace(auth.r.UserAgent()); ua != "" {
+				s.st.RecordAPITokenClient(auth.tok.ID, ua)
+			}
+		}
 		ver := mcpProtocolVersion
 		if params.ProtocolVersion == "2024-11-05" || params.ProtocolVersion == "2025-03-26" {
 			ver = params.ProtocolVersion

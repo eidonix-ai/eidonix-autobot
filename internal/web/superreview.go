@@ -247,10 +247,8 @@ func (s *Server) fillSuperReviewTags(rs *runState, n workflow.Node, msg string, 
 	}
 	values["run:super_review_url"] = ""
 	values["run:super_review_callout"] = ""
-	if rs != nil && rs.run != nil {
-		if job, err := s.st.LatestCompletedReviewJobForRun(rs.run.ID); err == nil && job != nil {
-			return
-		}
+	if job := s.upstreamExternalReviewJob(rs, n.ID); job != nil {
+		return
 	}
 	_, ev, targetNode, _, ok := s.findEscalationTarget(rs, n.ID)
 	if !ok {
@@ -293,6 +291,59 @@ func (s *Server) fillSuperReviewTags(rs *runState, n workflow.Node, msg string, 
 		"> **Want a frontier second opinion?** %s can comment `%s super` (or `%s:super`) to run a one-time SuperAgent Review%s (~3–4 min; re-adjudicates existing findings without re-running discovery).",
 		whoCap, handle, handle, onCommit,
 	)
+}
+
+// upstreamExternalReviewJob walks executed incoming links from nodeID (passing through Junctions,
+// ModelOverrides, and no-tool formatters) and returns the completed External Review job that
+// directly fed this branch, or nil if this branch was handled by an Agent instead.
+func (s *Server) upstreamExternalReviewJob(rs *runState, nodeID string) *store.ReviewJob {
+	if rs == nil || rs.run == nil {
+		return nil
+	}
+	steps, err := s.st.WorkflowSteps(rs.run.ID)
+	if err != nil {
+		return nil
+	}
+	byID := map[string]workflow.Node{}
+	for _, node := range rs.g.Nodes {
+		byID[node.ID] = node
+	}
+	incoming := map[string][]string{}
+	for _, lk := range rs.g.Links {
+		src, ok := steps[lk.From]
+		if !ok || src.Status != "done" || src.Port != lk.Out {
+			continue
+		}
+		incoming[lk.To] = append(incoming[lk.To], lk.From)
+	}
+	visited := map[string]bool{}
+	queue := append([]string(nil), incoming[nodeID]...)
+	for len(queue) > 0 {
+		curID := queue[0]
+		queue = queue[1:]
+		if visited[curID] {
+			continue
+		}
+		visited[curID] = true
+		cur, ok := byID[curID]
+		if !ok {
+			continue
+		}
+		switch cur.Type {
+		case workflow.ExternalReview:
+			if job, jerr := s.st.ReviewJobFor(rs.run.ID, cur.ID); jerr == nil && job != nil && job.Status == "completed" {
+				return job
+			}
+		case workflow.Agent:
+			if a, aerr := s.agentSettings(cur, rs.run.Kind); aerr == nil && a.EffectiveNoTools() {
+				queue = append(queue, incoming[curID]...)
+			}
+			// Stop at a real adjudicating Agent so an earlier unrelated external review is never attributed.
+		case workflow.Junction, workflow.ModelOverride:
+			queue = append(queue, incoming[curID]...)
+		}
+	}
+	return nil
 }
 
 // shieldsEscape escapes a label/message segment for shields.io static badge URLs:

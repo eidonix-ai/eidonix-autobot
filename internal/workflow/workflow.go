@@ -376,7 +376,10 @@ func (g Graph) Check(kind string) error {
 		case Approval:
 			_, err = SettingsOf(n, DefaultApproval(kind))
 		case ExternalReview:
-			_, err = SettingsOf(n, DefaultExternalReview(kind))
+			var er ExternalReviewSettings
+			if er, err = SettingsOf(n, DefaultExternalReview(kind)); err == nil && len(n.Settings) > 0 {
+				err = er.Check()
+			}
 		case Loop:
 			_, err = SettingsOf(n, DefaultLoop())
 		case OpenPR:

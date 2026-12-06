@@ -2308,48 +2308,51 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		tagChips = kept
 	}
 
-	// External reviewer workers & queue counts across the visible workspace(s).
+	// External reviewer workers, live claim counts, queue counts, and pending /contribute requests.
+	claimCounts, _ := s.st.ActiveClaimCountsByToken()
 	var extReviewers []ReviewerStatusView
 	if toks, terr := s.st.ActiveReviewerTokens(allIDs); terr == nil {
 		nowT := s.clockNow()
 		for _, tok := range toks {
-			extReviewers = append(extReviewers, formatReviewerStatus(tok, nowT))
+			extReviewers = append(extReviewers, formatReviewerStatus(tok, claimCounts[tok.ID], nowT))
 		}
 	}
 	revQueue, _ := s.st.ReviewQueueCounts(allIDs)
+	pendingRevs, _ := s.st.PendingReviewerRequests(allIDs, me(r).IsAdmin)
 
 	data := map[string]any{
-		"Title":              title,
-		"WS":                 single,
-		"Workspaces":         allWSS,
-		"FilterWS":           filterWS,
-		"FilterLabel":        filterLabel,
-		"BasePath":           basePath,
-		"RefreshURL":         basePath + "/refresh",
-		"CurrentURL":         r.URL.RequestURI(),
-		"Show":               show,
-		"Cards":              cards,
-		"FreshReadyCount":    freshReadyCount,
-		"AwaitingCICount":    awaitingCICount,
-		"BlockedCount":       blockedCount,
-		"StaleReadyCount":    staleReadyCount,
-		"ChangesCount":       changesCount,
-		"AllCount":           allCount,
-		"ReadyTabURL":        mergeFilterURL(basePath, "ready", filterWS, filterLabel),
-		"AwaitingCITabURL":   mergeFilterURL(basePath, "awaiting_ci", filterWS, filterLabel),
-		"BlockedTabURL":      mergeFilterURL(basePath, "blocked", filterWS, filterLabel),
-		"StaleTabURL":        mergeFilterURL(basePath, "stale", filterWS, filterLabel),
-		"ChangesTabURL":      mergeFilterURL(basePath, "changes", filterWS, filterLabel),
-		"AllTabURL":          mergeFilterURL(basePath, "all", filterWS, filterLabel),
-		"AllReposURL":        mergeFilterURL(basePath, show, "", filterLabel),
-		"ClearFiltersURL":    mergeFilterURL(basePath, show, "", ""),
-		"RepoChips":          repoChips,
-		"TagChips":           tagChips,
-		"ExternalReviewers":  extReviewers,
-		"ReviewQueueOpen":    revQueue.Open,
-		"ReviewQueueClaimed": revQueue.Claimed,
-		"Notice":             q.Get("notice"),
-		"Error":              q.Get("error"),
+		"Title":                  title,
+		"WS":                     single,
+		"Workspaces":             allWSS,
+		"FilterWS":               filterWS,
+		"FilterLabel":            filterLabel,
+		"BasePath":               basePath,
+		"RefreshURL":             basePath + "/refresh",
+		"CurrentURL":             r.URL.RequestURI(),
+		"Show":                   show,
+		"Cards":                  cards,
+		"FreshReadyCount":        freshReadyCount,
+		"AwaitingCICount":        awaitingCICount,
+		"BlockedCount":           blockedCount,
+		"StaleReadyCount":        staleReadyCount,
+		"ChangesCount":           changesCount,
+		"AllCount":               allCount,
+		"ReadyTabURL":            mergeFilterURL(basePath, "ready", filterWS, filterLabel),
+		"AwaitingCITabURL":       mergeFilterURL(basePath, "awaiting_ci", filterWS, filterLabel),
+		"BlockedTabURL":          mergeFilterURL(basePath, "blocked", filterWS, filterLabel),
+		"StaleTabURL":            mergeFilterURL(basePath, "stale", filterWS, filterLabel),
+		"ChangesTabURL":          mergeFilterURL(basePath, "changes", filterWS, filterLabel),
+		"AllTabURL":              mergeFilterURL(basePath, "all", filterWS, filterLabel),
+		"AllReposURL":            mergeFilterURL(basePath, show, "", filterLabel),
+		"ClearFiltersURL":        mergeFilterURL(basePath, show, "", ""),
+		"RepoChips":              repoChips,
+		"TagChips":               tagChips,
+		"ExternalReviewers":      extReviewers,
+		"ReviewQueueOpen":        revQueue.Open,
+		"ReviewQueueClaimed":     revQueue.Claimed,
+		"PendingReviewerCount":   len(pendingRevs),
+		"Notice":                 q.Get("notice"),
+		"Error":                  q.Get("error"),
 	}
 	s.render(w, r, http.StatusOK, "merge_ready.html", data)
 }

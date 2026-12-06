@@ -303,8 +303,32 @@ ALTER TABLE api_tokens ADD COLUMN worker_note        TEXT    NOT NULL DEFAULT ''
 ALTER TABLE api_tokens ADD COLUMN worker_updated_at  INTEGER NOT NULL DEFAULT 0;
 `
 
+// schemaReviewerHardeningAndContribute adds per-claim lease tokens (claim_id), explicit
+// cooldown deadlines, MCP client harness tracking, and the public reviewer_requests approval queue.
+const schemaReviewerHardeningAndContribute = `
+ALTER TABLE review_jobs ADD COLUMN claim_id       TEXT    NOT NULL DEFAULT '';
+ALTER TABLE api_tokens  ADD COLUMN cooldown_until INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE api_tokens  ADD COLUMN worker_client  TEXT    NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS reviewer_requests (
+	id               INTEGER PRIMARY KEY AUTOINCREMENT,
+	prefix           TEXT    NOT NULL,
+	token_hash       TEXT    NOT NULL UNIQUE,
+	workspace_id     INTEGER NOT NULL DEFAULT 0,
+	reviewer_discord TEXT    NOT NULL,
+	reviewer_model   TEXT    NOT NULL,
+	note             TEXT    NOT NULL DEFAULT '',
+	status           TEXT    NOT NULL DEFAULT 'pending',
+	created_at       INTEGER NOT NULL,
+	decided_by       INTEGER REFERENCES users(id) ON DELETE SET NULL,
+	decided_at       INTEGER NOT NULL DEFAULT 0,
+	token_id         INTEGER REFERENCES api_tokens(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS reviewer_requests_status ON reviewer_requests (status, created_at DESC);
+`
+
 // migrations[i] takes the schema from version i to i+1. Append only; never edit a released entry.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens, schemaMergeReadyIndexes, schemaPerfIndexes, schemaDiscordBots, schemaPRQueueState, schemaPRQueuePostTestRisk, schemaExternalReviews, schemaReviewerStatus}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens, schemaMergeReadyIndexes, schemaPerfIndexes, schemaDiscordBots, schemaPRQueueState, schemaPRQueuePostTestRisk, schemaExternalReviews, schemaReviewerStatus, schemaReviewerHardeningAndContribute}
 
 const schemaV1 = `
 CREATE TABLE users (

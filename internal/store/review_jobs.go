@@ -1,7 +1,9 @@
 package store
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"time"
@@ -25,6 +27,7 @@ type ReviewJob struct {
 	AllowedModels    string
 	Status           string // open, claimed, completed, timed_out, cancelled
 	LeaseMinutes     int
+	ClaimID          string // unique per-assignment lease token preventing stale-slot overwrite
 	ClaimedBy        int64
 	ClaimedToken     int64
 	ClaimedDiscord   string
@@ -43,7 +46,7 @@ type ReviewJob struct {
 
 const reviewJobSelect = `SELECT j.id, j.workspace_id, COALESCE(w.name, ''), j.run_id, j.node_id, j.node_name,
 	j.item_kind, j.item_number, j.head_sha, j.title, j.instruction, j.goal, j.allowed_models,
-	j.status, j.lease_minutes, COALESCE(j.claimed_by, 0), COALESCE(j.claimed_token, 0),
+	j.status, j.lease_minutes, j.claim_id, COALESCE(j.claimed_by, 0), COALESCE(j.claimed_token, 0),
 	j.claimed_discord, j.claimed_model, j.claimed_at, j.lease_expires,
 	COALESCE(j.submitted_by, 0), j.submitted_discord, j.submitted_model,
 	j.summary, j.report, j.created_at, j.expires_at, j.finished_at
@@ -55,7 +58,7 @@ func scanReviewJob(row scanner) (*ReviewJob, error) {
 	err := row.Scan(
 		&j.ID, &j.WorkspaceID, &j.WorkspaceName, &j.RunID, &j.NodeID, &j.NodeName,
 		&j.ItemKind, &j.ItemNumber, &j.HeadSHA, &j.Title, &j.Instruction, &j.Goal, &j.AllowedModels,
-		&j.Status, &j.LeaseMinutes, &j.ClaimedBy, &j.ClaimedToken,
+		&j.Status, &j.LeaseMinutes, &j.ClaimID, &j.ClaimedBy, &j.ClaimedToken,
 		&j.ClaimedDiscord, &j.ClaimedModel, &claimedAt, &leaseExp,
 		&j.SubmittedBy, &j.SubmittedDiscord, &j.SubmittedModel,
 		&j.Summary, &j.Report, &createdAt, &expiresAt, &finishedAt,
@@ -84,8 +87,14 @@ func scanReviewJob(row scanner) (*ReviewJob, error) {
 	return &j, nil
 }
 
-// ModelAllowedForJob reports whether agreedModel satisfies the job's optional comma-separated
-// AllowedModels filter (blank means any reviewer model is allowed).
+func newClaimID() string {
+	var buf [12]byte
+	_, _ = rand.Read(buf[:])
+	return "clm_" + hex.EncodeToString(buf[:])
+}
+
+// ModelAllowedForJob reports whether agreedModel matches the job's optional comma-separated
+// AllowedModels allowlist (exact case-insensitive match; blank means any reviewer model is allowed).
 func ModelAllowedForJob(allowedModels, agreedModel string) bool {
 	allowedModels = strings.TrimSpace(allowedModels)
 	if allowedModels == "" {
@@ -97,10 +106,7 @@ func ModelAllowedForJob(allowedModels, agreedModel string) bool {
 	}
 	for _, part := range strings.Split(allowedModels, ",") {
 		p := strings.ToLower(strings.TrimSpace(part))
-		if p == "" {
-			continue
-		}
-		if p == agreed || strings.Contains(agreed, p) {
+		if p != "" && p == agreed {
 			return true
 		}
 	}
@@ -142,7 +148,7 @@ func (s *Store) ReviewJobByID(id int64) (*ReviewJob, error) {
 
 func (s *Store) releaseExpiredReviewLeases(q querier, ts int64) error {
 	_, err := q.Exec(`UPDATE review_jobs
-		SET status = 'open', claimed_by = NULL, claimed_token = NULL,
+		SET status = 'open', claim_id = '', claimed_by = NULL, claimed_token = NULL,
 		    claimed_discord = '', claimed_model = '', claimed_at = 0, lease_expires = 0
 		WHERE status = 'claimed' AND lease_expires > 0 AND lease_expires <= ?`, ts)
 	return err
@@ -207,6 +213,22 @@ func (s *Store) ListReviewJobsForWorkspaces(workspaceIDs []int64, status string,
 	return out, rows.Err()
 }
 
+// WorkerUnavailableReason returns a non-empty reason if tok is currently marked exhausted or
+// in cooldown and its explicit CooldownUntil deadline has not elapsed.
+func (t APIToken) WorkerUnavailableReason(nowUnix int64) string {
+	st := strings.ToLower(strings.TrimSpace(t.WorkerState))
+	if st != "exhausted" && st != "cooldown" {
+		return ""
+	}
+	if !t.CooldownUntil.IsZero() && t.CooldownUntil.Unix() > nowUnix {
+		return "This reviewer account is currently " + st + " until " + t.CooldownUntil.UTC().Format(time.RFC3339) + "."
+	}
+	if t.CooldownUntil.IsZero() && !t.WorkerUpdatedAt.IsZero() && nowUnix-t.WorkerUpdatedAt.Unix() < 15*60 {
+		return "This reviewer account is currently marked " + st + "; update status to ready before claiming work."
+	}
+	return ""
+}
+
 // ClaimReviewJob atomically claims either a specific jobID (when > 0) or the oldest eligible open
 // job in workspaceID for the given reviewer API token. Returns ErrNotFound when no eligible job is
 // available.
@@ -214,41 +236,12 @@ func (s *Store) ClaimReviewJob(workspaceID, jobID int64, tok *APIToken, leaseMin
 	return s.ClaimReviewJobInWorkspaces([]int64{workspaceID}, jobID, tok, leaseMinutes)
 }
 
-// WorkerUnavailableReason returns a non-empty reason if tok is currently marked exhausted or
-// in cooldown and has not yet reached its reset window (preventing exhausted accounts from
-// claiming work).
-func (t APIToken) WorkerUnavailableReason(nowUnix int64) string {
-	st := strings.ToLower(strings.TrimSpace(t.WorkerState))
-	if st != "exhausted" && st != "cooldown" {
-		return ""
-	}
-	var resetAt int64
-	if !t.QuotaShortReset.IsZero() && t.QuotaShortReset.Unix() > nowUnix {
-		resetAt = t.QuotaShortReset.Unix()
-	}
-	if !t.QuotaWeeklyReset.IsZero() && t.QuotaWeeklyReset.Unix() > nowUnix && (t.QuotaWeeklyPct == 0 || t.QuotaWeeklyPct >= 0 && t.QuotaWeeklyPct <= 5 || resetAt == 0) {
-		if t.QuotaWeeklyReset.Unix() > resetAt {
-			resetAt = t.QuotaWeeklyReset.Unix()
-		}
-	}
-	if resetAt > nowUnix {
-		return "This reviewer account is currently " + st + " until " + time.Unix(resetAt, 0).UTC().Format(time.RFC3339) + "."
-	}
-	if !t.WorkerUpdatedAt.IsZero() && nowUnix-t.WorkerUpdatedAt.Unix() < 15*60 {
-		return "This reviewer account is currently marked " + st + "; update status to ready before claiming work."
-	}
-	return ""
-}
-
 // ClaimReviewJobInWorkspaces atomically claims either a specific jobID (when > 0) or the oldest
-// eligible open job across workspaceIDs for the given reviewer API token. Returns ErrNotFound when
-// no eligible job is available.
+// eligible open job across workspaceIDs for the given reviewer API token, minting a fresh unique
+// claim_id. Returns ErrNotFound when no eligible job is available.
 func (s *Store) ClaimReviewJobInWorkspaces(workspaceIDs []int64, jobID int64, tok *APIToken, leaseMinutes int) (*ReviewJob, error) {
 	if tok == nil || !tok.IsReviewer() {
 		return nil, invalid("Claiming review jobs requires a reviewer-scoped MCP token.")
-	}
-	if reason := tok.WorkerUnavailableReason(now()); reason != "" {
-		return nil, invalid("%s", reason)
 	}
 	var allowed []int64
 	for _, id := range workspaceIDs {
@@ -274,6 +267,19 @@ func (s *Store) ClaimReviewJobInWorkspaces(workspaceIDs []int64, jobID int64, to
 	defer tx.Rollback()
 
 	ts := now()
+	// Re-read the token's live cooldown/revocation state inside the transaction so a sibling slot's
+	// concurrent cooldown immediately blocks new claims.
+	freshTok, err := scanAPIToken(tx.QueryRow(apiTokenSelect+` WHERE t.id = ?`, tok.ID))
+	if err != nil {
+		return nil, err
+	}
+	if !freshTok.Active() {
+		return nil, invalid("This reviewer token is no longer active.")
+	}
+	if reason := freshTok.WorkerUnavailableReason(ts); reason != "" {
+		return nil, invalid("%s", reason)
+	}
+
 	if err := s.releaseExpiredReviewLeases(tx, ts); err != nil {
 		return nil, err
 	}
@@ -285,15 +291,12 @@ func (s *Store) ClaimReviewJobInWorkspaces(workspaceIDs []int64, jobID int64, to
 		if err != nil {
 			return nil, err
 		}
-		if j.Status == "claimed" && j.ClaimedToken == tok.ID && j.ExpiresAt.Unix() > ts {
-			// Idempotent re-claim by the same token extends its lease.
-			candidate = j
-		} else if j.Status != "open" {
+		if j.Status != "open" {
 			return nil, invalid("Review job #%d is not open (current status: %s).", jobID, j.Status)
 		} else if j.ExpiresAt.Unix() <= ts {
 			return nil, invalid("Review job #%d has expired.", jobID)
-		} else if !ModelAllowedForJob(j.AllowedModels, tok.ReviewerModel) {
-			return nil, invalid("Review job #%d requires model matching %q (this token is agreed for %q).", jobID, j.AllowedModels, tok.ReviewerModel)
+		} else if !ModelAllowedForJob(j.AllowedModels, freshTok.ReviewerModel) {
+			return nil, invalid("Review job #%d requires model matching %q (this token is agreed for %q).", jobID, j.AllowedModels, freshTok.ReviewerModel)
 		} else {
 			candidate = j
 		}
@@ -309,7 +312,7 @@ func (s *Store) ClaimReviewJobInWorkspaces(workspaceIDs []int64, jobID int64, to
 				rows.Close()
 				return nil, err
 			}
-			if ModelAllowedForJob(j.AllowedModels, tok.ReviewerModel) {
+			if ModelAllowedForJob(j.AllowedModels, freshTok.ReviewerModel) {
 				candidate = j
 				break
 			}
@@ -334,12 +337,13 @@ func (s *Store) ClaimReviewJobInWorkspaces(workspaceIDs []int64, jobID int64, to
 	if candidate.ExpiresAt.Unix() > ts && leaseExp > candidate.ExpiresAt.Unix() {
 		leaseExp = candidate.ExpiresAt.Unix()
 	}
+	claimID := newClaimID()
 
 	res, err := tx.Exec(`UPDATE review_jobs
-		SET status = 'claimed', claimed_by = ?, claimed_token = ?,
+		SET status = 'claimed', claim_id = ?, claimed_by = ?, claimed_token = ?,
 		    claimed_discord = ?, claimed_model = ?, claimed_at = ?, lease_expires = ?
-		WHERE id = ? AND (status = 'open' OR (status = 'claimed' AND claimed_token = ?))`,
-		tok.UserID, tok.ID, tok.ReviewerDiscord, tok.ReviewerModel, ts, leaseExp, candidate.ID, tok.ID)
+		WHERE id = ? AND status = 'open'`,
+		claimID, freshTok.UserID, freshTok.ID, freshTok.ReviewerDiscord, freshTok.ReviewerModel, ts, leaseExp, candidate.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -356,8 +360,9 @@ func (s *Store) ClaimReviewJobInWorkspaces(workspaceIDs []int64, jobID int64, to
 	return claimed, nil
 }
 
-// HeartbeatReviewJob extends the claim lease for a job currently held by tok.
-func (s *Store) HeartbeatReviewJob(jobID int64, tok *APIToken, extendMinutes int) (*ReviewJob, error) {
+// HeartbeatReviewJob extends the claim lease for a job currently held by tok (enforcing claimID
+// when provided).
+func (s *Store) HeartbeatReviewJob(jobID int64, claimID string, tok *APIToken, extendMinutes int) (*ReviewJob, error) {
 	if tok == nil || !tok.IsReviewer() {
 		return nil, invalid("Heartbeating review jobs requires a reviewer-scoped MCP token.")
 	}
@@ -378,6 +383,10 @@ func (s *Store) HeartbeatReviewJob(jobID int64, tok *APIToken, extendMinutes int
 	if !tok.AllowsWorkspace(j.WorkspaceID) || j.Status != "claimed" || j.ClaimedToken != tok.ID {
 		return nil, invalid("This token does not hold an active claim on that review job.")
 	}
+	claimID = strings.TrimSpace(claimID)
+	if claimID != "" && j.ClaimID != "" && j.ClaimID != claimID {
+		return nil, invalid("Claim ID mismatch: your lease on review job #%d was superseded.", jobID)
+	}
 	if j.ExpiresAt.Unix() <= ts {
 		return nil, invalid("That review job has expired.")
 	}
@@ -385,14 +394,21 @@ func (s *Store) HeartbeatReviewJob(jobID int64, tok *APIToken, extendMinutes int
 	if newExp > j.ExpiresAt.Unix() {
 		newExp = j.ExpiresAt.Unix()
 	}
-	if _, err := s.db.Exec(`UPDATE review_jobs SET lease_expires = ? WHERE id = ? AND status = 'claimed' AND claimed_token = ?`, newExp, jobID, tok.ID); err != nil {
+	res, err := s.db.Exec(`UPDATE review_jobs SET lease_expires = ?
+		WHERE id = ? AND status = 'claimed' AND claimed_token = ? AND (? = '' OR claim_id = ?)`,
+		newExp, jobID, tok.ID, claimID, claimID)
+	if err != nil {
 		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, invalid("Your claim on review job #%d is no longer active.", jobID)
 	}
 	return s.ReviewJobByID(jobID)
 }
 
-// ReleaseReviewJob returns a claimed job back to open so another reviewer can claim it.
-func (s *Store) ReleaseReviewJob(jobID int64, tok *APIToken) (*ReviewJob, error) {
+// ReleaseReviewJob returns a single claimed job back to open so another reviewer can claim it
+// (enforcing claimID when provided so a stale slot cannot release a sibling slot's fresh lease).
+func (s *Store) ReleaseReviewJob(jobID int64, claimID string, tok *APIToken) (*ReviewJob, error) {
 	if tok == nil || !tok.IsReviewer() {
 		return nil, invalid("Releasing review jobs requires a reviewer-scoped MCP token.")
 	}
@@ -403,33 +419,28 @@ func (s *Store) ReleaseReviewJob(jobID int64, tok *APIToken) (*ReviewJob, error)
 	if !tok.AllowsWorkspace(j.WorkspaceID) || j.Status != "claimed" || j.ClaimedToken != tok.ID {
 		return nil, invalid("This token does not hold an active claim on that review job.")
 	}
-	if _, err := s.db.Exec(`UPDATE review_jobs
-		SET status = 'open', claimed_by = NULL, claimed_token = NULL,
+	claimID = strings.TrimSpace(claimID)
+	if claimID != "" && j.ClaimID != "" && j.ClaimID != claimID {
+		return nil, invalid("Claim ID mismatch: review job #%d is now held by a newer lease.", jobID)
+	}
+	res, err := s.db.Exec(`UPDATE review_jobs
+		SET status = 'open', claim_id = '', claimed_by = NULL, claimed_token = NULL,
 		    claimed_discord = '', claimed_model = '', claimed_at = 0, lease_expires = 0
-		WHERE id = ? AND status = 'claimed' AND claimed_token = ?`, jobID, tok.ID); err != nil {
+		WHERE id = ? AND status = 'claimed' AND claimed_token = ? AND (? = '' OR claim_id = ?)`,
+		jobID, tok.ID, claimID, claimID)
+	if err != nil {
 		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, invalid("Your claim on review job #%d is no longer active.", jobID)
 	}
 	return s.ReviewJobByID(jobID)
 }
 
-// ReleaseReviewJobsForToken atomically returns all currently claimed jobs held by tokenID back
-// to open (e.g. when a worker hits a quota limit or exits unexpectedly), returning the count
-// of released jobs.
-func (s *Store) ReleaseReviewJobsForToken(tokenID int64) (int64, error) {
-	res, err := s.db.Exec(`UPDATE review_jobs
-		SET status = 'open', claimed_by = NULL, claimed_token = NULL,
-		    claimed_discord = '', claimed_model = '', claimed_at = 0, lease_expires = 0
-		WHERE status = 'claimed' AND claimed_token = ?`, tokenID)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	return n, nil
-}
-
 // SubmitReviewJob completes a claimed review job with the reviewer's report and summary, recording
-// the token's canonical ReviewerDiscord and ReviewerModel.
-func (s *Store) SubmitReviewJob(jobID int64, tok *APIToken, summary, report, reportedModel string) (*ReviewJob, error) {
+// the token's canonical ReviewerDiscord and ReviewerModel. Enforces claimID (when provided) and
+// verifies the PR head SHA has not been superseded since the job was opened.
+func (s *Store) SubmitReviewJob(jobID int64, claimID string, tok *APIToken, summary, report, reportedModel string) (*ReviewJob, error) {
 	if tok == nil || !tok.IsReviewer() {
 		return nil, invalid("Submitting review jobs requires a reviewer-scoped MCP token.")
 	}
@@ -442,7 +453,6 @@ func (s *Store) SubmitReviewJob(jobID int64, tok *APIToken, summary, report, rep
 	}
 	summary = strings.TrimSpace(summary)
 	if summary == "" {
-		// Derive a concise summary from the opening non-empty lines of the report.
 		var lines []string
 		for _, line := range strings.Split(report, "\n") {
 			if strings.TrimSpace(line) == "" && len(lines) == 0 {
@@ -483,6 +493,10 @@ func (s *Store) SubmitReviewJob(jobID int64, tok *APIToken, summary, report, rep
 		if j.ClaimedToken != tok.ID {
 			return nil, invalid("This review job is currently claimed by another reviewer.")
 		}
+		claimID = strings.TrimSpace(claimID)
+		if claimID != "" && j.ClaimID != "" && j.ClaimID != claimID {
+			return nil, invalid("Claim ID mismatch: your lease on review job #%d was superseded by a newer claim.", jobID)
+		}
 		if j.LeaseExpires.Unix() > 0 && j.LeaseExpires.Unix() <= ts {
 			_ = s.releaseExpiredReviewLeases(tx, ts)
 			_ = tx.Commit()
@@ -490,16 +504,33 @@ func (s *Store) SubmitReviewJob(jobID int64, tok *APIToken, summary, report, rep
 		}
 	}
 
+	// Guard against submitting an obsolete review after a newer commit was pushed to the PR.
+	if j.ItemKind == "pr" && j.ItemNumber > 0 && j.HeadSHA != "" {
+		var curSHA, curState string
+		if err := tx.QueryRow(`SELECT head_sha, state FROM items WHERE workspace_id = ? AND number = ?`, j.WorkspaceID, j.ItemNumber).Scan(&curSHA, &curState); err == nil {
+			if curState != "" && curState != "open" {
+				_, _ = tx.Exec(`UPDATE review_jobs SET status = 'cancelled', finished_at = ? WHERE id = ?`, ts, jobID)
+				_ = tx.Commit()
+				return nil, invalid("PR #%d is now %s; this review job has been cancelled.", j.ItemNumber, curState)
+			}
+			if curSHA != "" && !strings.EqualFold(curSHA, j.HeadSHA) {
+				_, _ = tx.Exec(`UPDATE review_jobs SET status = 'cancelled', finished_at = ? WHERE id = ?`, ts, jobID)
+				_ = tx.Commit()
+				return nil, invalid("PR #%d moved to a newer commit (%s); this review for %s has been cancelled.", j.ItemNumber, shortSHA(curSHA), shortSHA(j.HeadSHA))
+			}
+		}
+	}
+
 	res, err := tx.Exec(`UPDATE review_jobs
 		SET status = 'completed', submitted_by = ?, submitted_discord = ?, submitted_model = ?,
 		    summary = ?, report = ?, finished_at = ?
-		WHERE id = ? AND status = 'claimed' AND claimed_token = ?`,
-		tok.UserID, tok.ReviewerDiscord, tok.ReviewerModel, summary, report, ts, jobID, tok.ID)
+		WHERE id = ? AND status = 'claimed' AND claimed_token = ? AND (? = '' OR claim_id = ?)`,
+		tok.UserID, tok.ReviewerDiscord, tok.ReviewerModel, summary, report, ts, jobID, tok.ID, claimID, claimID)
 	if err != nil {
 		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, invalid("Could not complete review job (it may have timed out or been cancelled).")
+		return nil, invalid("Could not complete review job (it may have timed out, been cancelled, or been reclaimed).")
 	}
 	out, err := scanReviewJob(tx.QueryRow(reviewJobSelect+` WHERE j.id = ?`, jobID))
 	if err != nil {
@@ -509,6 +540,13 @@ func (s *Store) SubmitReviewJob(jobID int64, tok *APIToken, summary, report, rep
 		return nil, err
 	}
 	return out, nil
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
 }
 
 // TimeoutReviewJob transitions an open or claimed review job to timed_out if it has not completed.
@@ -521,6 +559,20 @@ func (s *Store) TimeoutReviewJob(jobID int64) error {
 // is stopped, superseded, or its PR closes.
 func (s *Store) CancelReviewJobsForRun(runID int64) error {
 	_, err := s.db.Exec(`UPDATE review_jobs SET status = 'cancelled', finished_at = ? WHERE run_id = ? AND status IN ('open','claimed')`, now(), runID)
+	return err
+}
+
+// CancelSupersededReviewJobs cancels open or claimed PR review jobs whose head_sha is older than
+// newHeadSHA so reviewers never waste effort or submit verdicts for obsolete commits.
+func (s *Store) CancelSupersededReviewJobs(workspaceID int64, itemNumber int, newHeadSHA string) error {
+	newHeadSHA = strings.TrimSpace(newHeadSHA)
+	if workspaceID <= 0 || itemNumber <= 0 || newHeadSHA == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE review_jobs SET status = 'cancelled', finished_at = ?
+		WHERE workspace_id = ? AND item_kind = 'pr' AND item_number = ?
+		  AND status IN ('open', 'claimed') AND head_sha != '' AND LOWER(head_sha) != LOWER(?)`,
+		now(), workspaceID, itemNumber, newHeadSHA)
 	return err
 }
 
@@ -569,6 +621,30 @@ func (s *Store) ReviewQueueCounts(workspaceIDs []int64) (ReviewQueueSummary, err
 		case "claimed":
 			out.Claimed = c
 		}
+	}
+	return out, rows.Err()
+}
+
+// ActiveClaimCountsByToken returns the number of active (unexpired) claimed review jobs per
+// reviewer API token ID, used to derive "Reviewing (N)" status without racy busy/ready flipping.
+func (s *Store) ActiveClaimCountsByToken() (map[int64]int, error) {
+	ts := now()
+	_ = s.releaseExpiredReviewLeases(s.db, ts)
+	rows, err := s.db.Query(`SELECT claimed_token, COUNT(*) FROM review_jobs
+		WHERE status = 'claimed' AND claimed_token IS NOT NULL AND expires_at > ?
+		GROUP BY claimed_token`, ts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]int{}
+	for rows.Next() {
+		var id int64
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			return nil, err
+		}
+		out[id] = n
 	}
 	return out, rows.Err()
 }
