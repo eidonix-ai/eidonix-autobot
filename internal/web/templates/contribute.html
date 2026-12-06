@@ -241,7 +241,7 @@
 
 cat &gt; ~/autobot-sandbox/.agents/autobot-gate.py &lt;&lt; 'EOF'
 #!/usr/bin/env python3
-import json, os, sys
+import json, os, re, sys
 
 ALLOWED = {
     "list_review_jobs", "claim_review_job", "heartbeat_review_job",
@@ -249,6 +249,8 @@ ALLOWED = {
     "read_review_file", "search_review_code", "list_review_files",
 }
 MCP_DIR = os.path.realpath(os.path.expanduser("~/.gemini/antigravity-cli/mcp/autobot"))
+BRAIN_DIR = os.path.realpath(os.path.expanduser("~/.gemini/antigravity-cli/brain"))
+CONV_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
 
 def out(decision, reason=None):
     obj = {"decision": decision}
@@ -257,9 +259,11 @@ def out(decision, reason=None):
     sys.exit(0)
 
 try:
-    tc = (json.load(sys.stdin).get("toolCall") or {})
+    data = json.load(sys.stdin)
+    tc = data.get("toolCall") or {}
     name = (tc.get("name") or "").strip()
     args = tc.get("args") or {}
+    conv_id = str(data.get("conversationId") or "").strip()
 except Exception:
     out("deny", "Invalid PreToolUse payload (fail-closed).")
 
@@ -276,6 +280,10 @@ if name in ("read_file", "view_file"):
         rp = os.path.realpath(os.path.expanduser(p))
         if rp == MCP_DIR or rp.startswith(MCP_DIR + os.sep):
             out("allow")
+        if conv_id and CONV_RE.match(conv_id):
+            steps_dir = os.path.realpath(os.path.join(BRAIN_DIR, conv_id, ".system_generated", "steps"))
+            if rp.startswith(steps_dir + os.sep) and os.path.basename(rp) == "output.txt":
+                out("allow")
 out("deny", f"Blocked by Autobot reviewer default-deny sandbox: {name}")
 EOF
 chmod 0755 ~/autobot-sandbox/.agents/autobot-gate.py
