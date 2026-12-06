@@ -352,4 +352,21 @@ func TestTriageRoleCollaboratorFallback(t *testing.T) {
 	if rule("flare-autobot") {
 		t.Fatal("bot itself must never be trusted")
 	}
+
+	// Verify canTriggerSuperReview also falls through cleanly to AllowContributor without failing
+	// the workspace poller when gh.Role() returns 403 on a Triage-role bot.
+	pw := &pollWS{s: e.ui, ws: ws, token: "tok-good"}
+	ev := workflow.EventSettings{AllowMaintainer: true, AllowContributor: true}
+	ok, err := pw.canTriggerSuperReview(t.Context(), ev, "alice", "bob", func(string) (string, error) {
+		return "CONTRIBUTOR", nil
+	})
+	if err != nil || !ok {
+		t.Fatalf("canTriggerSuperReview(CONTRIBUTOR) on Triage bot: ok=%v err=%v, want true, nil", ok, err)
+	}
+	ok2, err2 := pw.canTriggerSuperReview(t.Context(), ev, "alice", "stranger", func(string) (string, error) {
+		return "NONE", nil
+	})
+	if err2 != nil || ok2 {
+		t.Fatalf("canTriggerSuperReview(NONE) on Triage bot: ok=%v err=%v, want false, nil", ok2, err2)
+	}
 }

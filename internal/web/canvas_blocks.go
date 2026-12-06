@@ -44,24 +44,42 @@ func (s *Server) discordChannelsForWorkspace(ctx context.Context, ws *store.Work
 	return out
 }
 
+// graphHasLinkedMergeQueue reports whether g contains at least one MergeQueue node with an incoming link.
+func graphHasLinkedMergeQueue(g workflow.Graph) bool {
+	hasIncoming := map[string]bool{}
+	for _, l := range g.Links {
+		hasIncoming[l.To] = true
+	}
+	for _, n := range g.Nodes {
+		if n.Type == workflow.MergeQueue && hasIncoming[n.ID] {
+			return true
+		}
+	}
+	return false
+}
+
 // mergeQueueConfig returns the active Discord merge-queue channel, maintainer role ID, and non-bot
-// chat purge window (hours; 0 = disabled) for wsID. It reads the workspace's live PR canvas
+// chat purge window (hours; 0 = disabled) for wsID. It reads the workspace's PR canvas linked
 // MergeQueue block first (canvas-first), falling back to legacy Workspace Settings only when no
-// live MergeQueue block is configured.
+// linked MergeQueue block exists on the PR canvas.
 func (s *Server) mergeQueueConfig(wsID int64) (channelID, roleID string, purgeHours int, fromCanvas bool) {
-	if wf, err := s.st.Workflow(wsID, workflow.PR); err == nil && wf != nil && wf.Live && wf.Graph != "" {
+	if wf, err := s.st.Workflow(wsID, workflow.PR); err == nil && wf != nil && wf.Graph != "" {
 		var g workflow.Graph
 		if json.Unmarshal([]byte(wf.Graph), &g) == nil {
+			hasIncoming := map[string]bool{}
+			for _, l := range g.Links {
+				hasIncoming[l.To] = true
+			}
 			for _, n := range g.Nodes {
-				if n.Type != workflow.MergeQueue {
+				if n.Type != workflow.MergeQueue || !hasIncoming[n.ID] {
 					continue
 				}
 				mq, err := workflow.SettingsOf(n, workflow.DefaultMergeQueue())
 				if err != nil {
 					continue
 				}
-				if mq.Trial {
-					return "", mq.MaintainerRoleID, 0, true
+				if !wf.Live || mq.Trial {
+					return "", strings.TrimSpace(mq.MaintainerRoleID), 0, true
 				}
 				return strings.TrimSpace(mq.DiscordChannel), strings.TrimSpace(mq.MaintainerRoleID), mq.ChatPurgeHours, true
 			}
@@ -74,9 +92,22 @@ func (s *Server) mergeQueueConfig(wsID int64) (channelID, roleID string, purgeHo
 	return ch, role, 24, false
 }
 
+// firstCleanModel extracts a single model string from input.model even when a multi-source Junction
+// formatted it with "## Block Name\n\nmodel" sections.
+func firstCleanModel(raw string) string {
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "(did not run") {
+			continue
+		}
+		return line
+	}
+	return ""
+}
+
 // mergeQueueStep writes canonical merge_queue:* case values from explicit canvas bindings so
-// /merge-ready and Discord cards never rely on hardcoded upstream block names, and triggers
-// Discord merge-channel synchronization when not in trial/dry-run mode.
+// /merge-ready and Discord cards never rely on hardcoded upstream block names, and flags the run
+// so drive() runs a single post-FinishWorkflowRun Discord merge-channel synchronization.
 func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.Node, mq workflow.MergeQueueSettings, values map[string]string) stepOutcome {
 	if rs.stopped() {
 		return stepOutcome{err: rs.errStopped()}
@@ -87,14 +118,29 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 		}
 		return strings.TrimSpace(workflow.Render(tmpl, values))
 	}
-	fields := map[string]string{
-		"merge_queue:review_report":  render(mq.ReviewReport),
-		"merge_queue:review_summary": render(mq.ReviewSummary),
-		"merge_queue:value_prop":     render(mq.ValueProp),
-		"merge_queue:merge_risk":     render(mq.MergeRisk),
-		"merge_queue:author_context": render(mq.AuthorContext),
-		"merge_queue:test_report":    render(mq.TestReport),
-		"merge_queue:model":          strings.TrimSpace(values["input.model"]),
+	reviewReport := render(mq.ReviewReport)
+	reviewSummary := render(mq.ReviewSummary)
+	// Never let a raw full review report shadow the concise Post summary / Re-review summary
+	// (e.g. when Final review has ClosingNone so {input.summary} == {input.report}).
+	if reviewSummary != "" && reviewSummary == reviewReport {
+		reviewSummary = ""
+	}
+	// Overwrite every configured binding (clearing stale values from prior rounds if empty),
+	// while leaving unconfigured optional bindings untouched (except review_summary which clears
+	// any stale full-report override when unset or identical to reviewReport).
+	type binding struct {
+		key        string
+		configured bool
+		val        string
+	}
+	bindings := []binding{
+		{"merge_queue:review_report", strings.TrimSpace(mq.ReviewReport) != "", reviewReport},
+		{"merge_queue:review_summary", true, reviewSummary},
+		{"merge_queue:value_prop", strings.TrimSpace(mq.ValueProp) != "", render(mq.ValueProp)},
+		{"merge_queue:merge_risk", strings.TrimSpace(mq.MergeRisk) != "", render(mq.MergeRisk)},
+		{"merge_queue:author_context", strings.TrimSpace(mq.AuthorContext) != "", render(mq.AuthorContext)},
+		{"merge_queue:test_report", strings.TrimSpace(mq.TestReport) != "", render(mq.TestReport)},
+		{"merge_queue:model", true, firstCleanModel(values["input.model"])},
 	}
 	if rs.run.DryRun {
 		return stepOutcome{port: "out", output: "Merge Queue updated (dry run: not persisted)", note: "dry run: no Discord sync"}
@@ -106,11 +152,11 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 	if err != nil {
 		return stepOutcome{err: err}
 	}
-	for k, v := range fields {
-		if v == "" {
+	for _, b := range bindings {
+		if !b.configured {
 			continue
 		}
-		if err := s.st.SetCaseValue(c.UUID, k, v, n.ID); err != nil {
+		if err := s.st.SetCaseValue(c.UUID, b.key, b.val, n.ID); err != nil {
 			return stepOutcome{err: err}
 		}
 	}
@@ -118,12 +164,8 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 		return stepOutcome{port: "out", output: "Published to Merge Ready (trial: Discord skipped)", note: "trial mode: web Merge Ready updated, Discord skipped"}
 	}
 	if strings.TrimSpace(mq.DiscordChannel) != "" && !s.facts(ctx, rs.ws).private {
-		go func() {
-			sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			s.notifyMergeReady(sctx, rs)
-		}()
-		return stepOutcome{port: "out", output: "Published to Merge Ready + Discord channel " + mq.DiscordChannel, note: "web Merge Ready updated; Discord sync triggered"}
+		rs.syncMergeReady.Store(true)
+		return stepOutcome{port: "out", output: "Published to Merge Ready + Discord channel " + mq.DiscordChannel, note: "web Merge Ready updated; Discord sync queued on run completion"}
 	}
 	return stepOutcome{port: "out", output: "Published to Merge Ready", note: "web Merge Ready updated"}
 }
@@ -139,12 +181,23 @@ func (s *Server) discordDMStep(ctx context.Context, rs *runState, n workflow.Nod
 		return stepOutcome{err: errors.New("the DM message came out empty")}
 	}
 	if dm.Trial || rs.run.DryRun {
-		if err := s.writeEntry(rs, n, "**Would send Discord DM to @"+rs.it.author+":**\n\n"+text, true); err != nil {
-			return stepOutcome{err: err}
+		wroteCase := false
+		if rs.run.DryRun {
+			if err := s.writeEntry(rs, n, "**Would send Discord DM to @"+rs.it.author+":**\n\n"+text, true); err != nil {
+				return stepOutcome{err: err}
+			}
+			wroteCase = true
+		} else if _, cerr := s.runCase(rs); cerr == nil {
+			if err := s.writeEntry(rs, n, "**Would send Discord DM to @"+rs.it.author+":**\n\n"+text, true); err != nil {
+				return stepOutcome{err: err}
+			}
+			wroteCase = true
 		}
-		note := "trial run: written to case file, DM not sent"
+		note := "trial run: DM not sent"
 		if rs.run.DryRun {
 			note = "dry run: written to dry case file, DM not sent"
+		} else if wroteCase {
+			note = "trial run: written to case file, DM not sent"
 		}
 		return stepOutcome{port: "out", output: text, note: note}
 	}
@@ -176,12 +229,23 @@ func (s *Server) closePRStep(ctx context.Context, rs *runState, n workflow.Node,
 		if comment != "" {
 			preview += "\n\n" + comment
 		}
-		if err := s.writeEntry(rs, n, preview, true); err != nil {
-			return stepOutcome{err: err}
+		wroteCase := false
+		if rs.run.DryRun {
+			if err := s.writeEntry(rs, n, preview, true); err != nil {
+				return stepOutcome{err: err}
+			}
+			wroteCase = true
+		} else if _, cerr := s.runCase(rs); cerr == nil {
+			if err := s.writeEntry(rs, n, preview, true); err != nil {
+				return stepOutcome{err: err}
+			}
+			wroteCase = true
 		}
-		note := "trial run: written to case file, PR not closed"
+		note := "trial run: PR not closed"
 		if rs.run.DryRun {
 			note = "dry run: written to dry case file, PR not closed"
+		} else if wroteCase {
+			note = "trial run: written to case file, PR not closed"
 		}
 		return stepOutcome{port: "out", output: preview, note: note}
 	}
@@ -281,6 +345,11 @@ func (s *Server) scanCanvasPRConflicts(ctx context.Context, ws *store.Workspace)
 	optOut := strings.TrimSpace(s.optOut(ws))
 	watch := s.loadConflictWatch(ws.ID)
 	openSet := map[int]bool{}
+	for _, pr := range prs {
+		if pr.Number > 0 {
+			openSet[pr.Number] = true
+		}
+	}
 	dirty := false
 
 	// Track per-node sweep caps.
@@ -294,7 +363,6 @@ func (s *Server) scanCanvasPRConflicts(ctx context.Context, ws *store.Workspace)
 		if pr.Number <= 0 || pr.HeadSHA == "" {
 			continue
 		}
-		openSet[pr.Number] = true
 		switch pr.Mergeable {
 		case "MERGEABLE":
 			if _, had := watch[pr.Number]; had {
@@ -382,6 +450,17 @@ func (s *Server) scanCanvasPRConflicts(ctx context.Context, ws *store.Workspace)
 				if active, _ := s.st.ItemHasActiveRun(ws.ID, workflow.PR, pr.Number); active {
 					continue
 				}
+				// Respect comment-level opt-out tags (#autobot:ignore by author or maintainer) before firing.
+				if optOut != "" {
+					comments, cerr := s.gh.Comments(ctx, token, ws.Name, pr.Number)
+					if cerr != nil {
+						continue
+					}
+					checkItem := &item{kind: workflow.PR, number: pr.Number, body: pr.Body, author: pr.Author, comments: comments}
+					if s.optedOutBy(ctx, ws, g, n.ID, checkItem) != "" {
+						continue
+					}
+				}
 				if _, serr := s.startWorkflow(ctx, ws, workflow.PR, n.ID, pr.Number, false, nil); serr != nil {
 					log.Printf("pr_conflict start (%s #%d node %s): %v", ws.Name, pr.Number, n.ID, serr)
 					continue
@@ -396,11 +475,14 @@ func (s *Server) scanCanvasPRConflicts(ctx context.Context, ws *store.Workspace)
 			}
 		}
 	}
-	// Prune closed PRs from conflict watch map.
-	for num := range watch {
-		if !openSet[num] {
-			delete(watch, num)
-			dirty = true
+	// Prune closed PRs from conflict watch map only when the scan saw every open PR without timing out
+	// (OpenPRConflicts fetches up to 100 PRs; repos with >=100 open PRs keep existing timers intact).
+	if ctx.Err() == nil && len(prs) < 100 {
+		for num := range watch {
+			if !openSet[num] {
+				delete(watch, num)
+				dirty = true
+			}
 		}
 	}
 	if dirty {

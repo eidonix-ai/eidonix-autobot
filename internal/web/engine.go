@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/eidonix-ai/autobot/internal/agent"
@@ -285,8 +286,9 @@ type runState struct {
 	by      *store.User
 	// ctx is the run's: a person's stop cancels it (see stop.go), and every step's context derives from it.
 	// It is nil for a state built by hand in a test.
-	ctx       context.Context
-	loopCount map[string]int // jumps taken per Loop node id during this run
+	ctx            context.Context
+	loopCount      map[string]int // jumps taken per Loop node id during this run
+	syncMergeReady atomic.Bool    // set by MergeQueue step; flushed once after FinishWorkflowRun
 }
 
 // context is the run's context.
@@ -414,7 +416,7 @@ func (s *Server) startWorkflowGraph(ctx context.Context, ws *store.Workspace, ki
 		trigData = string(tb)
 	}
 	headSHA := ""
-	if kind == workflow.PR && it != nil && it.pr != nil && ev.Type != "pr_draft" && port != "code_not_changed" {
+	if kind == workflow.PR && it != nil && it.pr != nil && ev.Type != "pr_draft" && ev.Type != workflow.PRConflict && port != "code_not_changed" {
 		headSHA = it.pr.HeadSHA
 	}
 	r := store.WorkflowRun{WorkspaceID: ws.ID, Kind: kind, EventNode: eventNode, Item: number, HeadSHA: headSHA, TriggerData: trigData, DryRun: dry, Graph: string(graph),
@@ -795,8 +797,8 @@ func (s *Server) drive(rs *runState) {
 	if err := s.st.FinishWorkflowRun(rs.run.ID, status); err != nil {
 		log.Printf("workflow run %d: %v", rs.run.ID, err)
 	}
-	if status == "done" {
-		s.notifyMergeReady(rs.ctx, rs)
+	if status == "done" && (rs.syncMergeReady.Load() || (!graphHasLinkedMergeQueue(rs.g) && rs.run.Kind == workflow.PR && rs.run.HeadSHA != "")) {
+		s.notifyMergeReady(rs.context(), rs)
 	}
 }
 
@@ -937,7 +939,7 @@ func nodeOpensCase(n workflow.Node, kind string) bool {
 	case workflow.ApplyLabels:
 		al, err := workflow.SettingsOf(n, workflow.DefaultApplyLabels())
 		return err == nil && al.WritesToCase()
-	case workflow.Condition, workflow.Junction, workflow.ModelOverride:
+	case workflow.Condition, workflow.Junction, workflow.ModelOverride, workflow.DiscordDM, workflow.ClosePR:
 		return false
 	default:
 		return true
@@ -954,6 +956,10 @@ func (s *Server) keepTag(rs *runState, n workflow.Node, output string, parts map
 	}
 	for suffix, v := range parts {
 		rs.tags[name+suffix] = v
+	}
+	if rs.builtIn != nil {
+		rs.builtIn["case:tags"] = nonEmptyTagList(rs.tags)
+		rs.builtIn["run:has_value_prop"] = hasCompletedValueProp(rs.tags)
 	}
 	if rs.run.DryRun || rs.run.Kind == workflow.Discord { // dry runs and Discord mentions keep tags in memory
 		return

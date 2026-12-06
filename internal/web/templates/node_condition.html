@@ -29,7 +29,7 @@
     <div class="rule"><label class="check"><input type="checkbox" name="on_label"{{if .S.Label}} checked{{end}}> It has the label</label><input name="label" value="{{.S.Label}}" autocomplete="off"></div>
     {{end}}
     <div class="rule"><label class="check"><input type="checkbox" name="on_contains"{{if .S.Contains}} checked{{end}}> {{if eq .Kind "discord"}}Message contains{{else}}Title or description contains{{end}}</label><input name="contains" value="{{.S.Contains}}" autocomplete="off"></div>
-    <div class="rule"><label class="check"><input type="checkbox" name="on_tag_rules"{{if .S.EffectiveTagRules}} checked{{end}}> Tag rules <span class="info" tabindex="0" data-tip="One rule per line: 'tag is_set', 'tag is_empty', or 'tag <op> <value>' where <op> is contains, not_contains, equals, not_equals, or starts_with. You may reference any block's tag (including tags saved on the case from earlier runs), e.g. value_proposition.report is_set.">ⓘ</span></label>
+    <div class="rule"><label class="check"><input type="checkbox" name="on_tag_rules"{{if .S.HasTagRulesUI}} checked{{end}}> Tag rules <span class="info" tabindex="0" data-tip="One rule per line: 'tag is_set', 'tag is_empty', or 'tag <op> <value>' where <op> is contains, not_contains, equals, not_equals, or starts_with. You may reference any block's tag (including tags saved on the case from earlier runs), e.g. value_proposition.report is_set.">ⓘ</span></label>
       <textarea name="tag_rules" rows="3" class="code" spellcheck="false" placeholder="value_proposition.report is_set&#10;final_review.report is_set">{{.S.TagRulesText}}</textarea></div>
   </fieldset>
   <div class="row"><button>Save</button><button type="button" class="secondary" data-close>Cancel</button></div>

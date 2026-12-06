@@ -127,6 +127,12 @@
   </select>
   <button>Save the forum</button>
 </form>
+{{if .MergeFromCanvas}}
+<p class="hint spaced">
+  <strong>Action-only Merge Queue:</strong> managed by the <a href="{{.WS.Path}}/workflows/pr">Pull Request workflow canvas</a>
+  {{if .MergeCanvasChannelID}}→ <strong>{{if .MergeCanvasChannelName}}{{.MergeCanvasChannelName}}{{else}}{{.MergeCanvasChannelID}}{{end}}</strong>{{if .MergeCanvasPurgeHours}} (chat purge {{.MergeCanvasPurgeHours}}h){{end}}{{else}}(disabled or in trial mode on the canvas){{end}}.
+</p>
+{{else}}
 <form method="post" action="{{.WS.Path}}/settings/discord/merge-channel" class="stack spaced">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <label><span class="lbl">Action-only Merge Queue channel <span class="info" tabindex="0" data-tip="Posts color-coded action cards (Green: Ready to Merge, Yellow: Needs CI approval, Red: Needs Rebase) into a regular #text channel (recommended) or Forum channel, and deletes each card automatically once addressed.">ⓘ</span></span>
@@ -138,7 +144,8 @@
     <input name="merge_role" value="{{.MergeRoleID}}" placeholder="Optional numeric role ID" autocomplete="off" spellcheck="false" class="code"></label>
   <div><button class="secondary">Save merge-ready channel</button></div>
 </form>
-{{if .MergeChannelID}}
+{{end}}
+{{if .ActiveMergeChannelID}}
 <div class="row spaced">
   <form method="post" action="{{.WS.Path}}/settings/discord/merge-sync">
     <input type="hidden" name="csrf" value="{{.CSRF}}">

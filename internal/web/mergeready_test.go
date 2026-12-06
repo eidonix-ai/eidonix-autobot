@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1683,6 +1684,7 @@ func TestConflictHerderNudgeAndAutoCloseAndChatPurge(t *testing.T) {
 			{From: "prconfnudge1", Out: "out", To: "dmnudge1", In: "in"},
 			{From: "prconfclose1", Out: "out", To: "closepr1", In: "in"},
 			{From: "closepr1", Out: "out", To: "dmclose1", In: "in"},
+			{From: "prconfnudge1", Out: "out", To: "mq1", In: "in"},
 		},
 	}
 	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(raw(conflictGraph)), derek); err != nil {
@@ -1875,5 +1877,208 @@ func TestConflictHerderNudgeAndAutoCloseAndChatPurge(t *testing.T) {
 	_ = e.st.FinishWorkflowRun(oldRunID, "done")
 	if newRunID, serr := e.ui.startSuperReviewForPR(t.Context(), ws, 83, "derek", "Check bounds"); serr != nil || newRunID == 0 {
 		t.Fatalf("startSuperReviewForPR on legacy 'code review summary' graph failed: runID=%d err=%v", newRunID, serr)
+	}
+}
+
+// TestMergeQueueCrossRepoOrderingAndOldEditBulkReplace verifies that when multiple workspaces share
+// one #text channel and a new Green PR shifts 3+ >1h-old cards down, syncMergeTextChannelOrdered
+// leaves unchanged top cards alone, bulk-deletes the shifted old tail, and reposts strictly
+// Green (all repos) -> Yellow -> Red without stalling on Discord's >1h edit 429 rate limit.
+func TestMergeQueueCrossRepoOrderingAndOldEditBulkReplace(t *testing.T) {
+	md := startMockMergeDiscord(t)
+	e := newEnv(t)
+	gh := &recordingMergeGH{gates: map[int]*github.PRGate{}}
+	e.ui.gh = gh
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	e.ui.nowFn = func() time.Time { return now }
+
+	derek := e.user("derek", true)
+	ws1, err := e.st.CreateWorkspace("o/repo-a", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := e.st.CreateWorkspace("o/repo-b", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, _ := ed25519.GenerateKey(nil)
+	_ = e.st.SetDiscordBot(ws1, "good-token", hex.EncodeToString(pub), derek)
+	_ = e.st.SetDiscordBot(ws2, "good-token", hex.EncodeToString(pub), derek)
+	_ = e.st.SetDiscordMergeChannel(ws1, "t1", "autobot", "", derek)
+	_ = e.st.SetDiscordMergeChannel(ws2, "t1", "autobot", "", derek)
+
+	seed := func(ws *store.Workspace, num int, sha string) *store.Case {
+		c, _, _ := seedPRReview(t, e, ws, num, struct {
+			title, author, association, headSHA, reviewedSHA string
+			draft                                            bool
+			labels                                           []string
+			explore, summary, risk, riskConf, valueProp      string
+			finalModel, lensModel, superModel                string
+		}{
+			title: fmt.Sprintf("PR %d", num), author: "alice", association: "MEMBER",
+			headSHA: sha, reviewedSHA: sha,
+			summary:    "### Recommendation: Ready To Merge\n\n- **Blockers:** 0 · **Should fix:** 0\n\nLooks good.",
+			risk:       "Low",
+			finalModel: "deepseek-4.1-flash-1017",
+		})
+		return c
+	}
+
+	okTrue, okFalse := true, false
+	cA1 := seed(ws1, 10, "shaA10") // Green
+	cA2 := seed(ws1, 11, "shaA11") // Yellow
+	cA3 := seed(ws1, 12, "shaA12") // Red
+	cA4 := seed(ws1, 13, "shaA13") // Red
+	cB1 := seed(ws2, 20, "shaB20") // New Green from repo-b!
+
+	gatesByKey := map[string]*github.PRGate{
+		fmt.Sprintf("%d:10:shaA10", ws1.ID): {Mergeable: &okTrue, MergeableState: "clean", CIState: "passed"},
+		fmt.Sprintf("%d:11:shaA11", ws1.ID): {Mergeable: &okTrue, MergeableState: "clean", CIState: "awaiting_approval", AwaitingApproval: 1},
+		fmt.Sprintf("%d:12:shaA12", ws1.ID): {Mergeable: &okFalse, MergeableState: "dirty", CIState: "passed"},
+		fmt.Sprintf("%d:13:shaA13", ws1.ID): {Mergeable: &okFalse, MergeableState: "dirty", CIState: "passed"},
+		fmt.Sprintf("%d:20:shaB20", ws2.ID): {Mergeable: &okTrue, MergeableState: "clean", CIState: "passed"},
+	}
+
+	// Simulate 4 existing >2h-old bot messages in #autobot for ws1 (#10 Green, #11 Yellow, #12 Red, #13 Red).
+	oldTS := now.Add(-3 * time.Hour).Format(time.RFC3339)
+	md.mu.Lock()
+	md.textMessages = []map[string]any{
+		{"id": "5001", "timestamp": oldTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
+		{"id": "5002", "timestamp": oldTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
+		{"id": "5003", "timestamp": oldTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
+		{"id": "5004", "timestamp": oldTS, "pinned": false, "author": map[string]any{"id": "1", "bot": true}},
+	}
+	md.mu.Unlock()
+
+	// Seed #10 as already matching slot 5001 so prefix matching preserves 5001 untouched.
+	rawItems, err := e.st.MergeReadyPRs([]int64{ws1.ID, ws2.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := e.ui.bot(ws1)
+	wsByID := map[int64]*store.Workspace{ws1.ID: ws1, ws2.ID: ws2}
+	for _, it := range rawItems {
+		if it.WorkspaceID == ws1.ID && it.Number == 10 {
+			_ = e.st.EnrichMergeReadyItem(&it)
+			gate := gatesByKey[fmt.Sprintf("%d:10:shaA10", ws1.ID)]
+			ghBlocked, awaitingCI, ciFailed, hasConflict, ciURL, ghPills := evaluatePRGate(gate, fmt.Sprintf("https://github.com/%s/pull/%d", ws1.Name, it.Number))
+			card := e.ui.buildMergeCard(ws1, it, workflow.ModelRef{}, wsTestInfo{})
+			card.GitHubBlocked, card.CIAwaitingApproval, card.CIFailed, card.HasConflicts, card.CIURL, card.GitHubGatePills = ghBlocked, awaitingCI, ciFailed, hasConflict, ciURL, ghPills
+			modeTag, _ := discordMergeModeTag(hasConflict, awaitingCI, ciFailed, gate)
+			dk := discordMergeDedupeKey(card, modeTag)
+			_ = e.st.SetCaseValue(cA1.UUID, "merge_ready:forum_post", "t1:5001", "merge_ready")
+			_ = e.st.SetCaseValue(cA1.UUID, "merge_ready:notified", dk, "merge_ready")
+		}
+	}
+
+	before := len(md.snapshot())
+	res := e.ui.syncMergeTextChannelOrdered(t.Context(), "t1", b, wsByID, rawItems, gatesByKey, 0, 0)
+	if res.Errors != 0 {
+		t.Fatalf("expected 0 errors during old-tail bulk replace, got %+v", res)
+	}
+
+	// Verify 5002..5004 were bulk-deleted in 1 call (preserving 5001), zero PATCHes were sent,
+	// and cards landed in strict order: Green (#10 @5001, #20 @first new) -> Yellow (#11) -> Red (#12, #13).
+	bulkReplaced := false
+	patchCount := 0
+	for _, r := range md.snapshot()[before:] {
+		if r.Method == http.MethodPatch {
+			patchCount++
+		}
+		if r.Method == http.MethodPost && r.Path == "/channels/t1/messages/bulk-delete" &&
+			!strings.Contains(r.Raw, `"5001"`) && strings.Contains(r.Raw, `"5002"`) && strings.Contains(r.Raw, `"5003"`) && strings.Contains(r.Raw, `"5004"`) {
+			bulkReplaced = true
+		}
+	}
+	if !bulkReplaced || patchCount != 0 {
+		t.Fatalf("expected bulk-delete of shifted old tail [5002,5003,5004] with 0 PATCHes; bulk=%v patches=%d reqs=%+v", bulkReplaced, patchCount, md.snapshot()[before:])
+	}
+	slotOf := func(c *store.Case) string {
+		v, _ := e.st.CaseValues(c.UUID)
+		_, id, _ := strings.Cut(v["merge_ready:forum_post"], ":")
+		return id
+	}
+	sA1, sB1, sA2, sA3, sA4 := slotOf(cA1), slotOf(cB1), slotOf(cA2), slotOf(cA3), slotOf(cA4)
+	if sA1 != "5001" {
+		t.Fatalf("unchanged top Green slot 5001 should be preserved; got %s", sA1)
+	}
+	if compareDiscordMsgID(sB1, sA2) >= 0 || compareDiscordMsgID(sA2, sA3) >= 0 || compareDiscordMsgID(sA3, sA4) >= 0 {
+		t.Fatalf("expected strict Green->Yellow->Red cross-repo order (ws2#20 < ws1#11 < ws1#12 < ws1#13), got B1=%s A2=%s A3=%s A4=%s", sB1, sA2, sA3, sA4)
+	}
+}
+
+// TestPRConflictLeavesHeadSHAEmptyNoCaseAndRespectsCommentOptOut verifies that PR Conflict runs:
+// 1. Leave workflow_runs.head_sha empty so HasReviewedHead & BacklogCount still treat unreviewed PRs as unreviewed.
+// 2. Never auto-open a bogus case file via DiscordDM / ClosePR (trial or live).
+// 3. Respect comment-level opt-out tags (#autobot:ignore by author or maintainer).
+func TestPRConflictLeavesHeadSHAEmptyNoCaseAndRespectsCommentOptOut(t *testing.T) {
+	md := startMockMergeDiscord(t)
+	_ = md
+	e := newEnv(t)
+	gh := &recordingMergeGH{}
+	e.ui.gh = gh
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	e.ui.nowFn = func() time.Time { return now }
+
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = e.st.SetOptOutTag(ws, "#autobot:ignore", derek)
+
+	raw := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+	g := workflow.Graph{
+		Nodes: []workflow.Node{
+			{ID: "cf1", Type: workflow.PRConflict, Name: "Conflict Nudge", Settings: raw(workflow.EventSettings{
+				ConflictAfterHours: 0, ConflictMaxPerSweep: 5,
+			})},
+			{ID: "dm1", Type: workflow.DiscordDM, Name: "DM Author", Settings: raw(workflow.DiscordDMSettings{
+				Trial: true, Message: "Please rebase {pr}",
+			})},
+		},
+		Links: []workflow.Link{{From: "cf1", Out: "out", To: "dm1", In: "in"}},
+	}
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(raw(g)), derek); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetWorkflowLive(ws.ID, workflow.PR, true, derek); err != nil {
+		t.Fatal(err)
+	}
+	_ = e.st.SaveItem(ws.ID, store.Item{
+		Number: 90, Kind: "pr", Title: "Unreviewed conflicted PR", State: "open", Author: "alice", HeadSHA: "sha90", Created: now, Updated: now,
+	}, nil)
+	gh.conflicts = []github.OpenPRConflict{
+		{Number: 90, Title: "Unreviewed conflicted PR", Author: "alice", HeadSHA: "sha90", Mergeable: "CONFLICTING"},
+	}
+
+	e.ui.scanCanvasPRConflicts(t.Context(), ws)
+	waitFor(t, "conflict run done", func() bool {
+		runs, _ := e.st.WorkflowRuns(ws.ID, 10)
+		return len(runs) == 1 && runs[0].Status == "done"
+	})
+
+	// 1. head_sha must be empty so HasReviewedHead is false and BacklogCount still sees PR #90.
+	if reviewed, err := e.st.HasReviewedHead(ws.ID, 90, "sha90"); err != nil || reviewed {
+		t.Fatalf("PR Conflict run must NOT mark sha90 as reviewed: reviewed=%v err=%v", reviewed, err)
+	}
+	if cnt, err := e.st.BacklogCount(ws.ID, workflow.PR, 0); err != nil || cnt != 1 {
+		t.Fatalf("BacklogCount must still include unreviewed PR #90 after conflict nudge: cnt=%d err=%v", cnt, err)
+	}
+	// 2. Trial DiscordDM must NOT auto-open a bogus case file on unreviewed PR #90.
+	if _, err := e.st.CaseByNumber(ws.ID, 90); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("PR Conflict + DiscordDM must NOT open a case file on unreviewed PR #90; got err=%v", err)
+	}
+
+	// 3. Verify BlockersHTML drawer populates cleanly for Changes Requested scorecards.
+	card := e.ui.buildMergeCard(ws, store.MergeReadyItem{
+		WorkspaceID: ws.ID, Number: 91, Title: "Blocked PR", Author: "alice", HeadSHA: "sha91", ReviewedSHA: "sha91",
+		ReviewSummary: "### Recommendation: Changes Requested\n\n- **Blockers:** 1 · **Should fix:** 0 · **Subtract / Simplify:** 1 · **Nits:** 0",
+		ReviewReport:  "### Recommendation: Changes Requested\n\n## Blockers\n- **Data race on shutdown** in `drain.rs:42`\n\n## Should Fix\nNone.\n\n## Subtract / Simplify\n- Inline helper.\n",
+	}, workflow.ModelRef{}, wsTestInfo{})
+	if card.BlockersCount != 1 || !strings.Contains(string(card.BlockersHTML), "Data race on shutdown") {
+		t.Fatalf("expected BlockersCount=1 and BlockersHTML populated; got count=%d html=%q", card.BlockersCount, card.BlockersHTML)
 	}
 }

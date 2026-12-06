@@ -36,6 +36,7 @@ type ConditionSettings struct {
 	Tag       string    `json:"tag,omitempty"`        // legacy single output tag ...
 	TagHas    string    `json:"tag_has,omitempty"`    // ... contains this (any case)
 	TagRules  []TagRule `json:"tag_rules,omitempty"`  // structured tag rules (takes precedence over legacy Tag/TagHas)
+	RawRules  string    `json:"-"`                    // preserves raw textarea input on form parse error
 
 	OutputTo string `json:"output_to,omitempty"` // what each rule found, as a tag
 }
@@ -54,8 +55,16 @@ func (s ConditionSettings) EffectiveTagRules() []TagRule {
 	return nil
 }
 
+// HasTagRulesUI reports whether the Tag rules checkbox should be checked in the modal form.
+func (s ConditionSettings) HasTagRulesUI() bool {
+	return len(s.EffectiveTagRules()) > 0 || strings.TrimSpace(s.RawRules) != ""
+}
+
 // TagRulesText formats EffectiveTagRules() as one rule per line for the canvas form textarea.
 func (s ConditionSettings) TagRulesText() string {
+	if s.RawRules != "" {
+		return s.RawRules
+	}
 	rules := s.EffectiveTagRules()
 	if len(rules) == 0 {
 		return ""
@@ -186,8 +195,10 @@ func ConditionFromForm(get func(string) string) (ConditionSettings, error) {
 		s.Contains = strings.TrimSpace(get("contains"))
 	}
 	if on("tag_rules") {
-		rules, err := ParseTagRules(get("tag_rules"))
+		raw := get("tag_rules")
+		rules, err := ParseTagRules(raw)
 		if err != nil {
+			s.RawRules = raw
 			return s, err
 		}
 		s.TagRules = rules
@@ -260,7 +271,7 @@ func (s ConditionSettings) Holds(f ItemFacts) (bool, []string) {
 		rule(strings.Contains(strings.ToLower(f.Title+"\n"+f.Body), strings.ToLower(s.Contains)), "its title or description contains “"+s.Contains+"”")
 	}
 	for _, r := range s.EffectiveTagRules() {
-		raw := f.Tags[r.Tag]
+		raw := Value(f.Tags, r.Tag)
 		trimmed := strings.TrimSpace(raw)
 		op := r.Op
 		if op == "" {

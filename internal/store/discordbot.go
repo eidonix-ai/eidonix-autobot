@@ -329,10 +329,23 @@ func (s *Store) MigrateLegacyDiscordBots() (int, error) {
 		return 0, err
 	}
 	var owner *User
-	for i := range users {
-		if users[i].IsAdmin && !users[i].Disabled {
-			owner = &users[i]
-			break
+	// Prefer the owner of existing active providers (typically the member managing shared resources)
+	// before falling back to the first active admin.
+	var provOwnerID int64
+	if s.ro().QueryRow(`SELECT p.owner_id FROM providers p JOIN users u ON u.id = p.owner_id WHERE u.disabled = 0 GROUP BY p.owner_id ORDER BY COUNT(*) DESC, p.owner_id ASC LIMIT 1`).Scan(&provOwnerID) == nil && provOwnerID != 0 {
+		for i := range users {
+			if users[i].ID == provOwnerID && !users[i].Disabled {
+				owner = &users[i]
+				break
+			}
+		}
+	}
+	if owner == nil {
+		for i := range users {
+			if users[i].IsAdmin && !users[i].Disabled {
+				owner = &users[i]
+				break
+			}
 		}
 	}
 	if owner == nil && len(users) > 0 {

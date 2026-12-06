@@ -217,7 +217,7 @@ func (s *Server) pollWorkspace(ctx context.Context, ws *store.Workspace, wfs []s
 		pw.graphs[w.Kind] = g
 		for _, n := range g.Nodes {
 			t, _ := workflow.TypeOf(n.Type)
-			if !t.Event || workflow.IsBacklogEvent(n.Type) {
+			if !t.Event || workflow.IsBacklogEvent(n.Type) || n.Type == workflow.PRConflict {
 				continue
 			}
 			pw.nodes[w.Kind] = append(pw.nodes[w.Kind], n)
@@ -1200,9 +1200,10 @@ func (pw *pollWS) canTriggerSuperReview(ctx context.Context, ev workflow.EventSe
 		}
 		role, rerr := pw.role(ctx, commenter)
 		if rerr != nil {
-			return false, rerr
-		}
-		if writes(role) {
+			if !isCollaboratorPermDenied(rerr) {
+				return false, rerr
+			}
+		} else if writes(role) {
 			return true, nil
 		}
 	}

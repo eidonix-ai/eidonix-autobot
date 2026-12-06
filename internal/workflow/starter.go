@@ -601,7 +601,6 @@ Head commit: {pr:head_sha}
 			})},
 			{ID: "prmergeq0001", Type: MergeQueue, Name: "Merge Queue", X: 3640, Y: -280, Settings: mustRaw(MergeQueueSettings{
 				ReviewReport:   "{input.report}",
-				ReviewSummary:  "{input.summary}",
 				ValueProp:      "{value_proposition.report}",
 				MergeRisk:      "{merge_risk}",
 				AuthorContext:  "{explore.summary}",

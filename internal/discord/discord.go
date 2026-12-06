@@ -49,6 +49,13 @@ type Error struct {
 
 func (e *Error) Error() string { return fmt.Sprintf("Discord answered %d: %s", e.Status, e.Message) }
 
+// IsOldEditRateLimit reports whether Discord rejected a PATCH because too many messages older than
+// 1 hour were edited in this channel. Retrying the same PATCH will keep failing for a long window,
+// whereas deleting and reposting affected tail messages succeeds immediately without rate-limit drag.
+func (e *Error) IsOldEditRateLimit() bool {
+	return e != nil && e.Status == http.StatusTooManyRequests && strings.Contains(strings.ToLower(e.Message), "older than 1 hour")
+}
+
 // call sends a request as the bot and decodes the answer into out. A rate limit is waited out,
 // twice at most.
 func (b Bot) call(ctx context.Context, method, path string, body any, out any) error {
@@ -79,6 +86,11 @@ func (b Bot) call(ctx context.Context, method, path string, body any, out any) e
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
 		if resp.StatusCode == http.StatusTooManyRequests && try < 2 {
+			var e struct{ Message string }
+			_ = json.Unmarshal(data, &e)
+			if strings.Contains(strings.ToLower(e.Message), "older than 1 hour") {
+				return &Error{resp.StatusCode, e.Message}
+			}
 			wait, _ := strconv.ParseFloat(resp.Header.Get("Retry-After"), 64)
 			select {
 			case <-ctx.Done():

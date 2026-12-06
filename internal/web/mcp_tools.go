@@ -1455,6 +1455,23 @@ func applyMCPEditOp(g *workflow.Graph, kind string, op mcpEditOp) error {
 			if err != nil {
 				return err
 			}
+			// When a Condition node explicitly updates tag_rules, clear legacy tag/tag_has so
+			// setting tag_rules to [] does not silently resurrect stale legacy single-tag rules.
+			if g.Nodes[idx].Type == workflow.Condition {
+				var patchObj map[string]json.RawMessage
+				if json.Unmarshal(op.Settings, &patchObj) == nil {
+					if _, hasRules := patchObj["tag_rules"]; hasRules {
+						var full map[string]any
+						if json.Unmarshal(merged, &full) == nil {
+							delete(full, "tag")
+							delete(full, "tag_has")
+							if cleaned, cerr := json.Marshal(full); cerr == nil {
+								merged = cleaned
+							}
+						}
+					}
+				}
+			}
 			g.Nodes[idx].Settings = merged
 		}
 		return nil
@@ -1666,15 +1683,17 @@ func checkTrialNotWeakened(before, after workflow.Graph, kind string) error {
 		return false, false
 	}
 	wasTrial := map[string]bool{}
-	existed := map[string]bool{}
+	wasGuarded := map[string]bool{}
+	beforeType := map[string]string{}
 	for _, n := range before.Nodes {
-		existed[n.ID] = true
+		beforeType[n.ID] = n.Type
 		if t, ok := trialOf(n); ok {
+			wasGuarded[n.ID] = true
 			wasTrial[n.ID] = t
 		}
 	}
 	for _, n := range after.Nodes {
-		if t, ok := trialOf(n); ok && !t && (!existed[n.ID] || wasTrial[n.ID]) {
+		if t, ok := trialOf(n); ok && !t && (!wasGuarded[n.ID] || beforeType[n.ID] != n.Type || wasTrial[n.ID]) {
 			typLabel := n.Type
 			if nt, ok := workflow.TypeOf(n.Type); ok {
 				typLabel = nt.Label
@@ -1916,8 +1935,43 @@ func (s *Server) execSingleStepTest(ctx context.Context, ws *store.Workspace, ki
 		cur := workflow.ParseLabelList(values["pr:labels"] + "," + values["issue:labels"])
 		toAdd, toRemove := workflow.ComputeLabelDiff(cur, add, rem, workflow.ParseLabelList(st.ReplacePrefixes))
 		return map[string]any{"type": "apply_labels_preview", "item": item, "trial": st.Trial, "add": toAdd, "remove": toRemove}, nil
+	case workflow.MergeQueueSettings:
+		return map[string]any{
+			"type":            "merge_queue_preview",
+			"item":            item,
+			"trial":           st.Trial,
+			"discord_channel": st.DiscordChannel,
+			"review_report":   workflow.Render(st.ReviewReport, values),
+			"review_summary":  workflow.Render(st.ReviewSummary, values),
+			"value_prop":      workflow.Render(st.ValueProp, values),
+			"merge_risk":      workflow.Render(st.MergeRisk, values),
+			"author_context":  workflow.Render(st.AuthorContext, values),
+			"test_report":     workflow.Render(st.TestReport, values),
+		}, nil
+	case workflow.ClosePRSettings:
+		return map[string]any{
+			"type":    "close_pr_preview",
+			"item":    item,
+			"trial":   st.Trial,
+			"comment": workflow.Render(st.Comment, values),
+		}, nil
+	case workflow.DiscordDMSettings:
+		return map[string]any{
+			"type":     "discord_dm_preview",
+			"item":     item,
+			"trial":    st.Trial,
+			"rendered": workflow.Render(st.Message, values),
+		}, nil
+	case workflow.OpenPRSettings:
+		return map[string]any{
+			"type":  "open_pr_preview",
+			"item":  item,
+			"trial": st.Trial,
+			"title": workflow.Render(st.Title, values),
+			"body":  workflow.Render(st.Body, values),
+		}, nil
 	default:
-		return nil, fmt.Errorf("test_step supports decision, classify, post, case_entry, and apply_labels blocks; use start_dry_run to test Agent or full workflows")
+		return nil, fmt.Errorf("test_step supports decision, classify, post, case_entry, apply_labels, merge_queue, close_pr, discord_dm, and open_pr blocks; use start_dry_run to test Agent or full workflows")
 	}
 }
 

@@ -374,6 +374,26 @@ func (s *Server) runState(ctx context.Context, id int64) (*runState, error) {
 		}
 		restoreRunPatch(rs)
 	}
+	// Hydrate in-memory output tags from already-completed steps of this run so NoCaseEntry:true
+	// chains (e.g. PR Draft -> Classify Draft -> Apply Draft Labels) survive transient retries and restarts.
+	if steps, serr := s.st.WorkflowSteps(run.ID); serr == nil {
+		outNames := g.OutputNames(run.Kind)
+		for _, n := range g.Nodes {
+			st, ok := steps[n.ID]
+			if !ok || st.Status != "done" {
+				continue
+			}
+			tag := outNames[n.ID]
+			if tag == "" {
+				continue
+			}
+			for suffix, v := range s.stepParts(rs, source{node: n, step: st}) {
+				if v != "" {
+					rs.tags[tag+suffix] = v
+				}
+			}
+		}
+	}
 	if c, err := s.st.Charter(ws.ID, 0); err == nil {
 		rs.builtIn["charter"] = c.Body
 	}

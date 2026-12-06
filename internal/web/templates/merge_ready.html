@@ -312,8 +312,14 @@
               {{if gt .SimplifyCount 0}}<span class="sc-stat">Simplify: {{.SimplifyCount}}</span>{{end}}
               <span class="sc-stat">Nits: {{.NitsCount}}</span>
             </div>
-            {{if or .ShouldFixHTML .SimplifyHTML .NitsHTML}}
+            {{if or .BlockersHTML .ShouldFixHTML .SimplifyHTML .NitsHTML}}
             <div class="sc-drawer-stack">
+              {{if .BlockersHTML}}
+              <details class="sc-drawer-row">
+                <summary>Blockers ({{.BlockersCount}})</summary>
+                <div class="sc-drawer-body markdown">{{.BlockersHTML}}</div>
+              </details>
+              {{end}}
               {{if .ShouldFixHTML}}
               <details class="sc-drawer-row">
                 <summary>Should-fix ({{.ShouldFixCount}})</summary>

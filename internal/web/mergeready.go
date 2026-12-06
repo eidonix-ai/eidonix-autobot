@@ -560,7 +560,7 @@ func (s *Server) WarmMergeGates(ctx context.Context) {
 		if len(ready) > 0 {
 			gatesByKey = s.fetchPRGates(wctx, wsByID, ready, 35*time.Second)
 		}
-		dctx, dcancel := context.WithTimeout(ctx, 30*time.Second)
+		dctx, dcancel := context.WithTimeout(ctx, 60*time.Second)
 		defer dcancel()
 		s.reconcileMergeQueueDiscord(dctx, wsByID, rawItems, gatesByKey)
 		hctx, hcancel := context.WithTimeout(ctx, 45*time.Second)
@@ -650,6 +650,7 @@ type mergeCard struct {
 	TestHTML            template.HTML
 	Findings            []findingStat
 	BlockersCount       int
+	BlockersHTML        template.HTML
 	ShouldFixCount      int
 	ShouldFixHTML       template.HTML
 	SimplifyCount       int
@@ -1507,6 +1508,7 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 			nitsCnt = f.Count
 		}
 	}
+	blockersMD := extractSectionMD(it.ReviewReport, "Blockers", "Blocking", "Must Fix", "Must-Fix")
 	shouldFixMD := extractSectionMD(it.ReviewReport, "Should Fix", "Should-Fix")
 	simplifyMD := extractSectionMD(it.ReviewReport, "Subtract / Simplify", "Subtract/Simplify", "Simplification")
 	nitsMD := extractSectionMD(it.ReviewReport, "Nits", "Minor / Nits")
@@ -1619,6 +1621,7 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		TestHTML:            s.renderMarkdownSafe(testMD),
 		Findings:            findings,
 		BlockersCount:       blockersCnt,
+		BlockersHTML:        s.renderMarkdownSafe(blockersMD),
 		ShouldFixCount:      shouldFixCnt,
 		ShouldFixHTML:       s.renderMarkdownSafe(shouldFixMD),
 		SimplifyCount:       simplifyCnt,
@@ -3139,12 +3142,90 @@ func (s *Server) syncMergeTextChannelOrderedLocked(ctx context.Context, channelI
 	}
 	slices.SortFunc(slots, func(a, b slotInfo) int { return compareDiscordMsgID(a.id, b.id) })
 
+	now := s.clockNow()
+	bulkCutoff := now.Add(-13 * 24 * time.Hour)
+	deleteSlots := func(toDelete []slotInfo) (deleted int, allDeleted bool) {
+		if len(toDelete) == 0 {
+			return 0, true
+		}
+		var bulkIDs, singleIDs []string
+		for _, sl := range toDelete {
+			if !sl.timestamp.IsZero() && sl.timestamp.After(bulkCutoff) {
+				bulkIDs = append(bulkIDs, sl.id)
+			} else {
+				singleIDs = append(singleIDs, sl.id)
+			}
+		}
+		for len(bulkIDs) >= 2 {
+			chunk := bulkIDs
+			if len(chunk) > 100 {
+				chunk = bulkIDs[:100]
+			}
+			bulkIDs = bulkIDs[len(chunk):]
+			if err := b.BulkDelete(ctx, channelID, chunk); err == nil {
+				deleted += len(chunk)
+			} else {
+				singleIDs = append(chunk, singleIDs...)
+			}
+		}
+		if len(bulkIDs) == 1 {
+			singleIDs = append(bulkIDs, singleIDs...)
+		}
+		for _, id := range singleIDs {
+			err := b.Delete(ctx, channelID, id)
+			if err == nil {
+				deleted++
+				continue
+			}
+			var de *discord.Error
+			if errors.As(err, &de) && de.Status == http.StatusNotFound {
+				deleted++
+			}
+		}
+		return deleted, deleted == len(toDelete)
+	}
+
+	// Find the matching prefix that already sits in the exact desired slot & content so we leave
+	// unchanged top cards completely untouched.
+	prefixEnd := 0
+	for prefixEnd < len(slots) && prefixEnd < len(desired) {
+		d := desired[prefixEnd]
+		if d.hasActivePost && d.savedCh == channelID && d.savedMsg == slots[prefixEnd].id && d.prevNotified == d.dedupeKey {
+			prefixEnd++
+			continue
+		}
+		break
+	}
+
+	// Discord strictly rate-limits PATCH edits on messages older than 1 hour (429 after ~3 edits).
+	// When inserting/reordering cards shifts 3+ old (>55m) slots down, bulk-deleting the shifted
+	// tail and reposting desired[prefixEnd:] in exact Green -> Yellow -> Red order completes in
+	// ~1s with zero pings instead of stalling out-of-order across multiple 2-minute ticks.
+	oldEditCutoff := now.Add(-55 * time.Minute)
+	oldEditsNeeded := 0
+	for i := prefixEnd; i < len(slots) && i < len(desired); i++ {
+		d := desired[i]
+		if d.hasActivePost && d.savedCh == channelID && d.savedMsg == slots[i].id && d.prevNotified == d.dedupeKey {
+			continue
+		}
+		if !slots[i].timestamp.IsZero() && slots[i].timestamp.Before(oldEditCutoff) {
+			oldEditsNeeded++
+		}
+	}
+	if oldEditsNeeded >= 3 {
+		if removed, ok := deleteSlots(slots[prefixEnd:]); ok {
+			log.Printf("replaced %d shifted >1h-old card(s) in Discord merge channel %s to preserve Green->Yellow->Red order", removed, channelID)
+			slots = slots[:prefixEnd]
+		}
+	}
+
 	slotIdx := 0
 	for _, d := range desired {
 		placed := false
 		editFailedTransient := false
 		for slotIdx < len(slots) {
-			targetMsg := slots[slotIdx].id
+			targetIdx := slotIdx
+			targetMsg := slots[targetIdx].id
 			slotIdx++
 			if d.hasActivePost && d.savedCh == channelID && d.savedMsg == targetMsg && d.prevNotified == d.dedupeKey {
 				placed = true
@@ -3164,6 +3245,16 @@ func (s *Server) syncMergeTextChannelOrderedLocked(ctx context.Context, channelI
 			if errors.As(err, &de) && de.Status == http.StatusNotFound {
 				// Message was deleted externally in Discord; skip this dead slot and try the next one.
 				continue
+			}
+			if errors.As(err, &de) && de.IsOldEditRateLimit() {
+				// Discord rejected editing this >1h-old slot: bulk-delete the remaining tail from
+				// targetIdx onward so this card and everything after it repost in exact order.
+				if removed, ok := deleteSlots(slots[targetIdx:]); ok {
+					log.Printf("merge-ready discord >1h edit limit hit on %s #%d msg %s; replacing %d tail slot(s) cleanly", d.ws.Name, d.it.Number, targetMsg, removed)
+					slots = slots[:targetIdx]
+					slotIdx = targetIdx
+					break
+				}
 			}
 			// Transient error (e.g. 429/5xx): never abandon targetMsg to Send a duplicate; retry next tick.
 			res.Errors++
@@ -3188,31 +3279,7 @@ func (s *Server) syncMergeTextChannelOrderedLocked(ctx context.Context, channelI
 
 	// Delete any leftover extra/orphan bot messages beyond len(desired) so duplicates never linger.
 	if slotIdx < len(slots) {
-		now := s.clockNow()
-		bulkCutoff := now.Add(-13 * 24 * time.Hour)
-		var bulkIDs, singleIDs []string
-		for _, sl := range slots[slotIdx:] {
-			if !sl.timestamp.IsZero() && sl.timestamp.After(bulkCutoff) {
-				bulkIDs = append(bulkIDs, sl.id)
-			} else {
-				singleIDs = append(singleIDs, sl.id)
-			}
-		}
-		removedOrphans := 0
-		if len(bulkIDs) >= 2 {
-			if err := b.BulkDelete(ctx, channelID, bulkIDs); err == nil {
-				removedOrphans += len(bulkIDs)
-			} else {
-				singleIDs = append(bulkIDs, singleIDs...)
-			}
-		} else {
-			singleIDs = append(bulkIDs, singleIDs...)
-		}
-		for _, id := range singleIDs {
-			if err := b.Delete(ctx, channelID, id); err == nil {
-				removedOrphans++
-			}
-		}
+		removedOrphans, _ := deleteSlots(slots[slotIdx:])
 		if removedOrphans > 0 {
 			res.Removed += removedOrphans
 			log.Printf("removed %d orphan/duplicate bot card(s) from Discord merge channel %s", removedOrphans, channelID)
@@ -3279,9 +3346,10 @@ func (s *Server) reconcileMergeQueueDiscord(ctx context.Context, wsByID map[int6
 	chByWS := map[int64]string{}
 	textGroups := map[string]map[int64]*store.Workspace{}
 	textBot := map[string]*discord.Bot{}
+	textPurgeHours := map[string]int{}
 	forumWS := map[int64]bool{}
 	for id, ws := range wsByID {
-		forumID, _, _, _ := s.mergeQueueConfig(id)
+		forumID, _, purgeHrs, _ := s.mergeQueueConfig(id)
 		if forumID == "" {
 			continue
 		}
@@ -3298,6 +3366,9 @@ func (s *Server) reconcileMergeQueueDiscord(ctx context.Context, wsByID map[int6
 			}
 			textGroups[forumID][id] = ws
 			textBot[forumID] = b
+			if purgeHrs > 0 && (textPurgeHours[forumID] == 0 || purgeHrs < textPurgeHours[forumID]) {
+				textPurgeHours[forumID] = purgeHrs
+			}
 		}
 	}
 	if len(chByWS) == 0 {
@@ -3314,7 +3385,7 @@ func (s *Server) reconcileMergeQueueDiscord(ctx context.Context, wsByID map[int6
 			}
 		}
 		s.syncMergeTextChannelOrdered(ctx, channelID, textBot[channelID], groupWS, groupItems, gatesByKey, 0, 0)
-		s.maybePurgeMergeChannelChat(ctx, channelID, textBot[channelID])
+		s.maybePurgeMergeChannelChatWithHours(ctx, channelID, textBot[channelID], textPurgeHours[channelID])
 	}
 
 	// Forum channels: post Red -> Yellow -> Green so newest threads (Green) sit at the top.
@@ -4463,6 +4534,15 @@ func (s *Server) maybePurgeMergeChannelChat(ctx context.Context, channelID strin
 	if channelID == "" || b == nil {
 		return
 	}
+	now := s.clockNow()
+	s.herdMu.Lock()
+	if s.lastPurgeAt != nil {
+		if last := s.lastPurgeAt[channelID]; !last.IsZero() && now.Sub(last) < chatPurgeEvery {
+			s.herdMu.Unlock()
+			return
+		}
+	}
+	s.herdMu.Unlock()
 	// Resolve the active chat purge window from workspaces targeting channelID (smallest positive hours wins; 0 = off).
 	purgeHours := 0
 	if wss, err := s.st.AllWorkspaces(); err == nil {
@@ -4473,7 +4553,11 @@ func (s *Server) maybePurgeMergeChannelChat(ctx context.Context, channelID strin
 			}
 		}
 	}
-	if purgeHours <= 0 {
+	s.maybePurgeMergeChannelChatWithHours(ctx, channelID, b, purgeHours)
+}
+
+func (s *Server) maybePurgeMergeChannelChatWithHours(ctx context.Context, channelID string, b *discord.Bot, purgeHours int) {
+	if channelID == "" || b == nil || purgeHours <= 0 {
 		return
 	}
 	maxAge := time.Duration(purgeHours) * time.Hour

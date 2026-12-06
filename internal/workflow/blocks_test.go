@@ -105,4 +105,24 @@ func TestConditionTagRulesAndRetag(t *testing.T) {
 	if err := g.CheckConditionTagRef(PR, "c1", "nonexistent.report"); err == nil {
 		t.Fatal("unknown tag should be rejected")
 	}
+
+	// ConditionSettings.Holds resolves derived built-in tags like {pr:link} via Value().
+	linkCond := ConditionSettings{
+		Match:    "all",
+		TagRules: []TagRule{{Tag: "pr:link", Op: "contains", Value: "github.com/o/r/pull/9"}},
+	}
+	if ok, _ := linkCond.Holds(ItemFacts{Tags: map[string]string{"pr": "https://github.com/o/r/pull/9"}}); !ok {
+		t.Fatal("expected ConditionSettings.Holds to evaluate {pr:link} via Value()")
+	}
+
+	// ConditionFromForm preserves the user's raw textarea text when ParseTagRules fails.
+	badInput := "value_proposition.report"
+	formVals := map[string]string{"match": "all", "on_tag_rules": "on", "tag_rules": badInput}
+	badCond, perr := ConditionFromForm(func(k string) string { return formVals[k] })
+	if perr == nil {
+		t.Fatal("expected ParseTagRules error when operator is omitted")
+	}
+	if !badCond.HasTagRulesUI() || badCond.TagRulesText() != badInput {
+		t.Fatalf("expected RawRules preserved on form error; HasTagRulesUI=%v Text=%q", badCond.HasTagRulesUI(), badCond.TagRulesText())
+	}
 }

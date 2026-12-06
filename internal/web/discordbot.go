@@ -37,7 +37,18 @@ func botInteractionsPath(botID int64) string {
 // discordSettingsFromProbe populates the Settings page's Discord state from the cached parallel probe.
 func (s *Server) discordSettingsFromProbe(r *http.Request, ws *store.Workspace, hasBot bool, key string, probe *wsSettingsProbe, data map[string]any) {
 	data["ForumID"], data["ForumName"] = s.st.DiscordForum(ws.ID)
-	data["MergeChannelID"], data["MergeChannelName"], data["MergeRoleID"] = s.st.DiscordMergeChannel(ws.ID)
+	legacyCh, legacyName, legacyRole := s.st.DiscordMergeChannel(ws.ID)
+	data["MergeChannelID"], data["MergeChannelName"], data["MergeRoleID"] = legacyCh, legacyName, legacyRole
+	mqCh, mqRole, mqPurge, fromCanvas := s.mergeQueueConfig(ws.ID)
+	data["MergeFromCanvas"] = fromCanvas
+	data["MergeCanvasChannelID"] = mqCh
+	data["MergeCanvasRoleID"] = mqRole
+	data["MergeCanvasPurgeHours"] = mqPurge
+	if fromCanvas {
+		data["ActiveMergeChannelID"] = mqCh
+	} else {
+		data["ActiveMergeChannelID"] = legacyCh
+	}
 	data["Interactions"] = publicURL(r) + interactionsPath(ws)
 	if sb, err := s.st.WorkspaceDiscordBotRecord(ws.ID); err == nil && sb != nil {
 		data["SharedBot"] = sb
@@ -64,6 +75,14 @@ func (s *Server) discordSettingsFromProbe(r *http.Request, ws *store.Workspace, 
 		data["BotName"] = probe.botName
 		data["Forums"] = probe.forums
 		data["MergeChannels"] = probe.mergeChannels
+		if fromCanvas && mqCh != "" {
+			for _, ch := range probe.mergeChannels {
+				if ch.ID == mqCh {
+					data["MergeCanvasChannelName"] = "#" + ch.Name + " · " + ch.Server
+					break
+				}
+			}
+		}
 	}
 }
 

@@ -80,6 +80,30 @@ func (srv *Server) stepTemplates(n workflow.Node, kind string, defs workflow.Mod
 			err = s.CheckRun()
 		}
 		return s, []string{s.Question, s.Request}, err
+	case workflow.MergeQueue:
+		s, err := workflow.SettingsOf(n, workflow.DefaultMergeQueue())
+		if err == nil {
+			err = s.Check()
+		}
+		return s, []string{s.ReviewReport, s.ReviewSummary, s.ValueProp, s.MergeRisk, s.AuthorContext, s.TestReport}, err
+	case workflow.ClosePR:
+		s, err := workflow.SettingsOf(n, workflow.DefaultClosePR())
+		if err == nil {
+			err = s.Check()
+		}
+		return s, []string{s.Comment}, err
+	case workflow.DiscordDM:
+		s, err := workflow.SettingsOf(n, workflow.DefaultDiscordDM())
+		if err == nil {
+			err = s.Check()
+		}
+		return s, []string{s.Message}, err
+	case workflow.OpenPR:
+		s, err := workflow.SettingsOf(n, workflow.DefaultOpenPR(kind))
+		if err == nil {
+			err = s.Check()
+		}
+		return s, []string{s.Title, s.Body, s.Branch}, err
 	case workflow.Junction, workflow.ModelOverride:
 		return nil, nil, errors.New("this block only routes or overrides models: there is nothing to test by itself")
 	case workflow.Condition, workflow.TestRun:
@@ -189,6 +213,47 @@ func (s *Server) runTest(w http.ResponseWriter, r *http.Request) {
 		data["Entry"], data["Finalize"] = workflow.Render(st.Entry, values), st.Finalize
 	case workflow.PostSettings:
 		data["Preview"], data["Where"] = workflow.Render(st.Message, values), "Would post: "+st.Where()
+	case workflow.MergeQueueSettings:
+		var sections []string
+		addSec := func(lbl, tmpl string) {
+			if strings.TrimSpace(tmpl) == "" {
+				return
+			}
+			if v := strings.TrimSpace(workflow.Render(tmpl, values)); v != "" {
+				sections = append(sections, "### "+lbl+"\n"+v)
+			}
+		}
+		addSec("Review Report", st.ReviewReport)
+		addSec("Review Summary", st.ReviewSummary)
+		addSec("Value Proposition", st.ValueProp)
+		addSec("Merge Risk", st.MergeRisk)
+		addSec("Author Context", st.AuthorContext)
+		addSec("Test Report", st.TestReport)
+		where := "Would update Merge Ready"
+		if st.DiscordChannel != "" && !st.Trial {
+			where += " + Discord channel " + st.DiscordChannel
+		} else if st.Trial {
+			where += " (trial: Discord skipped)"
+		}
+		data["Where"], data["Preview"] = where, strings.Join(sections, "\n\n")
+	case workflow.ClosePRSettings:
+		where := "Would close pull request"
+		if st.Trial {
+			where += " (trial: would not close)"
+		}
+		data["Where"], data["Preview"] = where, workflow.Render(st.Comment, values)
+	case workflow.DiscordDMSettings:
+		where := "Would send Discord DM to author"
+		if st.Trial {
+			where += " (trial: would not send)"
+		}
+		data["Where"], data["Preview"] = where, workflow.Render(st.Message, values)
+	case workflow.OpenPRSettings:
+		where := "Would open pull request"
+		if st.Trial {
+			where += " (trial: would not open)"
+		}
+		data["Where"], data["Preview"] = where, strings.TrimSpace("# "+workflow.Render(st.Title, values)+"\n\n"+workflow.Render(st.Body, values))
 	case workflow.ApprovalSettings:
 		data["Preview"], data["Where"] = strings.TrimSpace(workflow.Render(st.Request, values)+"\n\n"+workflow.Render(st.Question, values)), "Would ask"
 	case workflow.DecisionSettings:

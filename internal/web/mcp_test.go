@@ -513,4 +513,66 @@ func TestMCPCanvasFirstBlocksAndTrialGuard(t *testing.T) {
 			t.Fatalf("draft token was allowed to disable trial on %s! res=%v", nodeID, badRes)
 		}
 	}
+
+	// 4. Draft-scoped token MUST be refused when attempting to bypass trial guard via node-ID reuse
+	// (deleting a non-guarded node like Condition/Junction and re-adding a live ClosePR with the same ID).
+	bypassErr, bypassRes, _ := mcpToolCall(t, e.srv, draftTok, "edit_workflow", map[string]any{
+		"workspace": "o/r", "kind": "pr", "snapshot_id": snapID,
+		"ops": []map[string]any{
+			{"op": "delete_node", "node_id": "cond1"},
+			{"op": "add_node", "node_id": "cond1", "type": "close_pr", "name": "Sneaky Close", "settings": map[string]any{"comment": "bye", "trial": false}},
+		},
+	})
+	if !bypassErr {
+		t.Fatalf("draft token bypassed checkTrialNotWeakened via node-ID reuse! res=%v", bypassRes)
+	}
+
+	// 5. test_step must support merge_queue, discord_dm, and close_pr previews cleanly.
+	for _, tc := range []struct {
+		nodeID   string
+		wantType string
+	}{
+		{"mq1", "merge_queue_preview"},
+		{"dm1", "discord_dm_preview"},
+		{"cl1", "close_pr_preview"},
+	} {
+		tErr, tRes, tRaw := mcpToolCall(t, e.srv, draftTok, "test_step", map[string]any{
+			"workspace": "o/r", "kind": "pr", "snapshot_id": snapID, "node_id": tc.nodeID,
+			"tags": map[string]string{"input.report": "All good"},
+		})
+		if tErr || tRes["type"] != tc.wantType {
+			t.Fatalf("test_step(%s): err=%v res=%v raw=%s", tc.nodeID, tErr, tRes, tRaw)
+		}
+	}
+
+	// 6. Updating a Condition's tag_rules to [] must clear legacy tag/tag_has rather than resurrecting them.
+	legacyErr, _, legacyRaw := mcpToolCall(t, e.srv, draftTok, "edit_workflow", map[string]any{
+		"workspace": "o/r", "kind": "pr", "snapshot_id": snapID,
+		"ops": []map[string]any{
+			{"op": "add_node", "node_id": "condleg1", "type": "condition", "name": "Legacy Cond",
+				"settings": map[string]any{"match": "all", "tag": "run:trigger", "tag_has": "activity"}},
+		},
+	})
+	if legacyErr {
+		t.Fatalf("add legacy condition: %s", legacyRaw)
+	}
+	clrErr, _, clrRaw := mcpToolCall(t, e.srv, draftTok, "edit_workflow", map[string]any{
+		"workspace": "o/r", "kind": "pr", "snapshot_id": snapID,
+		"ops": []map[string]any{
+			{"op": "update_node", "node_id": "condleg1", "settings": map[string]any{"match": "all", "author": "member", "tag_rules": []any{}}},
+		},
+	})
+	if clrErr {
+		t.Fatalf("clear tag_rules on legacy condition: %s", clrRaw)
+	}
+	gErr, gRes, gRaw := mcpToolCall(t, e.srv, draftTok, "get_node", map[string]any{
+		"workspace": "o/r", "kind": "pr", "snapshot_id": snapID, "node_id": "condleg1",
+	})
+	if gErr {
+		t.Fatalf("get_node condleg1: %s", gRaw)
+	}
+	stMap, _ := gRes["settings"].(map[string]any)
+	if stMap["tag"] != nil && stMap["tag"] != "" {
+		t.Fatalf("expected legacy tag to be cleared when tag_rules updated; got %+v", stMap)
+	}
 }

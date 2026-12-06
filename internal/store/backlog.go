@@ -187,7 +187,7 @@ func (s *Store) BacklogCount(wsID int64, kind string, draftFilter int) (int, err
 		  AND NOT EXISTS (
 			SELECT 1 FROM workflow_runs r
 			WHERE r.workspace_id = i.workspace_id AND r.kind = i.kind AND r.item = i.number AND r.dry_run = 0
-			  AND r.event_node != 'opt2prdrft01'
+			  AND (i.kind != 'pr' OR r.head_sha != '')
 		  )`,
 		wsID, kind).Scan(&n)
 	return n, err
