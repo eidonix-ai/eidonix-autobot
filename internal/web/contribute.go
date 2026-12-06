@@ -18,16 +18,20 @@ import (
 )
 
 type contributeRateLimiter struct {
-	mu    sync.Mutex
-	limit int
-	hits  map[string][]time.Time
+	mu     sync.Mutex
+	limit  int
+	window time.Duration
+	hits   map[string][]time.Time
 }
 
-func newContributeLimiter(limit int) *contributeRateLimiter {
+func newContributeLimiterWindow(limit int, window time.Duration) *contributeRateLimiter {
 	if limit <= 0 {
-		limit = 10
+		limit = 5
 	}
-	return &contributeRateLimiter{limit: limit, hits: map[string][]time.Time{}}
+	if window <= 0 {
+		window = time.Hour
+	}
+	return &contributeRateLimiter{limit: limit, window: window, hits: map[string][]time.Time{}}
 }
 
 func (l *contributeRateLimiter) allow(ip string, now time.Time) bool {
@@ -36,7 +40,7 @@ func (l *contributeRateLimiter) allow(ip string, now time.Time) bool {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	cutoff := now.Add(-time.Hour)
+	cutoff := now.Add(-l.window)
 	// Periodically prune expired keys to keep map size bounded against spoofed/distributed floods.
 	if len(l.hits) > 1024 {
 		for k, times := range l.hits {
@@ -69,6 +73,15 @@ func (l *contributeRateLimiter) allow(ip string, now time.Time) bool {
 		return false
 	}
 	l.hits[ip] = append(kept, now)
+	return true
+}
+
+func (s *Server) allowPublicGet(w http.ResponseWriter, r *http.Request) bool {
+	if !s.publicGetLimiter.allow(clientIPOf(r), s.clockNow()) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "Too many requests from this IP. Please slow down and try again shortly.", http.StatusTooManyRequests)
+		return false
+	}
 	return true
 }
 
@@ -177,6 +190,7 @@ func (s *Server) resolveContributeInvite(r *http.Request) (*store.ContributeInvi
 
 func attachInviteData(data map[string]any, inv *store.ContributeInvite) {
 	if inv != nil {
+		data["HasInvite"] = true
 		data["InviteSlug"] = inv.Slug
 		data["InviteLabel"] = inv.Label
 		data["InviteQuery"] = "?invite=" + url.QueryEscape(inv.Slug)
@@ -184,6 +198,9 @@ func attachInviteData(data map[string]any, inv *store.ContributeInvite) {
 }
 
 func (s *Server) contributeInviteRedirect(w http.ResponseWriter, r *http.Request) {
+	if !s.allowPublicGet(w, r) {
+		return
+	}
 	slug := strings.TrimSpace(r.PathValue("slug"))
 	if _, err := s.st.LookupContributeInvite(slug); err != nil {
 		http.NotFound(w, r)
@@ -247,13 +264,16 @@ func (s *Server) renderContribute(w http.ResponseWriter, r *http.Request, status
 	if data == nil {
 		data = map[string]any{}
 	}
-	wss := s.publicReviewWorkspacesFor(r.Context(), inv)
-	if _, hasSel := data["SelectedWS"]; !hasSel {
-		sel := map[int64]bool{}
-		for _, ws := range wss {
-			sel[ws.ID] = true
+	var wss []store.Workspace
+	if inv != nil {
+		wss = s.publicReviewWorkspacesFor(r.Context(), inv)
+		if _, hasSel := data["SelectedWS"]; !hasSel {
+			sel := map[int64]bool{}
+			for _, ws := range wss {
+				sel[ws.ID] = true
+			}
+			data["SelectedWS"] = sel
 		}
-		data["SelectedWS"] = sel
 	}
 	if _, hasCredit := data["CreditPublic"]; !hasCredit {
 		data["CreditPublic"] = true
@@ -271,6 +291,9 @@ func (s *Server) renderContribute(w http.ResponseWriter, r *http.Request, status
 }
 
 func (s *Server) contributePage(w http.ResponseWriter, r *http.Request) {
+	if !s.allowPublicGet(w, r) {
+		return
+	}
 	s.renderContribute(w, r, http.StatusOK, nil)
 }
 
@@ -283,13 +306,16 @@ func (s *Server) renderContributeHardware(w http.ResponseWriter, r *http.Request
 	if data == nil {
 		data = map[string]any{}
 	}
-	wss := s.publicWorkspacesFor(r.Context(), inv)
-	if _, hasSel := data["SelectedWS"]; !hasSel {
-		sel := map[int64]bool{}
-		for _, ws := range wss {
-			sel[ws.ID] = true
+	var wss []store.Workspace
+	if inv != nil {
+		wss = s.publicWorkspacesFor(r.Context(), inv)
+		if _, hasSel := data["SelectedWS"]; !hasSel {
+			sel := map[int64]bool{}
+			for _, ws := range wss {
+				sel[ws.ID] = true
+			}
+			data["SelectedWS"] = sel
 		}
-		data["SelectedWS"] = sel
 	}
 	if _, hasCredit := data["CreditPublic"]; !hasCredit {
 		data["CreditPublic"] = true
@@ -308,6 +334,9 @@ func (s *Server) renderContributeHardware(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) contributeHardwarePage(w http.ResponseWriter, r *http.Request) {
+	if !s.allowPublicGet(w, r) {
+		return
+	}
 	s.renderContributeHardware(w, r, http.StatusOK, nil)
 }
 
@@ -318,8 +347,8 @@ func (s *Server) submitContributeHardware(w http.ResponseWriter, r *http.Request
 		return
 	}
 	inv, ok := s.resolveContributeInvite(r)
-	if !ok {
-		http.NotFound(w, r)
+	if !ok || inv == nil {
+		http.Error(w, "A valid repository join link from your Autobot administrators is required to submit donations.", http.StatusForbidden)
 		return
 	}
 	f := r.PostForm
@@ -411,13 +440,16 @@ func (s *Server) renderContributeInference(w http.ResponseWriter, r *http.Reques
 	if data == nil {
 		data = map[string]any{}
 	}
-	wss := s.publicWorkspacesFor(r.Context(), inv)
-	if _, hasSel := data["SelectedWS"]; !hasSel {
-		sel := map[int64]bool{}
-		for _, ws := range wss {
-			sel[ws.ID] = true
+	var wss []store.Workspace
+	if inv != nil {
+		wss = s.publicWorkspacesFor(r.Context(), inv)
+		if _, hasSel := data["SelectedWS"]; !hasSel {
+			sel := map[int64]bool{}
+			for _, ws := range wss {
+				sel[ws.ID] = true
+			}
+			data["SelectedWS"] = sel
 		}
-		data["SelectedWS"] = sel
 	}
 	if _, hasMode := data["Mode"]; !hasMode {
 		data["Mode"] = "tunnel"
@@ -439,6 +471,9 @@ func (s *Server) renderContributeInference(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) contributeInferencePage(w http.ResponseWriter, r *http.Request) {
+	if !s.allowPublicGet(w, r) {
+		return
+	}
 	s.renderContributeInference(w, r, http.StatusOK, nil)
 }
 
@@ -460,8 +495,8 @@ func (s *Server) submitContributeInference(w http.ResponseWriter, r *http.Reques
 	}
 	f := r.PostForm
 	inv, ok := s.resolveContributeInvite(r)
-	if !ok {
-		http.NotFound(w, r)
+	if !ok || inv == nil {
+		http.Error(w, "A valid repository join link from your Autobot administrators is required to submit donations.", http.StatusForbidden)
 		return
 	}
 	mode := strings.ToLower(strings.TrimSpace(f.Get("mode")))
@@ -599,8 +634,8 @@ func (s *Server) submitContribute(w http.ResponseWriter, r *http.Request) {
 	}
 	f := r.PostForm
 	inv, ok := s.resolveContributeInvite(r)
-	if !ok {
-		http.NotFound(w, r)
+	if !ok || inv == nil {
+		http.Error(w, "A valid repository join link from your Autobot administrators is required to submit donations.", http.StatusForbidden)
 		return
 	}
 	creditPublic := f.Get("credit_public") == "on"

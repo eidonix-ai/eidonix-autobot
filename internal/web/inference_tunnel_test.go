@@ -33,7 +33,19 @@ func TestPublicInferenceAndHardwareSelfServiceEndToEnd(t *testing.T) {
 	cAdmin := e.signIn("admin")
 	anon := e.browser()
 
-	// 1. Direct HTTPS inference submission: reject SSRF/private/non-HTTPS endpoints.
+	// 0. Uninvited POST to /contribute/inference and /contribute/hardware must be rejected with 403!
+	if code, _, _ := anon.post("/contribute/inference", url.Values{"mode": {"tunnel"}, "donor_discord": {"x"}, "models": {"m"}}); code != http.StatusForbidden {
+		t.Fatalf("uninvited POST /contribute/inference: want 403, got %d", code)
+	}
+	if code, _, _ := anon.post("/contribute/hardware", url.Values{"donor_discord": {"x"}, "name": {"box1"}}); code != http.StatusForbidden {
+		t.Fatalf("uninvited POST /contribute/hardware: want 403, got %d", code)
+	}
+	inv, err := e.st.CreateContributeInvite(admin, "All Repos", []int64{ws1.ID, ws2.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct HTTPS inference submission: reject SSRF/private/non-HTTPS endpoints (check store validation + 1 HTTP check so we don't burn the 5/hr IP limit).
 	for _, bad := range []string{
 		"http://llm.donor.example/v1",
 		"https://127.0.0.1:8000/v1",
@@ -41,23 +53,27 @@ func TestPublicInferenceAndHardwareSelfServiceEndToEnd(t *testing.T) {
 		"https://localhost/v1",
 		"http://tunnel.autobot.internal/p/1/v1",
 	} {
-		code, _, _ := anon.post("/contribute/inference", url.Values{
-			"mode":           {"direct"},
-			"donor_discord":  {"donor_direct"},
-			"name":           {"Bad Endpoint"},
-			"endpoint":       {bad},
-			"models":         {"deepseek-4.1-flash-1017"},
-			"max_concurrent": {"2"},
-			"workspace_ids":  {fmt.Sprint(ws1.ID)},
-		})
-		if code != http.StatusBadRequest {
-			t.Fatalf("expected 400 for disallowed direct endpoint %q, got %d", bad, code)
+		if _, err := store.CheckPublicInferenceEndpoint(bad); err == nil {
+			t.Fatalf("expected CheckPublicInferenceEndpoint to reject %q", bad)
 		}
+	}
+	if badCode, _, _ := anon.post("/contribute/inference?invite="+inv.Slug, url.Values{
+		"invite":         {inv.Slug},
+		"mode":           {"direct"},
+		"donor_discord":  {"donor_direct"},
+		"name":           {"Bad Endpoint"},
+		"endpoint":       {"https://127.0.0.1:8000/v1"},
+		"models":         {"deepseek-4.1-flash-1017"},
+		"max_concurrent": {"2"},
+		"workspace_ids":  {fmt.Sprint(ws1.ID)},
+	}); badCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for loopback direct endpoint, got %d", badCode)
 	}
 
 	// 2. Valid direct HTTPS inference submission -> sealed API key -> maintainer approval creates real provider.
 	const donorSecret = "sk-donor-secret-key-xyz"
-	code, _, html := anon.post("/contribute/inference", url.Values{
+	code, _, html := anon.post("/contribute/inference?invite="+inv.Slug, url.Values{
+		"invite":         {inv.Slug},
 		"mode":           {"direct"},
 		"donor_discord":  {"donor_direct"},
 		"name":           {"Lab GPU Proxy"},
@@ -66,6 +82,7 @@ func TestPublicInferenceAndHardwareSelfServiceEndToEnd(t *testing.T) {
 		"models":         {"deepseek-4.1-flash-1017, GLM-5.3-Flash"},
 		"max_concurrent": {"4"},
 		"workspace_ids":  {fmt.Sprint(ws1.ID), fmt.Sprint(ws2.ID)},
+		"credit_public":  {"on"},
 		"note":           {"Behind go-llm-proxy"},
 	})
 	if code != http.StatusOK || !strings.Contains(html, "Inference endpoint submitted for approval") {
@@ -101,13 +118,15 @@ func TestPublicInferenceAndHardwareSelfServiceEndToEnd(t *testing.T) {
 	}
 
 	// 3. Outbound inference tunnel submission + live autobot-connector proxy E2E!
-	tCode, _, tHTML := anon.post("/contribute/inference", url.Values{
+	tCode, _, tHTML := anon.post("/contribute/inference?invite="+inv.Slug, url.Values{
+		"invite":         {inv.Slug},
 		"mode":           {"tunnel"},
 		"donor_discord":  {"donor_tunnel"},
 		"name":           {"Home 4x6000 Rig"},
 		"models":         {"deepseek-4.1-flash-1017"},
 		"max_concurrent": {"2"},
 		"workspace_ids":  {fmt.Sprint(ws1.ID)},
+		"credit_public":  {"on"},
 	})
 	if tCode != http.StatusOK || !strings.Contains(tHTML, `id="inf-tok" class="code">ab_inf_`) {
 		t.Fatalf("tunnel inference submit failed: code=%d", tCode)
@@ -227,10 +246,12 @@ func TestPublicInferenceAndHardwareSelfServiceEndToEnd(t *testing.T) {
 	}
 
 	// 4. Self-service Test Hardware submission -> pending 403 -> maintainer approval activates exact abm_ token!
-	hwCode, _, hwHTML := anon.post("/contribute/hardware", url.Values{
+	hwCode, _, hwHTML := anon.post("/contribute/hardware?invite="+inv.Slug, url.Values{
+		"invite":        {inv.Slug},
 		"donor_discord": {"donor_gpu"},
 		"name":          {"lab-rtx6000-1"},
-		"workspace_id":  {fmt.Sprint(ws1.ID)},
+		"workspace_ids": {fmt.Sprint(ws1.ID)},
+		"credit_public": {"on"},
 		"notes":         {"2x RTX PRO 6000 Blackwell"},
 	})
 	if hwCode != http.StatusOK || !strings.Contains(hwHTML, `id="hw-tok" class="code">abm_`) {

@@ -92,16 +92,30 @@ docker compose pull &amp;&amp; docker compose up -d
 docker compose run --rm connector check</pre>
   </div>
 
+  <details class="contrib-details">
+    <summary>Copyable setup brief for your coding agent</summary>
+    <div class="contrib-block-head spaced">
+      <span class="muted">Paste this into your coding agent on the dedicated GPU host to set up and verify the connector automatically.</span>
+      <button type="button" class="secondary contrib-copy" data-copy="hw-agent-brief">Copy agent brief</button>
+    </div>
+    <pre id="hw-agent-brief" class="code">Set up the Autobot test-hardware Docker connector on this dedicated Linux GPU host:
+1. Verify Docker and NVIDIA Container Toolkit are installed and working (nvidia-smi inside a container).
+2. Create a clean directory, download compose.yml and example.env from https://github.com/eidonix-ai/eidonix-autobot/tree/main/deploy/connector, chmod 600 .env.
+3. Configure AUTOBOT_URL={{.AutobotURL}}, CONNECTOR_TOKEN=&lt;MY_TOKEN&gt;, WORK_IMAGE (build/pull the repo donor work image from https://github.com/eidonix-ai/autobot-connector), and read-only MODELS_DIR.
+4. Run `docker compose pull &amp;&amp; docker compose up -d` and then `docker compose run --rm connector check`, confirming it ends with "The job container is isolated as required."</pre>
+  </details>
+
   <p class="contrib-next"><strong>Step 5 · Get approved:</strong> Confirm <code>connector check</code> ends with <code>The job container is isolated as required.</code>, then ping a maintainer in Discord with <code>@{{.CreatedHardware.DonorDiscord}}</code> and machine name <code>{{.CreatedHardware.Name}}</code>. Stop anytime with <code>docker compose down</code>.</p>
 </section>
 {{end}}
 
 <div class="contrib-grid">
+  {{if .HasInvite}}
   <section class="panel contrib-form-card">
     <h2>Register a Test Machine</h2>
-    <p class="hint">No Autobot account required. Generates an inactive <code>abm_</code> connector token so you can set up and verify Docker isolation before maintainer approval.</p>
+    <p class="hint">No Autobot account required. Generates an inactive <code>abm_</code> connector token so you can set up and verify Docker isolation before administrator approval.</p>
     <form method="post" action="/contribute/hardware{{.InviteQuery}}" class="contrib-form">
-      {{if .InviteSlug}}<input type="hidden" name="invite" value="{{.InviteSlug}}">{{end}}
+      <input type="hidden" name="invite" value="{{.InviteSlug}}">
       <label class="contrib-field">
         <span>Discord username</span>
         <input name="donor_discord" value="{{if .Form}}{{.Form.Get "donor_discord"}}{{end}}" placeholder="e.g. your_discord_handle" maxlength="64" required autocomplete="off">
@@ -139,6 +153,18 @@ docker compose run --rm connector check</pre>
       <button type="submit" class="contrib-submit">Generate Pending Connector Token</button>
     </form>
   </section>
+  {{else}}
+  <section class="panel contrib-form-card">
+    <h2>Join Link Required</h2>
+    <p>Ask for a <strong>Join Link</strong> from your Autobot administrators — usually on Discord.</p>
+    <p class="hint">Opening a repository-scoped Join Link (<code>/c/&hellip;</code>) unlocks self-service connector token generation, exact Docker Compose &amp; isolation verification steps, and a copyable brief your local coding agent can follow to bring up the test container safely.</p>
+    {{if .Me}}
+    <div class="contrib-cta-row">
+      <a href="/providers#contribute-invites" class="contrib-btn">Create a Join Link in Providers</a>
+    </div>
+    {{end}}
+  </section>
+  {{end}}
 
   <aside class="panel contrib-info-card">
     <h2>Built for Hardware Safety</h2>

@@ -70,7 +70,7 @@ func (s *Store) CreateContributeInvite(creator *User, label string, wsIDs []int6
 		return nil, invalid("Select at least one repository for this shareable link.")
 	}
 
-	var slugBuf [8]byte
+	var slugBuf [12]byte
 	if _, err := rand.Read(slugBuf[:]); err != nil {
 		return nil, err
 	}

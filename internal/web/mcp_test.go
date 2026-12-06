@@ -943,7 +943,7 @@ func TestExternalReviewMCPWorkerEndToEnd(t *testing.T) {
 		t.Fatalf("ready token should be able to claim again: err=%v res=%v raw=%s", reErr, reRes, reRaw)
 	}
 
-	// 8. Public /contribute landing hub: strict model allowlist, pending inert token, maintainer approval, + hardware/inference cross-links!
+	// 8. Public /contribute landing hub: uninvited visits require a Join Link (no repo list or token form); invited visits unlock self-service token generation + maintainer approval!
 	if _, err := e.st.SaveWorkflow(ws2.ID, workflow.PR, 0, string(raw(g)), derek); err != nil {
 		t.Fatal(err)
 	}
@@ -951,29 +951,51 @@ func TestExternalReviewMCPWorkerEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	anon := e.browser()
-	gCode, gHTML := anon.get("/contribute")
+	// Uninvited GET /contribute shows Join Link Required (no repo list, no token form).
+	pubCode, pubHTML := anon.get("/contribute")
+	if pubCode != http.StatusOK || !strings.Contains(pubHTML, "Join Link Required") || strings.Contains(pubHTML, "Generate Pending Reviewer Token") || strings.Contains(pubHTML, ws.Name) {
+		t.Fatalf("uninvited GET /contribute should show Join Link Required without exposing repos/form: code=%d", pubCode)
+	}
+	// Uninvited POST /contribute must be refused with 403 Forbidden.
+	if uninvCode, _, _ := anon.post("/contribute", url.Values{
+		"reviewer_discord": {"outsider_dc"},
+		"reviewer_model":   {"gemini-4-neon"},
+		"workspace_ids":    {fmt.Sprint(ws.ID)},
+	}); uninvCode != http.StatusForbidden {
+		t.Fatalf("uninvited POST /contribute: want 403, got %d", uninvCode)
+	}
+
+	// Create a valid Join Link covering ws + ws2.
+	inv, err := e.st.CreateContributeInvite(derek, "Community", []int64{ws.ID, ws2.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gCode, gHTML := anon.get("/contribute?invite=" + inv.Slug)
 	if gCode != http.StatusOK || !strings.Contains(gHTML, "gemini-4-neon") || !strings.Contains(gHTML, "gpt-6.2-astra") || !strings.Contains(gHTML, "gpt-6.0-astra") {
-		t.Fatalf("GET /contribute missing expected dropdown models: code=%d", gCode)
+		t.Fatalf("invited GET /contribute missing expected dropdown models: code=%d", gCode)
 	}
-	if !strings.Contains(gHTML, "/contribute/hardware") || !strings.Contains(gHTML, "/contribute/inference") {
-		t.Fatalf("GET /contribute missing cross-links to hardware/inference pages")
+	if !strings.Contains(gHTML, "/contribute/hardware?invite="+inv.Slug) || !strings.Contains(gHTML, "/contribute/inference?invite="+inv.Slug) {
+		t.Fatalf("invited GET /contribute missing scoped cross-links to hardware/inference pages")
 	}
-	if hwCode, hwHTML := anon.get("/contribute/hardware"); hwCode != http.StatusOK || !strings.Contains(hwHTML, "connector check") || !strings.Contains(hwHTML, "/contribute/inference") {
-		t.Fatalf("GET /contribute/hardware failed: code=%d", hwCode)
+	if hwCode, hwHTML := anon.get("/contribute/hardware?invite=" + inv.Slug); hwCode != http.StatusOK || !strings.Contains(hwHTML, "Generate Pending Connector Token") || !strings.Contains(hwHTML, "/contribute/inference?invite="+inv.Slug) {
+		t.Fatalf("invited GET /contribute/hardware failed: code=%d", hwCode)
 	}
-	if infCode, infHTML := anon.get("/contribute/inference"); infCode != http.StatusOK || !strings.Contains(infHTML, "OpenAI-compatible") || !strings.Contains(infHTML, "/contribute/hardware") {
-		t.Fatalf("GET /contribute/inference failed: code=%d", infCode)
+	if infCode, infHTML := anon.get("/contribute/inference?invite=" + inv.Slug); infCode != http.StatusOK || !strings.Contains(infHTML, "OpenAI-compatible") || !strings.Contains(infHTML, "/contribute/hardware?invite="+inv.Slug) {
+		t.Fatalf("invited GET /contribute/inference failed: code=%d", infCode)
 	}
-	// Reject unlisted model on public /contribute.
-	badCode, _, _ := anon.post("/contribute", url.Values{
+	// Reject unlisted model on invited /contribute.
+	badCode, _, _ := anon.post("/contribute?invite="+inv.Slug, url.Values{
+		"invite":           {inv.Slug},
 		"reviewer_discord": {"outsider_dc"},
 		"reviewer_model":   {"cheap-local-7b"},
+		"workspace_ids":    {fmt.Sprint(ws.ID)},
 	})
 	if badCode != http.StatusBadRequest {
 		t.Fatalf("POST /contribute with disallowed model: want 400, got %d", badCode)
 	}
-	// Valid public request generates an inert pending token (requires explicit repo selection).
-	okCode, _, okHTML := anon.post("/contribute", url.Values{
+	// Valid invited request generates an inert pending token (requires explicit repo selection).
+	okCode, _, okHTML := anon.post("/contribute?invite="+inv.Slug, url.Values{
+		"invite":           {inv.Slug},
 		"reviewer_discord": {"community_dev"},
 		"reviewer_model":   {"gpt-6.2-astra"},
 		"workspace_ids":    {fmt.Sprint(ws.ID), fmt.Sprint(ws2.ID)},

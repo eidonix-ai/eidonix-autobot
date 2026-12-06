@@ -72,6 +72,18 @@
     <pre id="inf-proxy-cmd" class="code">{{.CreatedProxyCmd}}</pre>
   </div>
   <p class="hint spaced">Point <code>LOCAL_ENDPOINT</code> at your local <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">go-llm-proxy</a> or vLLM server (set optional <code>LOCAL_API_KEY</code> locally if needed — it never leaves your machine). The proxy waits cleanly until approved, and pressing <code>Ctrl-C</code> stops donations immediately.</p>
+  <details class="contrib-details">
+    <summary>Copyable setup brief for your coding agent</summary>
+    <div class="contrib-block-head spaced">
+      <span class="muted">Paste this into your local agent to install and run <code>autobot-connector proxy</code> cleanly (e.g. as a systemd service).</span>
+      <button type="button" class="secondary contrib-copy" data-copy="inf-agent-brief">Copy agent brief</button>
+    </div>
+    <pre id="inf-agent-brief" class="code">Set up an outbound Autobot inference tunnel using autobot-connector proxy (no open ports):
+1. Build or install autobot-connector from https://github.com/eidonix-ai/eidonix-autobot (`go build ./cmd/autobot-connector`).
+2. Store INFERENCE_TOKEN=&lt;MY_TOKEN&gt; (and optional LOCAL_API_KEY if go-llm-proxy requires auth) in a chmod 600 env file.
+3. Configure AUTOBOT_URL={{.AutobotURL}}, LOCAL_ENDPOINT=http://127.0.0.1:8080/v1 (pointing at my local go-llm-proxy or vLLM server), ALLOWED_MODELS={{.CreatedInference.Models}}, MAX_CONCURRENT={{.CreatedInference.MaxConcurrent}}.
+4. Run `autobot-connector proxy` (optionally as a systemd unit). It will wait safely for administrator approval and forward only /models and /chat/completions for the allowed models.</pre>
+  </details>
   {{else}}
   <p class="hint">Your HTTPS endpoint <code>{{.CreatedInference.Endpoint}}</code> and encrypted API key are queued for review. Once a maintainer clicks <strong>Approve</strong>, Autobot will add it to the pool for {{if .CreatedInference.WorkspaceName}}<code>{{.CreatedInference.WorkspaceName}}</code>{{else}}the selected repositories{{end}}.</p>
   {{end}}
@@ -81,12 +93,13 @@
 {{end}}
 
 <div class="contrib-grid">
+  {{if .HasInvite}}
   <section class="panel contrib-form-card">
     <h2>Submit Inference Capacity</h2>
-    <p class="hint">No Autobot account required. Submissions enter the maintainer approval queue and stay completely inactive until approved.</p>
+    <p class="hint">No Autobot account required. Submissions enter the administrator approval queue and stay completely inactive until approved.</p>
 
     <form method="post" action="/contribute/inference{{.InviteQuery}}" class="contrib-form" data-inf-form>
-      {{if .InviteSlug}}<input type="hidden" name="invite" value="{{.InviteSlug}}">{{end}}
+      <input type="hidden" name="invite" value="{{.InviteSlug}}">
       <fieldset class="contrib-fieldset">
         <legend>Connection method</legend>
         <div class="contrib-mode-grid">
@@ -167,6 +180,18 @@
       <button type="submit" class="contrib-submit" data-inf-submit>{{if eq .Mode "direct"}}Submit Endpoint for Approval{{else}}Generate Pending Tunnel Token{{end}}</button>
     </form>
   </section>
+  {{else}}
+  <section class="panel contrib-form-card">
+    <h2>Join Link Required</h2>
+    <p>Ask for a <strong>Join Link</strong> from your Autobot administrators — usually on Discord.</p>
+    <p class="hint">Opening a repository-scoped Join Link (<code>/c/&hellip;</code>) unlocks both inference donation modes — an outbound <code>autobot-connector proxy</code> tunnel (zero open ports) or a direct HTTPS endpoint behind <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">go-llm-proxy</a> — along with exact setup instructions for you and your coding agent.</p>
+    {{if .Me}}
+    <div class="contrib-cta-row">
+      <a href="/providers#contribute-invites" class="contrib-btn">Create a Join Link in Providers</a>
+    </div>
+    {{end}}
+  </section>
+  {{end}}
 
   <aside class="panel contrib-info-card">
     <h2>Built for Safety &amp; Control</h2>

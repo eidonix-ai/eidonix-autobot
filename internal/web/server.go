@@ -74,10 +74,11 @@ type Server struct {
 	settingsCache   map[int64]*wsSettingsProbe
 	botIDMu          sync.Mutex               // guards botIDByTok
 	botIDByTok       map[string]string        // bot token -> Discord bot user ID (cached in RAM)
-	infTunnel        *inferenceTunnelHub      // outbound autobot-connector inference proxy hub
-	contribLimiter   *contributeRateLimiter   // per-IP rate limiter for /contribute
-	inferenceLimiter *contributeRateLimiter   // per-IP rate limiter for /contribute/inference
-	hardwareLimiter  *contributeRateLimiter   // per-IP rate limiter for /contribute/hardware
+	infTunnel        *inferenceTunnelHub    // outbound autobot-connector inference proxy hub
+	publicGetLimiter *contributeRateLimiter // per-IP rate limiter for public /c/* and /contribute* GETs (60/min)
+	contribLimiter   *contributeRateLimiter // per-IP rate limiter for /contribute POSTs
+	inferenceLimiter *contributeRateLimiter // per-IP rate limiter for /contribute/inference POSTs
+	hardwareLimiter  *contributeRateLimiter // per-IP rate limiter for /contribute/hardware POSTs
 }
 
 // GitHub is what the web interface asks of GitHub. *github.Client is the real one; tests use a fake.
@@ -150,9 +151,10 @@ func New(st *store.Store, gh GitHub) (*Server, error) {
 		discordHub:       newDiscordHub(),
 		pool:             newProviderPool(),
 		infTunnel:        newInferenceTunnelHub(),
-		contribLimiter:   newContributeLimiter(10),
-		inferenceLimiter: newContributeLimiter(10),
-		hardwareLimiter:  newContributeLimiter(10),
+		publicGetLimiter: newContributeLimiterWindow(60, time.Minute),
+		contribLimiter:   newContributeLimiterWindow(5, time.Hour),
+		inferenceLimiter: newContributeLimiterWindow(5, time.Hour),
+		hardwareLimiter:  newContributeLimiterWindow(5, time.Hour),
 		pages:            map[string]*template.Template{},
 		// Goldmark escapes raw HTML and drops javascript: links unless told otherwise; keep it that way.
 		md:  goldmark.New(goldmark.WithExtensions(extension.GFM), goldmark.WithParserOptions(parser.WithAutoHeadingID())),
