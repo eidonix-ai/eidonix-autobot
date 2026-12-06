@@ -238,6 +238,13 @@ func (c *prGateCache) claimRefresh(key string) bool {
 	return true
 }
 
+func gateMergeableUnknown(g *github.PRGate) bool {
+	if g == nil || g.State == "closed" || g.Merged || g.Draft {
+		return false
+	}
+	return g.Mergeable == nil && (g.MergeableState == "" || g.MergeableState == "unknown")
+}
+
 func (c *prGateCache) finishRefresh(key string, g *github.PRGate) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -246,7 +253,20 @@ func (c *prGateCache) finishRefresh(key string, g *github.PRGate) {
 		if c.entries == nil {
 			c.entries = map[string]prGateEntry{}
 		}
-		c.entries[key] = prGateEntry{gate: g, at: time.Now()}
+		at := time.Now()
+		if gateMergeableUnknown(g) {
+			// Never regress a previously known mergeability (e.g. dirty) back to unknown right after
+			// main advances, and mark the entry stale so the next tick refreshes it immediately.
+			if prev, ok := c.entries[key]; ok && prev.gate != nil && !gateMergeableUnknown(prev.gate) &&
+				(g.HeadSHA == "" || prev.gate.HeadSHA == "" || strings.EqualFold(g.HeadSHA, prev.gate.HeadSHA)) {
+				cp := *g
+				cp.Mergeable = prev.gate.Mergeable
+				cp.MergeableState = prev.gate.MergeableState
+				g = &cp
+			}
+			at = at.Add(-prGateFresh)
+		}
+		c.entries[key] = prGateEntry{gate: g, at: at}
 	}
 }
 
@@ -260,10 +280,15 @@ func evaluatePRGate(g *github.PRGate, prURL string) (blocked, awaitingCI, ciFail
 	if ciURL == "" {
 		ciURL = checksURL
 	}
-	hasConflict = g.MergeableState == "dirty" || (g.Mergeable != nil && !*g.Mergeable && g.MergeableState != "blocked" && g.MergeableState != "unstable")
+	mergeableUnknown := gateMergeableUnknown(g)
+	hasConflict = g.MergeableState == "dirty" || (g.Mergeable != nil && !*g.Mergeable)
 	if hasConflict {
 		blocked = true
 		pills = append(pills, gatePill{Label: "✗ Merge conflicts", Tone: "bad", URL: mergeURL})
+	} else if mergeableUnknown {
+		// Never assume a PR is conflict-free while GitHub is still computing mergeability.
+		blocked = true
+		pills = append(pills, gatePill{Label: "⏳ Checking mergeability…", Tone: "muted", URL: mergeURL})
 	} else if g.MergeableState == "clean" || (g.Mergeable != nil && *g.Mergeable) {
 		pills = append(pills, gatePill{Label: "✓ Clean merge", Tone: "ok", URL: mergeURL})
 	}
@@ -282,7 +307,10 @@ func evaluatePRGate(g *github.PRGate, prURL string) (blocked, awaitingCI, ciFail
 		pills = append(pills, gatePill{Label: lbl, Tone: "bad", URL: ciURL})
 	case "awaiting_approval":
 		blocked = true
-		awaitingCI = true
+		// Only surface as Pending CI Approval once mergeability is confirmed conflict-free.
+		if !hasConflict && !mergeableUnknown {
+			awaitingCI = true
+		}
 		// GitHub's "Approve and run" banner for fork PR workflows lives in the PR's merge box,
 		// not the individual Actions run page.
 		ciURL = mergeURL
@@ -2768,8 +2796,8 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 	}
 	verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
 	stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
-	if verdict == "ready" && !stale && gate == nil {
-		// Never guess 🟢 Green when GitHub's live CI/conflict gate could not be fetched yet.
+	if verdict == "ready" && !stale && (gate == nil || gateMergeableUnknown(gate)) {
+		// Never guess 🟢 Green / 🟡 Yellow when GitHub's live CI/conflict gate could not be resolved yet.
 		return "skipped", nil
 	}
 	prURL := fmt.Sprintf("https://github.com/%s/pull/%d", ws.Name, it.Number)
@@ -3020,8 +3048,8 @@ func (s *Server) syncMergeTextChannelOrderedLocked(ctx context.Context, channelI
 		stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
 		gate := gatesByKey[fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)]
 		vals, _ := s.st.CaseValues(it.CaseUUID)
-		if verdict == "ready" && !stale && gate == nil {
-			// Never guess Green or evict an existing card when GitHub's live gate could not be fetched.
+		if verdict == "ready" && !stale && (gate == nil || gateMergeableUnknown(gate)) {
+			// Never guess Green/Yellow or evict/resurrect a card when GitHub's live mergeability could not be resolved yet.
 			if ch, msgID, _ := strings.Cut(vals["merge_ready:forum_post"], ":"); ch == channelID && msgID != "" {
 				reservedSlots[msgID] = true
 			}

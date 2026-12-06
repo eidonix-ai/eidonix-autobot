@@ -944,11 +944,12 @@ func TestMergeReadyDiscordForumComponentsV2AndClicks(t *testing.T) {
 
 	// Pending CI approval PR (#23) posts a YELLOW (0xf59e0b) action card with "Approve CI on GitHub"!
 	conflictFalse := false
+	cleanTrue := true
 	gh.mu.Lock()
 	gh.gates = map[int]*github.PRGate{
-		23: {CIState: "awaiting_approval", AwaitingApproval: 1, CIURL: "https://github.com/o/r/actions/runs/9001"},
+		23: {Mergeable: &cleanTrue, MergeableState: "clean", CIState: "awaiting_approval", AwaitingApproval: 1, CIURL: "https://github.com/o/r/actions/runs/9001"},
 		24: {Mergeable: &conflictFalse, MergeableState: "dirty", CIState: "awaiting_approval", AwaitingApproval: 1},
-		25: {CIState: "pending", PendingRuns: 1},
+		25: {Mergeable: &cleanTrue, MergeableState: "clean", CIState: "pending", PendingRuns: 1},
 	}
 	gh.mu.Unlock()
 	_, runID23, _ := seedPRReview(t, e, ws1, 23, prSeed2{
@@ -2080,5 +2081,22 @@ func TestPRConflictLeavesHeadSHAEmptyNoCaseAndRespectsCommentOptOut(t *testing.T
 	}, workflow.ModelRef{}, wsTestInfo{})
 	if card.BlockersCount != 1 || !strings.Contains(string(card.BlockersHTML), "Data race on shutdown") {
 		t.Fatalf("expected BlockersCount=1 and BlockersHTML populated; got count=%d html=%q", card.BlockersCount, card.BlockersHTML)
+	}
+
+	// 4. Unknown mergeability (mergeable=nil, state="unknown") must NEVER classify as Pending CI Approval
+	// or Ready to Merge, and prGateCache must preserve known dirty mergeability if GitHub briefly returns unknown.
+	blocked, awaitingCI, _, hasConflict, _, _ := evaluatePRGate(&github.PRGate{
+		State: "open", HeadSHA: "sha622", Mergeable: nil, MergeableState: "unknown", CIState: "awaiting_approval", AwaitingApproval: 2,
+	}, "https://github.com/o/r/pull/622")
+	if !blocked || awaitingCI || hasConflict {
+		t.Fatalf("unknown mergeability with awaiting_approval: want blocked=true awaitingCI=false hasConflict=false, got %v %v %v", blocked, awaitingCI, hasConflict)
+	}
+	dirtyFalse := false
+	var cache prGateCache
+	cache.finishRefresh("1:622:sha622", &github.PRGate{State: "open", HeadSHA: "sha622", Mergeable: &dirtyFalse, MergeableState: "dirty", CIState: "awaiting_approval"})
+	cache.finishRefresh("1:622:sha622", &github.PRGate{State: "open", HeadSHA: "sha622", Mergeable: nil, MergeableState: "unknown", CIState: "awaiting_approval"})
+	gotGate, found, needsRefresh := cache.lookup("1:622:sha622")
+	if !found || !needsRefresh || gotGate.Mergeable == nil || *gotGate.Mergeable || gotGate.MergeableState != "dirty" {
+		t.Fatalf("cache should preserve prior dirty mergeability while marking stale; found=%v refresh=%v gate=%+v", found, needsRefresh, gotGate)
 	}
 }

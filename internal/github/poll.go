@@ -267,12 +267,37 @@ type PRGate struct {
 	FailedRuns          int    // count of failed workflow runs
 }
 
+// mergeableRetryWait is how long PRMergeGate pauses before re-reading a pull request whose
+// mergeable field is temporarily null/"unknown" right after the base branch advances.
+var mergeableRetryWait = 1500 * time.Millisecond
+
 // PRMergeGate checks GitHub for merge conflicts, check-runs, and Actions workflow runs (including
 // fork PR workflows awaiting maintainer approval) on pull request number at headSHA.
 func (c *Client) PRMergeGate(ctx context.Context, token, name string, number int, headSHA string) (*PRGate, error) {
 	pr, err := c.PullRequest(ctx, token, name, number)
 	if err != nil {
 		return nil, err
+	}
+	// GitHub computes mergeable lazily after pushes to the base branch, returning mergeable=null /
+	// mergeable_state="unknown" on the first GET while kicking off background calculation (~1-2s).
+	// Retry up to twice so conflicted PRs are not misclassified as clean or awaiting CI approval.
+	for attempt := 0; attempt < 2 && strings.EqualFold(strings.TrimSpace(pr.State), "open") && !pr.Merged && !pr.Draft &&
+		(pr.Mergeable == nil || strings.EqualFold(strings.TrimSpace(pr.MergeableState), "unknown")); attempt++ {
+		if mergeableRetryWait > 0 {
+			select {
+			case <-ctx.Done():
+				break
+			case <-time.After(mergeableRetryWait):
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		if next, rerr := c.PullRequest(ctx, token, name, number); rerr == nil && next != nil {
+			pr = next
+		} else {
+			break
+		}
 	}
 	sha := headSHA
 	if pr.HeadSHA != "" {

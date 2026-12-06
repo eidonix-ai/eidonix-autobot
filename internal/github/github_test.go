@@ -286,3 +286,39 @@ func TestForbiddenMessagePreserved(t *testing.T) {
 		t.Fatalf("want GitHub 403 message preserved, got: %v", err)
 	}
 }
+
+func TestPRMergeGateRetriesUnknownMergeable(t *testing.T) {
+	prevWait := mergeableRetryWait
+	mergeableRetryWait = 0
+	t.Cleanup(func() { mergeableRetryWait = prevWait })
+
+	pullsCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/622":
+			pullsCalls++
+			if pullsCalls == 1 {
+				w.Write([]byte(`{"number":622,"state":"open","draft":false,"mergeable":null,"mergeable_state":"unknown","head":{"sha":"9b20aad30c2f1a55efdee739f6c56152d5577c42"},"base":{"ref":"main"},"user":{"login":"ray"}}`))
+				return
+			}
+			w.Write([]byte(`{"number":622,"state":"open","draft":false,"mergeable":false,"mergeable_state":"dirty","head":{"sha":"9b20aad30c2f1a55efdee739f6c56152d5577c42"},"base":{"ref":"main"},"user":{"login":"ray"}}`))
+		case "/repos/o/r/actions/runs":
+			w.Write([]byte(`{"workflow_runs":[{"status":"completed","conclusion":"action_required","html_url":"https://github.com/o/r/actions/runs/1"}]}`))
+		default:
+			w.Write([]byte(`{"check_runs":[],"statuses":[]}`))
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{BaseURL: srv.URL}
+	g, err := c.PRMergeGate(context.Background(), "tok", "o/r", 622, "9b20aad30c2f1a55efdee739f6c56152d5577c42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pullsCalls != 2 {
+		t.Fatalf("expected 2 PullRequest calls to resolve unknown mergeable, got %d", pullsCalls)
+	}
+	if g.Mergeable == nil || *g.Mergeable || g.MergeableState != "dirty" {
+		t.Fatalf("expected resolved dirty/false mergeable, got mergeable=%v state=%q", g.Mergeable, g.MergeableState)
+	}
+}
