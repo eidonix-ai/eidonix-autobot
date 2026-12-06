@@ -6,8 +6,8 @@
   <input type="hidden" name="version" value="">
   <label>Name <input name="name" value="{{.Name}}" maxlength="60" required autocomplete="off"></label>
   {{template "tagline" .}}
-  <p class="hint">Publishes this PR's structured review outputs to the <strong>Merge Ready</strong> dashboard (and optionally to a Discord channel via this workspace's attached Discord bot). Wiring fields explicitly here keeps Merge Ready working even if you rename upstream blocks.</p>
-  <label>Review report <input name="review_report" value="{{.S.ReviewReport}}" class="code" spellcheck="false" required placeholder="{input.report}"></label>
+  <p class="hint">Publishes this PR's structured review outputs to the <strong>Merge Ready</strong> dashboard (and optionally to a Discord channel via this workspace's attached Discord bot). Or leave <strong>Review report</strong> blank and set <strong>Follow-up answer</strong> to append an additive <em>Frontier Follow-up</em> drawer without overwriting the existing review.</p>
+  <label>Review report (for main review) <input name="review_report" value="{{.S.ReviewReport}}" class="code" spellcheck="false" placeholder="{input.report}"></label>
   <label>Review summary (optional) <input name="review_summary" value="{{.S.ReviewSummary}}" class="code" spellcheck="false" placeholder="{re_review_summary} or {post_summary}"></label>
   <label>Value proposition (optional) <input name="value_prop" value="{{.S.ValueProp}}" class="code" spellcheck="false" placeholder="{value_proposition.report}"></label>
   <div class="row">
@@ -15,6 +15,7 @@
     <label>Author context (optional) <input name="author_context" value="{{.S.AuthorContext}}" class="code" spellcheck="false" placeholder="{explore.summary}"></label>
   </div>
   <label>Test report (optional) <input name="test_report" value="{{.S.TestReport}}" class="code" spellcheck="false" placeholder="{test_engineer.report}"></label>
+  <label>Follow-up answer (optional — appends a collapsible follow-up drawer) <input name="follow_up" value="{{.S.FollowUp}}" class="code" spellcheck="false" placeholder="{input.report}"></label>
   {{template "tags" .}}
   <fieldset>
     <legend>Discord dashboard (optional)</legend>

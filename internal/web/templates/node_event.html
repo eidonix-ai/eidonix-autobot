@@ -42,6 +42,9 @@
     <p class="hint">Controls which models appear in the confirmation dropdown and may be requested. Leave all unchecked to allow only the default override model above.</p>
   </fieldset>
   <p class="optout">Stops on {{if .OptOut}}<code>{{.OptOut}}</code>{{else}}<span class="muted">no tag</span>{{end}} <a href="{{.WS.Path}}/settings#opt-out">(workspace setting)</a></p>
+  {{else if eq .Node.Type "pr_followup"}}
+  <p class="hint">On-demand trigger fired when a maintainer clicks <strong>Ask Frontier Follow-up</strong> on a Frontier-reviewed PR in the Merge Ready dashboard. Wire this to an <strong>Agent</strong> block (e.g. using the Super Agent) and a <strong>Merge Queue</strong> block with <code>Follow-up answer</code> set to <code>{input.report}</code> to append a collapsible answer drawer on the card without overwriting the main review.</p>
+  <p class="hint">Exposes <code>{run:question}</code> (the maintainer's question) and <code>{run:requested_by}</code> (their username) to every downstream block in the chain.</p>
   {{else if eq .Node.Type "pr_conflict"}}
   <p class="hint">Scans open pull requests every 10 minutes (single GraphQL call) and fires when a PR stays conflicted against its base branch on the same commit for at least the delay below. Timers reset automatically if the author pushes a new commit or resolves the conflict.</p>
   <div class="row">

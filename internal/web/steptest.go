@@ -85,7 +85,7 @@ func (srv *Server) stepTemplates(n workflow.Node, kind string, defs workflow.Mod
 		if err == nil {
 			err = s.Check()
 		}
-		return s, []string{s.ReviewReport, s.ReviewSummary, s.ValueProp, s.MergeRisk, s.AuthorContext, s.TestReport}, err
+		return s, []string{s.ReviewReport, s.ReviewSummary, s.ValueProp, s.MergeRisk, s.AuthorContext, s.TestReport, s.FollowUp}, err
 	case workflow.ClosePR:
 		s, err := workflow.SettingsOf(n, workflow.DefaultClosePR())
 		if err == nil {
@@ -229,6 +229,7 @@ func (s *Server) runTest(w http.ResponseWriter, r *http.Request) {
 		addSec("Merge Risk", st.MergeRisk)
 		addSec("Author Context", st.AuthorContext)
 		addSec("Test Report", st.TestReport)
+		addSec("Frontier Follow-up", st.FollowUp)
 		where := "Would update Merge Ready"
 		if st.DiscordChannel != "" && !st.Trial {
 			where += " + Discord channel " + st.DiscordChannel

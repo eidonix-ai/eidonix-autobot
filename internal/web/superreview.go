@@ -60,6 +60,8 @@ func runTriggerTag(g workflow.Graph, run *store.WorkflowRun) string {
 				return "draft"
 			case workflow.PRConflict:
 				return "conflict"
+			case workflow.PRFollowUp:
+				return "followup"
 			case workflow.PRSuperReview:
 				return "super_review"
 			default:
@@ -755,6 +757,10 @@ func (s *Server) launchSuperReviewSteered(ctx context.Context, ws *store.Workspa
 			a.Model = chosen
 			a.ModelTier = "super"
 			a.Rerun = "fresh" // relitigate cleanly instead of resuming the noisy prior model's thread
+			// Strip any steering block carried over from a previous Frontier Review clone before appending.
+			if idx := strings.Index(a.Additional, "## Maintainer Steering for This Frontier Review"); idx >= 0 {
+				a.Additional = strings.TrimRight(a.Additional[:idx], "\n ")
+			}
 			if steering != "" {
 				block := "## Maintainer Steering for This Frontier Review\nPay special attention to the following maintainer guidance and address it explicitly in your review:\n\n" + steering
 				if strings.TrimSpace(a.Additional) != "" {

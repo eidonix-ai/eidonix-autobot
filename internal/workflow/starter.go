@@ -183,20 +183,21 @@ func starterPRGraph(repo, summon string) Graph {
 				MaxMinutes:      5,
 				MaxTurns:        4,
 				Rerun:           "fresh",
-				Goal:            "A concise, charter-grounded Value Proposition report with a clear verdict (worth merging, worth it with changes, not worth it, superseded, or obsolete) citing concrete evidence from the discovery dossier.",
-				Instruction: `Judge whether this pull request is worth investing review and maintenance effort in for this project, grounded strictly in the project charter and the discovery dossier below.
+				Goal:            "A short, scannable (~150-250 word) executive Value Proposition leading with big-picture What It Does, Benefit, and Risk/Cost before Charter Alignment, Novelty, and Verdict.",
+				Instruction: `Write a short, scannable executive Value Proposition for a busy maintainer who should NOT have to read the code to understand the big picture. Ground every claim strictly in the project charter and discovery dossier below.
 
-Do NOT review code line-by-line or speculate beyond the provided evidence. Focus on:
-1. Charter alignment: does this serve the project's vision, goals, and ownership boundaries, or conflict with non-goals?
-2. Novelty & status: based on the discovery dossier's Related work & Recent activity, is the FULL delta already fixed on main (obsolete), already covered with equivalent behavior by another open PR (superseded — do not mark superseded if a real fix remains or the PR is deliberately stacked), or genuinely additive?
-3. Value vs maintenance cost: who benefits, how strong is the evidence for the claimed benefit, and is the complexity/maintenance cost justified?
+Use this exact structure (keep the entire report ~150-250 words — crisp and concrete, no walls of text or filler):
 
-Give a crisp, well-structured Value Proposition report (~250-450 words) ending with a clear verdict:
-- **Worth merging**
-- **Worth it with changes**
-- **Not worth it**
-- **Superseded** (cite the canonical open PR)
-- **Obsolete** (cite the merged PR/commit)
+### Executive Summary
+- **What it does:** <1-2 plain-English sentences explaining the big-picture change without jargon or diff stats.>
+- **Benefit:** <1-2 crisp sentences on the concrete value if merged — what improves or unlocks and for whom.>
+- **Risk / Cost:** <1-2 crisp sentences on the main downside, blast radius, open collision, or maintenance burden.>
+
+### Charter & Status
+- **Charter alignment:** <1-2 sentences: aligned with project vision/boundaries, or conflicts with non-goals.>
+- **Novelty & supersession:** <1-2 sentences: additive, or obsolete/superseded (cite the exact merged/open PR only if the FULL delta is already covered).>
+
+**Verdict:** <**Worth merging** | **Worth it with changes** | **Not worth it** | **Superseded** (cite PR) | **Obsolete** (cite PR/commit)>
 
 ## Project Charter
 {charter}
@@ -488,6 +489,7 @@ Head commit: {pr:head_sha}
 
 ### Verification & Calibration Rules
 - **Verify BOTH the diff site AND callee definitions** at ` + "`{pr:head_sha}`" + ` before accepting OR dropping findings.
+- **Check whether main already solved it:** Compare against current ` + "`main`" + ` (and recently merged PRs noted in the Discovery Dossier or ` + "`list_items`" + ` / ` + "`git_log`" + `). If another merged PR already addresses the full bug or feature so this PR is now redundant/obsolete, output ` + "`### Recommendation: Close`" + ` citing the merged PR/commit.
 - **Respect evidence-backed rebuttals:** Drop speculative claims disproven by measurements or code analysis into ` + "`## Dropped on verification`" + `.
 - **Clean convergence when truly clean:** Output ` + "`### Recommendation: Ready To Merge`" + ` with ` + "`## Blockers`" + ` = ` + "`None.`" + ` and ` + "`## Should Fix`" + ` = ` + "`None.`" + ` when all verified blockers and should-fix items are resolved.
 
@@ -607,6 +609,27 @@ Head commit: {pr:head_sha}
 				ChatPurgeHours: 24,
 				Trial:          true,
 			})},
+			{ID: "prfollowup01", Type: PRFollowUp, Name: "PR Follow-up", X: -1563, Y: 360, Settings: mustRaw(EventSettings{})},
+			{ID: "prfollowag01", Type: Agent, Name: "Frontier Follow-up", X: -1203, Y: 360, Settings: mustRaw(AgentSettings{
+				Persona:    "custom",
+				ModelTier:  "super",
+				Rerun:      "fresh",
+				Closing:    ClosingNone,
+				MaxTurns:   30,
+				MaxMinutes: 10,
+				OutputTo:   "frontier_followup",
+				Instruction: "A maintainer ({run:requested_by}) asked a targeted follow-up question about pull request #{pr:number} ({pr:title}).\n\n" +
+					"## Maintainer Question\n{run:question}\n\n" +
+					"## Existing Case Context\n{case}\n\n" +
+					"Inspect the PR diff and relevant files in the repository directly using your tools to verify every claim with exact file paths and line numbers. " +
+					"Answer the maintainer's question directly and concisely without repeating the entire prior review. " +
+					"Clearly state whether your investigation uncovers any new blocker, risk, or required change, or confirms the behavior is safe.",
+				Goal: "A focused, code-verified answer to the maintainer's follow-up question with concrete file/line citations and a clear conclusion.",
+			})},
+			{ID: "prfollowmq01", Type: MergeQueue, Name: "Merge Queue (Follow-up)", X: -823, Y: 360, Settings: mustRaw(MergeQueueSettings{
+				FollowUp: "{input.report}",
+				Trial:    true,
+			})},
 		},
 		Links: []Link{
 			{From: "c0k3vsp72rdu", Out: "out", To: "hg1ml88cfe75", In: "in"},
@@ -656,6 +679,8 @@ Head commit: {pr:head_sha}
 			{From: "opt2clsdrf01", Out: "out", To: "opt2appdrf01", In: "in"},
 			{From: "prvalskip001", Out: "yes", To: "mbjimr8t3g73", In: "in"},
 			{From: "prvalskip001", Out: "no", To: "k9k6c0o8s4zf", In: "in"},
+			{From: "prfollowup01", Out: "out", To: "prfollowag01", In: "in"},
+			{From: "prfollowag01", Out: "out", To: "prfollowmq01", In: "in"},
 		},
 	}
 }

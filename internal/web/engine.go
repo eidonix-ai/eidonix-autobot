@@ -416,7 +416,7 @@ func (s *Server) startWorkflowGraph(ctx context.Context, ws *store.Workspace, ki
 		trigData = string(tb)
 	}
 	headSHA := ""
-	if kind == workflow.PR && it != nil && it.pr != nil && ev.Type != "pr_draft" && ev.Type != workflow.PRConflict && port != "code_not_changed" {
+	if kind == workflow.PR && it != nil && it.pr != nil && ev.Type != "pr_draft" && ev.Type != workflow.PRConflict && ev.Type != workflow.PRFollowUp && port != "code_not_changed" {
 		headSHA = it.pr.HeadSHA
 	}
 	r := store.WorkflowRun{WorkspaceID: ws.ID, Kind: kind, EventNode: eventNode, Item: number, HeadSHA: headSHA, TriggerData: trigData, DryRun: dry, Graph: string(graph),
@@ -528,6 +528,13 @@ func (s *Server) drive(rs *runState) {
 	}
 	rs.builtIn["case:tags"] = nonEmptyTagList(rs.tags)
 	rs.builtIn["run:has_value_prop"] = hasCompletedValueProp(rs.tags)
+	if rs.run.TriggerData != "" {
+		var ft followUpTrigger
+		if json.Unmarshal([]byte(rs.run.TriggerData), &ft) == nil && (ft.Question != "" || ft.RequestedBy != "") {
+			rs.builtIn["run:question"] = ft.Question
+			rs.builtIn["run:requested_by"] = ft.RequestedBy
+		}
+	}
 	if trig := runTriggerTag(rs.g, rs.run); trig != "" {
 		rs.builtIn["run:trigger"] = trig
 	}

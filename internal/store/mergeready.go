@@ -50,6 +50,7 @@ type MergeReadyItem struct {
 	TestRunState        string // passed, failed, running, queued, error
 	TestRunSummary      string
 	RebaseRequestedSHA  string // head_sha on which Autobot already asked the author to rebase
+	FollowUpsRaw        string // JSON array in case_values['merge_ready:followups']
 }
 
 // MarkItemMerged updates the local index row for a PR right after Autobot merges it on GitHub so
@@ -305,7 +306,7 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 			'merge_risk','merge_risk.confidence',
 			're_review.model','final_review.model',
 			'test_engineer.report','test_engineer.summary','test_engineer',
-			'rebase_requested_sha'
+			'rebase_requested_sha','merge_ready:followups'
 		)`, it.CaseUUID)
 	if err == nil {
 		for cvrows.Next() {
@@ -325,6 +326,7 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 	it.FinalModel = firstNonEmpty(vals["merge_queue:model"], vals["re_review.model"], vals["final_review.model"])
 	it.TestEngineerReport = firstNonEmpty(vals["merge_queue:test_report"], vals["test_engineer.report"], vals["test_engineer.summary"], vals["test_engineer"])
 	it.RebaseRequestedSHA = strings.TrimSpace(vals["rebase_requested_sha"])
+	it.FollowUpsRaw = strings.TrimSpace(vals["merge_ready:followups"])
 
 	// 3. Matching test_runs row on head_sha (uses test_runs_ws_sha index).
 	if it.HeadSHA != "" {

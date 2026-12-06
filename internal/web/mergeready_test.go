@@ -2105,3 +2105,122 @@ func TestPRConflictLeavesHeadSHAEmptyNoCaseAndRespectsCommentOptOut(t *testing.T
 		t.Fatalf("cache should preserve prior dirty mergeability while marking stale; found=%v refresh=%v gate=%+v", found, needsRefresh, gotGate)
 	}
 }
+
+// TestMergeReadyAskFrontierFollowUpCanvasFlow verifies the end-to-end canvas-first PR Follow-up flow:
+// 1. Follow-up-only MergeQueue blocks never shadow the main MergeQueue block's Discord channel.
+// 2. /merge-ready swaps "Frontier Review" to "Ask Frontier Follow-up" when already reviewed by the Super Agent.
+// 3. Submitting a follow-up question starts the canvas PR Follow-up workflow with {run:question} and
+//    {run:requested_by}, leaves head_sha empty, appends a collapsible drawer without overwriting the main review.
+func TestMergeReadyAskFrontierFollowUpCanvasFlow(t *testing.T) {
+	e := newEnv(t)
+	gh := &recordingMergeGH{}
+	e.ui.gh = gh
+
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov, err := e.st.CreateProvider(store.ProviderEdit{Name: "LLM", Kind: store.KindOpenAI, Endpoint: "http://127.0.0.1:1/v1", Key: "k"}, derek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = e.st.LendProvider(prov, []int64{ws.ID}, derek)
+
+	raw := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+	g := workflow.Graph{
+		Defaults: workflow.ModelDefaults{Super: workflow.ModelRef{Provider: prov.ID, Model: "gemini-4-neon"}},
+		Nodes: []workflow.Node{
+			{ID: "ev1", Type: "pr_ready", Name: "PR First Ready"},
+			{ID: "mqmain", Type: workflow.MergeQueue, Name: "Merge Queue", Settings: raw(workflow.MergeQueueSettings{
+				ReviewReport: "{input.report}", DiscordChannel: "chan-main", ChatPurgeHours: 24, Trial: false,
+			})},
+			{ID: "fu1", Type: workflow.PRFollowUp, Name: "PR Follow-up"},
+			{ID: "ce1", Type: workflow.CaseEntry, Name: "Investigate", Settings: raw(workflow.CaseEntrySettings{
+				Entry: "Verified against selene for {run:requested_by}: {run:question} -> looks safe at drain.rs:42.",
+			})},
+			{ID: "mqfu", Type: workflow.MergeQueue, Name: "Merge Queue (Follow-up)", Settings: raw(workflow.MergeQueueSettings{
+				FollowUp: "{input}", Trial: false,
+			})},
+		},
+		Links: []workflow.Link{
+			{From: "ev1", Out: "out", To: "mqmain", In: "in"},
+			{From: "fu1", Out: "out", To: "ce1", In: "in"},
+			{From: "ce1", Out: "out", To: "mqfu", In: "in"},
+		},
+	}
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(raw(g)), derek); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetWorkflowLive(ws.ID, workflow.PR, true, derek); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Follow-up-only MergeQueue must NOT hijack mergeQueueConfig's Discord channel.
+	if ch, _, _, fromCanvas := e.ui.mergeQueueConfig(ws.ID); !fromCanvas || ch != "chan-main" {
+		t.Fatalf("mergeQueueConfig: ch=%q fromCanvas=%v, want chan-main, true", ch, fromCanvas)
+	}
+
+	// Seed PR #95 already reviewed by gemini-4-neon (AlreadySuper=true).
+	c95, _, _ := seedPRReview(t, e, ws, 95, struct {
+		title, author, association, headSHA, reviewedSHA string
+		draft                                            bool
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
+		finalModel, lensModel, superModel                string
+	}{
+		title: "Selene drain optimization", author: "alice", association: "MEMBER",
+		headSHA: "sha95", reviewedSHA: "sha95",
+		summary:    "### Recommendation: Ready To Merge\n\n- **Blockers:** 0 · **Should fix:** 0\n\nOriginal frontier review intact.",
+		risk:       "Low",
+		finalModel: "gemini-4-neon",
+	})
+	_ = e.st.SetCaseValue(c95.UUID, "merge_queue:review_report", "Original frontier review report.", "mqmain")
+	gh.conflicts = []github.OpenPRConflict{{Number: 95, Title: "Selene drain optimization", Author: "alice", HeadSHA: "sha95", BaseRef: "main", Mergeable: "MERGEABLE"}}
+
+	// 2. /merge-ready shows "Ask Frontier Follow-up" (NOT "Frontier Review (gemini-4-neon)") for #95.
+	c := e.signIn("derek")
+	code, body := c.get("/w/o/r/merge-ready")
+	if code != http.StatusOK {
+		t.Fatalf("GET /merge-ready: %d", code)
+	}
+	if !strings.Contains(body, "Ask Frontier Follow-up") || strings.Contains(body, `data-frontier-open`) {
+		t.Fatalf("expected Ask Frontier Follow-up button (not Frontier Review) on already-super PR #95")
+	}
+
+	// 3. Submit a follow-up question via POST /merge-ready/95/followup and wait for the canvas workflow to finish.
+	pcode, loc, _ := c.post("/w/o/r/merge-ready/95/followup", url.Values{
+		"csrf":     {c.csrf()},
+		"from":     {"/w/o/r/merge-ready"},
+		"question": {"Check interaction with selene prefix cache"},
+	})
+	if pcode != http.StatusSeeOther || !strings.Contains(loc, "/w/o/r/workflow-runs/") {
+		t.Fatalf("POST followup: code=%d loc=%q", pcode, loc)
+	}
+	waitFor(t, "followup run done", func() bool {
+		runs, _ := e.st.WorkflowRuns(ws.ID, 10)
+		for _, r := range runs {
+			if r.EventNode == "fu1" {
+				return r.Status == "done"
+			}
+		}
+		return false
+	})
+
+	// Verify main review was NOT overwritten, follow-up run left head_sha empty, and drawer renders on /merge-ready.
+	vals, _ := e.st.CaseValues(c95.UUID)
+	if vals["merge_queue:review_report"] != "Original frontier review report." {
+		t.Fatalf("follow-up must not overwrite main review report; got %q", vals["merge_queue:review_report"])
+	}
+	runs, _ := e.st.WorkflowRuns(ws.ID, 10)
+	for _, r := range runs {
+		if r.EventNode == "fu1" && r.HeadSHA != "" {
+			t.Fatalf("PR Follow-up run must leave head_sha empty, got %q", r.HeadSHA)
+		}
+	}
+	_, bodyAfter := c.get("/w/o/r/merge-ready")
+	if !strings.Contains(bodyAfter, "Frontier Follow-up: Check interaction with selene prefix cache") ||
+		!strings.Contains(bodyAfter, "Verified against selene for derek: Check interaction with selene prefix cache") {
+		t.Fatalf("expected rendered Frontier Follow-up drawer on /merge-ready; followups=%q", vals["merge_ready:followups"])
+	}
+}

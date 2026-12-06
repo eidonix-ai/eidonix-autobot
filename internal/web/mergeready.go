@@ -608,6 +608,20 @@ func (s *Server) WarmMergeGates(ctx context.Context) {
 	}
 }
 
+// followUpView is one rendered Frontier Follow-up Q&A drawer on a Merge Ready scorecard.
+type followUpView struct {
+	RunID         int64
+	RunURL        string
+	ShortQuestion string
+	Question      string
+	AskedBy       string
+	Model         string
+	Status        string // "running", "queued", "done", "failed", "stopped"
+	StatusTone    string // "ok", "warn", "bad", "muted"
+	AnswerHTML    template.HTML
+	CreatedAt     time.Time
+}
+
 // mergeCard is one pull request scorecard on the Merge Ready dashboard (and feeds low-noise Discord alerts).
 type mergeCard struct {
 	WorkspaceID         int64
@@ -657,6 +671,8 @@ type mergeCard struct {
 	SuperModelLabel     string // workflow's configured Super Agent model (for the Frontier Review button)
 	CanSuperReview      bool
 	AlreadySuper        bool
+	CanFollowUp         bool
+	FollowUps           []followUpView
 	CanSendToTest       bool
 	TestHardwareHint    string
 	GitHubBlocked       bool
@@ -1677,6 +1693,45 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 			card.AlreadySuper = true
 		}
 	}
+	if rawFU := parseFollowUps(it.FollowUpsRaw); len(rawFU) > 0 {
+		for _, f := range rawFU {
+			status := f.Status
+			if (status == "" || status == "running" || status == "queued") && f.RunID > 0 {
+				if r, rerr := s.st.WorkflowRun(f.RunID); rerr == nil && r != nil {
+					status = r.Status
+				}
+			}
+			tone := "muted"
+			switch status {
+			case "done":
+				tone = "ok"
+			case "running", "queued":
+				tone = "warn"
+			case "failed", "stopped":
+				tone = "bad"
+			}
+			shortQ := strings.Join(strings.Fields(f.Question), " ")
+			if r := []rune(shortQ); len(r) > 84 {
+				shortQ = string(r[:83]) + "…"
+			}
+			runURL := ""
+			if f.RunID > 0 {
+				runURL = fmt.Sprintf("%s/workflow-runs/%d", ws.Path(), f.RunID)
+			}
+			card.FollowUps = append(card.FollowUps, followUpView{
+				RunID:         f.RunID,
+				RunURL:        runURL,
+				ShortQuestion: shortQ,
+				Question:      f.Question,
+				AskedBy:       f.AskedBy,
+				Model:         f.Model,
+				Status:        status,
+				StatusTone:    tone,
+				AnswerHTML:    s.renderMarkdownSafe(f.Answer),
+				CreatedAt:     f.CreatedAt,
+			})
+		}
+	}
 	return card
 }
 
@@ -1792,6 +1847,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 
 	wsByID := map[int64]*store.Workspace{}
 	superByWS := map[int64]workflow.ModelRef{}
+	followUpByWS := map[int64]string{}
 	testByWS := map[int64]wsTestInfo{}
 	var allIDs []int64
 	for i := range allWSS {
@@ -1800,6 +1856,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		allIDs = append(allIDs, ws.ID)
 		ref, _ := s.workspaceSuperModel(ws)
 		superByWS[ws.ID] = ref
+		followUpByWS[ws.ID] = s.findFollowUpEventNode(ws)
 		nodeID, _, online := s.workspaceTestNode(ws)
 		testByWS[ws.ID] = wsTestInfo{
 			canTest:      nodeID != "" && len(online) > 0,
@@ -1938,6 +1995,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		ws := wsByID[it.WorkspaceID]
 		_ = s.st.EnrichMergeReadyItem(&it)
 		card := s.buildMergeCard(ws, it, superByWS[ws.ID], testByWS[ws.ID])
+		card.CanFollowUp = card.AlreadySuper && followUpByWS[ws.ID] != ""
 		card.GitHubBlocked = m.blocked
 		card.CIAwaitingApproval = m.awaitingCI
 		card.CIFailed = m.ciFailed
@@ -2603,6 +2661,65 @@ func (s *Server) triggerMergeReadySuperReview(w http.ResponseWriter, r *http.Req
 		_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:dismissed_sha", "super:"+it.HeadSHA, "merge_ready")
 	}
 	go s.removeMergeForumPost(context.Background(), ws, num, "", fmt.Sprintf("Frontier Review started by **%s** — awaiting results", me(r).Name()))
+	http.Redirect(w, r, fmt.Sprintf("%s/workflow-runs/%d", ws.Path(), newRunID), http.StatusSeeOther)
+}
+
+// triggerMergeReadyFollowUp handles POST /w/{owner}/{repo}/merge-ready/{number}/followup by
+// launching the workspace's canvas-configured PR Follow-up workflow with {run:question} and
+// {run:requested_by}, appending an additive drawer on the Merge Ready scorecard without overwriting
+// the existing review or posting to GitHub.
+func (s *Server) triggerMergeReadyFollowUp(w http.ResponseWriter, r *http.Request) {
+	ws, ok := s.openWorkspace(w, r)
+	if !ok {
+		return
+	}
+	num, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil || num <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	back := strings.TrimSpace(r.PostForm.Get("from"))
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = ws.Path() + "/merge-ready"
+	}
+	redirectWith := func(key, msg string) {
+		sep := "?"
+		if strings.Contains(back, "?") {
+			sep = "&"
+		}
+		http.Redirect(w, r, back+sep+key+"="+url.QueryEscape(msg), http.StatusSeeOther)
+	}
+	question := strings.TrimSpace(r.PostForm.Get("question"))
+	if question == "" {
+		redirectWith("error", "Enter a follow-up question to investigate.")
+		return
+	}
+	if len(question) > 4000 {
+		redirectWith("error", "Follow-up question is limited to 4000 characters.")
+		return
+	}
+	eventNode := s.findFollowUpEventNode(ws)
+	if eventNode == "" {
+		redirectWith("error", "No linked PR Follow-up block is configured on this workspace's live Pull Request workflow canvas.")
+		return
+	}
+	newRunID, err := s.startPRFollowUpWorkflow(r.Context(), ws, eventNode, num, question, me(r).Username, me(r))
+	if err != nil {
+		redirectWith("error", err.Error())
+		return
+	}
+	if c, cerr := s.st.CaseByNumber(ws.ID, num); cerr == nil && c != nil {
+		superRef, _ := s.workspaceSuperModel(ws)
+		_ = s.upsertFollowUp(c.UUID, eventNode, frontierFollowUp{
+			RunID:     newRunID,
+			Question:  question,
+			AskedBy:   me(r).Username,
+			Model:     superRef.Model,
+			Status:    "running",
+			CreatedAt: s.clockNow().UTC(),
+		})
+	}
+	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("asked Frontier follow-up on pull request #%d (run #%d)", num, newRunID))
 	http.Redirect(w, r, fmt.Sprintf("%s/workflow-runs/%d", ws.Path(), newRunID), http.StatusSeeOther)
 }
 

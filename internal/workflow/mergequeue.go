@@ -14,12 +14,13 @@ const MergeQueue = "merge_queue"
 
 // MergeQueueSettings are a Merge Queue output block's settings.
 type MergeQueueSettings struct {
-	ReviewReport     string `json:"review_report"`                // template for the full review report (e.g. {input.report})
+	ReviewReport     string `json:"review_report,omitempty"`      // template for the full review report (e.g. {input.report})
 	ReviewSummary    string `json:"review_summary,omitempty"`     // template for the concise summary (e.g. {re_review_summary} or {input.summary})
 	ValueProp        string `json:"value_prop,omitempty"`         // template for the Value Proposition report (e.g. {value_proposition.report})
 	MergeRisk        string `json:"merge_risk,omitempty"`         // template for merge risk level (e.g. {merge_risk})
 	AuthorContext    string `json:"author_context,omitempty"`     // template for author context / motivation (e.g. {explore.summary})
 	TestReport       string `json:"test_report,omitempty"`        // template for pre-test/test report (e.g. {test_engineer.report})
+	FollowUp         string `json:"follow_up,omitempty"`          // optional template for appending a Frontier Follow-up answer without overwriting the main review (e.g. {input.report})
 	DiscordChannel   string `json:"discord_channel,omitempty"`    // optional Discord channel ID from the workspace's attached bot
 	MaintainerRoleID string `json:"maintainer_role_id,omitempty"` // optional Discord role ID allowed to click card action buttons
 	ChatPurgeHours   int    `json:"chat_purge_hours,omitempty"`   // hours after which non-bot chat in text channel is purged (0 = off)
@@ -39,10 +40,10 @@ func DefaultMergeQueue() MergeQueueSettings {
 
 // Check confirms a Merge Queue block's settings are sensible.
 func (s MergeQueueSettings) Check() error {
-	if strings.TrimSpace(s.ReviewReport) == "" {
-		return errors.New("specify a review report template (such as {input.report})")
+	if strings.TrimSpace(s.ReviewReport) == "" && strings.TrimSpace(s.FollowUp) == "" {
+		return errors.New("specify a review report or follow-up template (such as {input.report})")
 	}
-	for _, f := range []string{s.ReviewReport, s.ReviewSummary, s.ValueProp, s.MergeRisk, s.AuthorContext, s.TestReport} {
+	for _, f := range []string{s.ReviewReport, s.ReviewSummary, s.ValueProp, s.MergeRisk, s.AuthorContext, s.TestReport, s.FollowUp} {
 		if len(f) > maxTemplate {
 			return fmt.Errorf("templates are limited to %d characters", maxTemplate)
 		}
@@ -63,6 +64,7 @@ func MergeQueueFromForm(get func(string) string) MergeQueueSettings {
 		MergeRisk:        strings.TrimSpace(get("merge_risk")),
 		AuthorContext:    strings.TrimSpace(get("author_context")),
 		TestReport:       strings.TrimSpace(get("test_report")),
+		FollowUp:         strings.TrimSpace(get("follow_up")),
 		DiscordChannel:   strings.TrimSpace(get("discord_channel")),
 		MaintainerRoleID: strings.TrimSpace(get("maintainer_role_id")),
 		ChatPurgeHours:   purge,
@@ -73,6 +75,9 @@ func MergeQueueFromForm(get func(string) string) MergeQueueSettings {
 
 // Summary is the short line shown on the canvas card.
 func (s MergeQueueSettings) Summary() string {
+	if strings.TrimSpace(s.ReviewReport) == "" && strings.TrimSpace(s.FollowUp) != "" {
+		return "Merge Ready follow-up"
+	}
 	line := "Merge Ready dashboard"
 	if s.DiscordChannel != "" {
 		line += " + Discord"

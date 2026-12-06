@@ -34,6 +34,10 @@ const LFAKickOff = "lfa_kickoff"
 // against its base branch on the same commit for a configurable duration.
 const PRConflict = "pr_conflict"
 
+// PRFollowUp is the on-demand event node triggered when a maintainer submits a targeted question
+// via "Ask Frontier Follow-up" on the Merge Ready dashboard.
+const PRFollowUp = "pr_followup"
+
 // IsLFA reports whether kind is the LFA tab or one of its pages ("lfa:<pageID>").
 func IsLFA(kind string) bool { return kind == LFA || strings.HasPrefix(kind, LFA+":") }
 
@@ -106,6 +110,7 @@ var Types = []NodeType{
 	{Type: PRBacklog, Kind: PR, Label: "PR Backlog", Event: true},
 	{Type: PRConflict, Kind: PR, Label: "PR Conflict", Event: true},
 	{Type: PRSuperReview, Kind: PR, Label: "PR Super Review", Event: true},
+	{Type: PRFollowUp, Kind: PR, Label: "PR Follow-up", Event: true},
 	{Type: "issue_opened", Kind: Issue, Label: "Issue Opened", Event: true},
 	{Type: IssueBacklog, Kind: Issue, Label: "Issue Backlog", Event: true},
 	{Type: DiscordMention, Kind: Discord, Label: "Discord Mention", Event: true},
@@ -499,6 +504,9 @@ func DefaultEvent(typ string) EventSettings {
 		}
 		return s
 	}
+	if typ == PRFollowUp {
+		return EventSettings{}
+	}
 	if typ == PRConflict {
 		return EventSettings{
 			ConflictAfterHours:  48,
@@ -584,6 +592,9 @@ func (s EventSettings) Check(typ string) error {
 				return fmt.Errorf("%q is not a branch name", b)
 			}
 		}
+		return nil
+	}
+	if typ == PRFollowUp {
 		return nil
 	}
 	if typ == PRConflict {
@@ -727,6 +738,9 @@ func (s EventSettings) SummaryFor(typ string) string {
 		}
 		return strings.Join(parts, " · ")
 	}
+	if typ == PRFollowUp {
+		return "On-demand question from Merge Ready"
+	}
 	if typ == PRConflict {
 		h := s.ConflictAfterHours
 		var when string
@@ -861,6 +875,9 @@ func EventFromForm(typ string, get func(string) string, all func(string) []strin
 			s.WaitCI = get("wait_ci")
 		}
 		return s
+	}
+	if typ == PRFollowUp {
+		return EventSettings{}
 	}
 	if typ == PRConflict {
 		h, _ := strconv.Atoi(strings.TrimSpace(get("conflict_after_hours")))

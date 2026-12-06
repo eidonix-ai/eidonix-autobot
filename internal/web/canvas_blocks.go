@@ -44,14 +44,189 @@ func (s *Server) discordChannelsForWorkspace(ctx context.Context, ws *store.Work
 	return out
 }
 
-// graphHasLinkedMergeQueue reports whether g contains at least one MergeQueue node with an incoming link.
+// followUpTrigger is stored in workflow_runs.trigger_data for PR Follow-up runs started from the
+// Merge Ready "Ask Frontier Follow-up" modal so {run:question} and {run:requested_by} survive queueing/retries.
+type followUpTrigger struct {
+	Question    string `json:"question,omitempty"`
+	RequestedBy string `json:"requested_by,omitempty"`
+}
+
+// frontierFollowUp is one additive follow-up Q&A entry stored in case_values['merge_ready:followups'].
+type frontierFollowUp struct {
+	RunID      int64     `json:"run_id"`
+	Question   string    `json:"question"`
+	AskedBy    string    `json:"asked_by,omitempty"`
+	Model      string    `json:"model,omitempty"`
+	Status     string    `json:"status"` // "running", "done", "failed", "stopped"
+	Answer     string    `json:"answer,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	FinishedAt time.Time `json:"finished_at,omitempty"`
+}
+
+func parseFollowUps(raw string) []frontierFollowUp {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []frontierFollowUp
+	if json.Unmarshal([]byte(raw), &out) != nil {
+		return nil
+	}
+	return out
+}
+
+func (s *Server) upsertFollowUp(caseUUID, nodeID string, entry frontierFollowUp) error {
+	vals, _ := s.st.CaseValues(caseUUID)
+	list := parseFollowUps(vals["merge_ready:followups"])
+	updated := false
+	for i := range list {
+		if list[i].RunID == entry.RunID && entry.RunID != 0 {
+			if entry.Question != "" {
+				list[i].Question = entry.Question
+			}
+			if entry.AskedBy != "" {
+				list[i].AskedBy = entry.AskedBy
+			}
+			if entry.Model != "" {
+				list[i].Model = entry.Model
+			}
+			if entry.Status != "" && !(list[i].Status == "done" && entry.Status == "running") {
+				list[i].Status = entry.Status
+			}
+			if entry.Answer != "" {
+				list[i].Answer = entry.Answer
+			}
+			if !entry.FinishedAt.IsZero() {
+				list[i].FinishedAt = entry.FinishedAt
+			}
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		if entry.CreatedAt.IsZero() {
+			entry.CreatedAt = s.clockNow().UTC()
+		}
+		list = append(list, entry)
+	}
+	b, err := json.Marshal(list)
+	if err != nil {
+		return err
+	}
+	return s.st.SetCaseValue(caseUUID, "merge_ready:followups", string(b), nodeID)
+}
+
+// findFollowUpEventNode returns the node ID of a linked PR Follow-up event block on ws's live PR
+// canvas, or "" when none is configured (canvas-first opt-in).
+func (s *Server) findFollowUpEventNode(ws *store.Workspace) string {
+	if ws == nil {
+		return ""
+	}
+	wf, err := s.st.Workflow(ws.ID, workflow.PR)
+	if err != nil || wf == nil || !wf.Live || wf.Graph == "" {
+		return ""
+	}
+	var g workflow.Graph
+	if json.Unmarshal([]byte(wf.Graph), &g) != nil {
+		return ""
+	}
+	linked := map[string]bool{}
+	for _, l := range g.Links {
+		linked[l.From] = true
+	}
+	for _, n := range g.Nodes {
+		if n.Type == workflow.PRFollowUp && linked[n.ID] {
+			return n.ID
+		}
+	}
+	return ""
+}
+
+// startPRFollowUpWorkflow starts a live PR workflow run from a canvas PR Follow-up event block,
+// passing the maintainer's question via trigger_data ({run:question}, {run:requested_by}).
+func (s *Server) startPRFollowUpWorkflow(ctx context.Context, ws *store.Workspace, eventNode string, number int, question, requestedBy string, by *store.User) (int64, error) {
+	_, g, err := s.loadWorkflow(ws, workflow.PR)
+	if err != nil {
+		return 0, err
+	}
+	var ev *workflow.Node
+	for i := range g.Nodes {
+		if g.Nodes[i].ID == eventNode && g.Nodes[i].Type == workflow.PRFollowUp {
+			ev = &g.Nodes[i]
+			break
+		}
+	}
+	if ev == nil {
+		return 0, errors.New("no linked PR Follow-up block found on the Pull Request workflow canvas")
+	}
+	it, err := s.loadItem(ctx, ws, workflow.PR, number)
+	if err != nil {
+		return 0, err
+	}
+	s.refreshIndexedItem(ctx, ws, it)
+	rs := &runState{ws: ws, g: g, it: it, builtIn: it.values(ws), tags: map[string]string{}, by: by}
+	rs.builtIn["repo:opt_out"] = s.optOut(ws)
+	rs.builtIn["run:question"] = question
+	rs.builtIn["run:requested_by"] = requestedBy
+	if c, cerr := s.st.CaseByNumber(ws.ID, number); cerr == nil {
+		if rs.tags, err = s.st.CaseValues(c.UUID); err != nil {
+			return 0, err
+		}
+		restoreRunPatch(rs)
+	}
+	if c, cerr := s.st.Charter(ws.ID, 0); cerr == nil {
+		rs.builtIn["charter"] = c.Body
+	}
+	rs.builtIn["machines"] = s.machinesSummary(ws)
+	graphBytes, _ := json.Marshal(g)
+	ids := make([]string, 0, len(g.Nodes))
+	for _, n := range g.Nodes {
+		ids = append(ids, n.ID)
+	}
+	trigBytes, _ := json.Marshal(followUpTrigger{Question: question, RequestedBy: requestedBy})
+	excerpt := strings.Join(strings.Fields(question), " ")
+	if len(excerpt) > 120 {
+		excerpt = excerpt[:117] + "…"
+	}
+	r := store.WorkflowRun{
+		WorkspaceID: ws.ID,
+		Kind:        workflow.PR,
+		EventNode:   eventNode,
+		Item:        number,
+		HeadSHA:     "", // follow-up investigations never alter ReviewedSHA or review round count
+		TriggerData: string(trigBytes),
+		Graph:       string(graphBytes),
+		Note:        fmt.Sprintf("Frontier follow-up requested by %s: %s", requestedBy, excerpt),
+	}
+	id, queued, err := s.admit(r, ids, by)
+	if err != nil {
+		return 0, err
+	}
+	if queued {
+		return id, nil
+	}
+	run, err := s.st.WorkflowRun(id)
+	if err != nil {
+		s.st.FinishWorkflowRun(id, "failed")
+		s.releaseSlot(id)
+		return 0, err
+	}
+	rs.run = run
+	s.launch(rs)
+	return id, nil
+}
+
+// graphHasLinkedMergeQueue reports whether g contains at least one main review MergeQueue node
+// (ReviewReport != "") with an incoming link.
 func graphHasLinkedMergeQueue(g workflow.Graph) bool {
 	hasIncoming := map[string]bool{}
 	for _, l := range g.Links {
 		hasIncoming[l.To] = true
 	}
 	for _, n := range g.Nodes {
-		if n.Type == workflow.MergeQueue && hasIncoming[n.ID] {
+		if n.Type != workflow.MergeQueue || !hasIncoming[n.ID] {
+			continue
+		}
+		if mq, err := workflow.SettingsOf(n, workflow.DefaultMergeQueue()); err == nil && strings.TrimSpace(mq.ReviewReport) != "" {
 			return true
 		}
 	}
@@ -60,8 +235,8 @@ func graphHasLinkedMergeQueue(g workflow.Graph) bool {
 
 // mergeQueueConfig returns the active Discord merge-queue channel, maintainer role ID, and non-bot
 // chat purge window (hours; 0 = disabled) for wsID. It reads the workspace's PR canvas linked
-// MergeQueue block first (canvas-first), falling back to legacy Workspace Settings only when no
-// linked MergeQueue block exists on the PR canvas.
+// review MergeQueue block first (canvas-first), ignoring follow-up-only MergeQueue blocks and
+// falling back to legacy Workspace Settings only when no linked review MergeQueue block exists.
 func (s *Server) mergeQueueConfig(wsID int64) (channelID, roleID string, purgeHours int, fromCanvas bool) {
 	if wf, err := s.st.Workflow(wsID, workflow.PR); err == nil && wf != nil && wf.Graph != "" {
 		var g workflow.Graph
@@ -75,7 +250,7 @@ func (s *Server) mergeQueueConfig(wsID int64) (channelID, roleID string, purgeHo
 					continue
 				}
 				mq, err := workflow.SettingsOf(n, workflow.DefaultMergeQueue())
-				if err != nil {
+				if err != nil || strings.TrimSpace(mq.ReviewReport) == "" {
 					continue
 				}
 				if !wf.Live || mq.Trial {
@@ -151,6 +326,31 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 	}
 	if err != nil {
 		return stepOutcome{err: err}
+	}
+	// Additive Follow-up mode: append to merge_ready:followups without overwriting the main review.
+	if strings.TrimSpace(mq.FollowUp) != "" {
+		ans := render(mq.FollowUp)
+		if ans != "" {
+			q := strings.TrimSpace(values["run:question"])
+			if q == "" {
+				q = workflow.DisplayName(n)
+			}
+			entry := frontierFollowUp{
+				RunID:      rs.run.ID,
+				Question:   q,
+				AskedBy:    strings.TrimSpace(values["run:requested_by"]),
+				Model:      firstCleanModel(values["input.model"]),
+				Status:     "done",
+				Answer:     ans,
+				FinishedAt: s.clockNow().UTC(),
+			}
+			if err := s.upsertFollowUp(c.UUID, n.ID, entry); err != nil {
+				return stepOutcome{err: err}
+			}
+		}
+		if strings.TrimSpace(mq.ReviewReport) == "" {
+			return stepOutcome{port: "out", output: "Appended Frontier Follow-up to Merge Ready", note: "follow-up appended to scorecard; existing review preserved"}
+		}
 	}
 	for _, b := range bindings {
 		if !b.configured {

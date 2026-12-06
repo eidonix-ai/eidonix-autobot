@@ -586,6 +586,8 @@ var commonTags = []Tag{
 	{"run:super_review_url", "one-time public link to re-run the final review on a stronger model (empty on Super Agent or dry runs)", true},
 	{"run:super_review_callout", "markdown callout with the one-time SuperAgent Review link (empty on Super Agent or dry runs)", true},
 	{"run:review_credit", "muted footnote naming the reviewing model, with a green Frontier Review badge when reviewed by the Super Agent", true},
+	{"run:question", "maintainer follow-up question submitted from Ask Frontier Follow-up on Merge Ready", true},
+	{"run:requested_by", "username of the maintainer who requested this follow-up run", true},
 	{"loop:attempt", "current attempt number inside a Loop (1 on first pass, 2 on first retry, ...)", true},
 	{"loop:feedback", "feedback passed by a Loop block when jumping back to its target", true},
 }

@@ -80,6 +80,20 @@
     busyLabel: 'Starting review…',
   });
 
+  wireModal({
+    dialogId: 'followup-dialog',
+    openSel: '[data-followup-open]',
+    titleSel: '[data-followup-title]',
+    subSel: '[data-followup-sub]',
+    inputSel: 'textarea[name="question"]',
+    cancelSel: '[data-followup-cancel]',
+    presetSel: '[data-followup-preset]',
+    presetKey: 'followupPreset',
+    defaultTitle: 'Ask Frontier Follow-up',
+    submitLabel: 'Ask Frontier Follow-up',
+    busyLabel: 'Starting follow-up…',
+  });
+
   document.querySelectorAll('form[data-confirm]').forEach(function (f) {
     f.addEventListener('submit', function (e) {
       if (!window.confirm(f.dataset.confirm)) {

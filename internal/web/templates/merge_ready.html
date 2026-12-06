@@ -262,7 +262,7 @@
               <a href="{{.CaseURL}}" target="_blank" rel="noopener noreferrer">Case File ↗</a>
               {{if .RunURL}}<a href="{{.RunURL}}" target="_blank" rel="noopener noreferrer">Run #{{.LatestRunID}} ↗</a>{{end}}
             </div>
-            {{if or .FullSummaryHTML .HasValueProp}}
+            {{if or .FullSummaryHTML .HasValueProp .FollowUps}}
             <div class="sc-drawer-stack">
               {{if .FullSummaryHTML}}
               <details class="sc-drawer-row">
@@ -274,6 +274,15 @@
               <details class="sc-drawer-row">
                 <summary>Value Proposition</summary>
                 <div class="sc-drawer-body markdown">{{.ValuePropHTML}}</div>
+              </details>
+              {{end}}
+              {{range .FollowUps}}
+              <details class="sc-drawer-row">
+                <summary><span class="sc-stat {{.StatusTone}}">{{if eq .Status "done"}}Done{{else if or (eq .Status "running") (eq .Status "queued")}}Running{{else}}{{.Status}}{{end}}</span> Frontier Follow-up: {{.ShortQuestion}}{{if .Model}} <span class="muted">({{.Model}})</span>{{end}}</summary>
+                <div class="sc-drawer-body markdown">
+                  <p><strong>Question{{if .AskedBy}} (asked by {{.AskedBy}}){{end}}:</strong> {{.Question}}{{if .RunURL}} · <a href="{{.RunURL}}" target="_blank" rel="noopener noreferrer">Run #{{.RunID}} ↗</a>{{end}}</p>
+                  {{if .AnswerHTML}}{{.AnswerHTML}}{{else}}<p class="muted">Investigation in progress — open the workflow run link above to watch live output.</p>{{end}}
+                </div>
               </details>
               {{end}}
             </div>
@@ -351,8 +360,10 @@
       <div class="sc-action-group">
         <button type="button" class="btn-blue" data-rework-open data-action="{{.WorkspacePath}}/merge-ready/{{.Number}}/rework" data-heading="Request Re-Work — [{{.RepoShort}}] #{{.Number}}" data-pr-title="{{.Title}}">Request Re-Work</button>
 
-        {{if .CanSuperReview}}
+        {{if and .CanSuperReview (not .AlreadySuper)}}
         <button type="button" class="btn-purple" data-frontier-open data-action="{{.WorkspacePath}}/merge-ready/{{.Number}}/super-review" data-heading="Frontier Review{{if .SuperModelLabel}} ({{.SuperModelLabel}}){{end}} — [{{.RepoShort}}] #{{.Number}}" data-pr-title="{{.Title}}" title="Run Frontier Review using {{.SuperModelLabel}} with optional steering">Frontier Review{{if .SuperModelLabel}} ({{.SuperModelLabel}}){{end}}</button>
+        {{else if .CanFollowUp}}
+        <button type="button" class="btn-purple" data-followup-open data-action="{{.WorkspacePath}}/merge-ready/{{.Number}}/followup" data-heading="Ask Frontier Follow-up{{if .SuperModelLabel}} ({{.SuperModelLabel}}){{end}} — [{{.RepoShort}}] #{{.Number}}" data-pr-title="{{.Title}}" title="Ask {{.SuperModelLabel}} a targeted follow-up question without overwriting the existing review">Ask Frontier Follow-up</button>
         {{end}}
 
         {{if .HasConflicts}}
@@ -438,6 +449,31 @@
     <footer class="mr-modal-foot">
       <button type="button" class="secondary" data-frontier-cancel>Cancel</button>
       <button type="submit">Start Frontier Review</button>
+    </footer>
+  </form>
+</dialog>
+
+<dialog id="followup-dialog" class="mr-modal" aria-labelledby="followup-dialog-title">
+  <form method="post" action="">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="from" value="{{.BasePath}}">
+    <header class="mr-modal-head">
+      <h2 id="followup-dialog-title" data-followup-title>Ask Frontier Follow-up</h2>
+      <p data-followup-sub></p>
+    </header>
+    <div class="mr-modal-body">
+      <p class="hint">Ask a targeted follow-up question for your Pull Request canvas's <strong>PR Follow-up</strong> chain to investigate against this PR and the codebase. The answer is appended as a new collapsible drawer on this card without overwriting the existing review or posting to GitHub.</p>
+      <div class="mr-modal-presets" aria-label="Quick follow-up prompts">
+        <button type="button" data-followup-preset="Investigate interactions with adjacent subsystems and callers across the repository.">Cross-subsystem impact</button>
+        <button type="button" data-followup-preset="Trace edge cases, concurrency races, and failure/shutdown paths.">Edge cases &amp; races</button>
+        <button type="button" data-followup-preset="Check hot-path performance, memory allocations, and regression risks.">Hot-path performance</button>
+        <button type="button" data-followup-preset="Audit test coverage and verify whether the new tests actually catch regressions.">Test coverage audit</button>
+      </div>
+      <textarea name="question" required placeholder="What should the Frontier model investigate? (e.g., check interaction with selene prefix cache shutdown)…"></textarea>
+    </div>
+    <footer class="mr-modal-foot">
+      <button type="button" class="secondary" data-followup-cancel>Cancel</button>
+      <button type="submit">Ask Frontier Follow-up</button>
     </footer>
   </form>
 </dialog>

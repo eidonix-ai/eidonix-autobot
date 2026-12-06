@@ -208,7 +208,7 @@ func (s *Server) nodeTemplates(n workflow.Node, kind string) []string {
 		}
 	case workflow.MergeQueue:
 		if mq, err := workflow.SettingsOf(n, workflow.DefaultMergeQueue()); err == nil {
-			return []string{mq.ReviewReport, mq.ReviewSummary, mq.ValueProp, mq.MergeRisk, mq.AuthorContext, mq.TestReport}
+			return []string{mq.ReviewReport, mq.ReviewSummary, mq.ValueProp, mq.MergeRisk, mq.AuthorContext, mq.TestReport, mq.FollowUp}
 		}
 	}
 	return nil
@@ -782,6 +782,7 @@ func adaptCopiedNode(src workflow.Node, fromKind, toKind string) (workflow.Node,
 		mq.MergeRisk = swap(mq.MergeRisk)
 		mq.AuthorContext = swap(mq.AuthorContext)
 		mq.TestReport = swap(mq.TestReport)
+		mq.FollowUp = swap(mq.FollowUp)
 		out.Settings, err = json.Marshal(mq)
 		return out, err
 	case workflow.Classify:
@@ -1518,7 +1519,7 @@ func (s *Server) saveNodeSettings(w http.ResponseWriter, r *http.Request) {
 	case workflow.MergeQueue:
 		mq := workflow.MergeQueueFromForm(f.Get)
 		if err = mq.Check(); err == nil {
-			err = g.CheckNodeTemplates(kind, n.ID, mq.ReviewReport, mq.ReviewSummary, mq.ValueProp, mq.MergeRisk, mq.AuthorContext, mq.TestReport)
+			err = g.CheckNodeTemplates(kind, n.ID, mq.ReviewReport, mq.ReviewSummary, mq.ValueProp, mq.MergeRisk, mq.AuthorContext, mq.TestReport, mq.FollowUp)
 		}
 		settings = mq
 	case workflow.Junction:

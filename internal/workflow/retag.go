@@ -159,7 +159,7 @@ func Retag(n Node, kind, old, new string) (Node, bool) {
 		if err != nil {
 			return n, false
 		}
-		fix(&s.ReviewReport, &s.ReviewSummary, &s.ValueProp, &s.MergeRisk, &s.AuthorContext, &s.TestReport)
+		fix(&s.ReviewReport, &s.ReviewSummary, &s.ValueProp, &s.MergeRisk, &s.AuthorContext, &s.TestReport, &s.FollowUp)
 		settings = s
 	case Classify:
 		s, err := SettingsOf(n, DefaultClassify(kind))

@@ -275,7 +275,7 @@ nav.tabs a.on { color: var(--text); border-color: var(--line); background: var(-
 /* A block whose templates use a tag the rules do not allow: a red border and the reason, in red. */
 .wf-canvas .drawflow .drawflow-node.wf-problem { border-color: var(--error); border-width: 2px; }
 .wf-canvas .wf-problem .wf-sub { color: var(--error); font-weight: 600; }
-.wf-pr_ready, .wf-pr_draft, .wf-pr_activity, .wf-pr_backlog, .wf-pr_conflict, .wf-issue_opened, .wf-issue_backlog, .wf-discord_mention, .wf-lfa_kickoff { border-left: 4px solid #2ea043 !important; }
+.wf-pr_ready, .wf-pr_draft, .wf-pr_activity, .wf-pr_backlog, .wf-pr_conflict, .wf-pr_followup, .wf-issue_opened, .wf-issue_backlog, .wf-discord_mention, .wf-lfa_kickoff { border-left: 4px solid #2ea043 !important; }
 .wf-pr_super_review, .wf-model_override { border-left: 4px solid #8957e5 !important; }
 .wf-merge_queue { border-left: 4px solid #1f6feb !important; }
 .wf-close_pr { border-left: 4px solid #d29922 !important; }

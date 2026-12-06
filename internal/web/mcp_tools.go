@@ -1947,6 +1947,7 @@ func (s *Server) execSingleStepTest(ctx context.Context, ws *store.Workspace, ki
 			"merge_risk":      workflow.Render(st.MergeRisk, values),
 			"author_context":  workflow.Render(st.AuthorContext, values),
 			"test_report":     workflow.Render(st.TestReport, values),
+			"follow_up":       workflow.Render(st.FollowUp, values),
 		}, nil
 	case workflow.ClosePRSettings:
 		return map[string]any{
