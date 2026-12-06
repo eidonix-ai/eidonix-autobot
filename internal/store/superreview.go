@@ -153,6 +153,12 @@ func (s *Store) StartClonedWorkflowRun(r WorkflowRun, steps map[string]WorkflowS
 // draft-only runs), used to populate {run:round} (1 for first review, 2+ for re-reviews).
 func (s *Store) CompletedReviewCount(workspaceID int64, kind string, item int) int {
 	var n int
+	if kind == "pr" {
+		_ = s.db.QueryRow(`SELECT count(*) FROM workflow_runs
+			WHERE workspace_id = ? AND kind = ? AND item = ? AND dry_run = 0 AND status = 'done' AND head_sha != ''`,
+			workspaceID, kind, item).Scan(&n)
+		return n
+	}
 	_ = s.db.QueryRow(`SELECT count(*) FROM workflow_runs
 		WHERE workspace_id = ? AND kind = ? AND item = ? AND dry_run = 0 AND status = 'done'`,
 		workspaceID, kind, item).Scan(&n)

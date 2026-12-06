@@ -524,9 +524,8 @@ func (s *Server) drive(rs *runState) {
 	if rs.builtIn["loop:attempt"] == "" {
 		rs.builtIn["loop:attempt"] = "1"
 	}
-	if rs.builtIn == nil {
-		rs.builtIn = map[string]string{}
-	}
+	rs.builtIn["case:tags"] = nonEmptyTagList(rs.tags)
+	rs.builtIn["run:has_value_prop"] = hasCompletedValueProp(rs.tags)
 	if trig := runTriggerTag(rs.g, rs.run); trig != "" {
 		rs.builtIn["run:trigger"] = trig
 	}
@@ -1925,4 +1924,40 @@ func (s *Server) workflowRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.render(w, r, http.StatusOK, "workflow_run.html", data)
+}
+
+// nonEmptyTagList returns a sorted comma-separated list of keys in tags whose value has
+// non-whitespace text, exposed as the built-in {case:tags} tag for Condition routing.
+func nonEmptyTagList(tags map[string]string) string {
+	if len(tags) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(tags))
+	for k, v := range tags {
+		if strings.TrimSpace(v) != "" {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	return strings.Join(keys, ",")
+}
+
+// hasCompletedValueProp reports "yes" when the case already has a non-empty value_proposition.report
+// that either passed decide_value ("yes") or already reached a completed review (e.g. via maintainer
+// bypass), and "no" otherwise. Exposed as {run:has_value_prop} so "Skip Value on Re-review?" never
+// skips Value Proposition on draft-only or backfilled PRs, and rejected PRs re-evaluate on pushes.
+func hasCompletedValueProp(tags map[string]string) string {
+	if strings.TrimSpace(tags["value_proposition.report"]) == "" {
+		return "no"
+	}
+	if dv := strings.TrimSpace(tags["decide_value"]); dv != "" {
+		first, _, _ := strings.Cut(dv, "\n")
+		if strings.EqualFold(strings.TrimSpace(first), "yes") {
+			return "yes"
+		}
+	}
+	if strings.TrimSpace(tags["final_review.report"]) != "" || strings.TrimSpace(tags["re_review.report"]) != "" {
+		return "yes"
+	}
+	return "no"
 }

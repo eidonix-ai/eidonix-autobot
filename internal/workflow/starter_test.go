@@ -94,6 +94,19 @@ func TestStarterGraphsValid(t *testing.T) {
 					if err := g.CheckNodeTemplates(kind, n.ID, s.Message); err != nil {
 						t.Fatalf("node %s templates: %v", n.ID, err)
 					}
+				case Condition:
+					s, err := SettingsOf(n, DefaultCondition())
+					if err != nil {
+						t.Fatalf("node %s condition parse: %v", n.ID, err)
+					}
+					if err := s.Check(kind); err != nil {
+						t.Fatalf("node %s condition check: %v", n.ID, err)
+					}
+					if s.Tag != "" {
+						if err := g.CheckOutputRef(kind, n.ID, s.Tag); err != nil {
+							t.Fatalf("node %s condition tag: %v", n.ID, err)
+						}
+					}
 				case ModelOverride:
 					s, err := SettingsOf(n, DefaultModelOverride())
 					if err != nil || s.Check() != nil {

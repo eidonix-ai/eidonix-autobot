@@ -360,8 +360,8 @@ Never suggest deleting a safety guard, compatibility shim, barrier, or explicit 
 			})},
 			{ID: "prrerevcond1", Type: Condition, Name: "Is Re-review?", X: 2672, Y: -270, Settings: mustRaw(ConditionSettings{
 				Match:  "all",
-				Tag:    "run:trigger",
-				TagHas: "activity",
+				Tag:    "case:tags",
+				TagHas: "final_review.report",
 			})},
 			{ID: "prverifyadj1", Type: Agent, Name: "Final review", X: 2960, Y: -420, Settings: mustRaw(AgentSettings{
 				Persona:         "custom",
@@ -553,8 +553,8 @@ Head commit: {pr:head_sha}
 			{ID: "prverifyjnc1", Type: Junction, Name: "Gather Final Review", X: 3300, Y: -280},
 			{ID: "prvalskip001", Type: Condition, Name: "Skip Value on Re-review?", X: -217, Y: -231, Settings: mustRaw(ConditionSettings{
 				Match:  "all",
-				Tag:    "run:trigger",
-				TagHas: "activity",
+				Tag:    "run:has_value_prop",
+				TagHas: "yes",
 			})},
 			{ID: "opt2clsin001", Type: Classify, Name: "Classify intake", X: 64, Y: -738, Settings: mustRaw(ClassifySettings{
 				OutputTo:  "classify_intake",
