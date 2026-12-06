@@ -116,7 +116,8 @@ type modelBackendView struct {
 	IsTunnel      bool
 	TunnelOnline  bool
 	TunnelWorkers int
-	InFlight      int
+	ModelInFlight int // active calls specifically for THIS model on this provider
+	ProvInFlight  int // total active calls across all models on this provider
 	MaxConcurrent int
 	CoolingDown   bool
 	StatusTone    string
@@ -240,13 +241,14 @@ func (s *Server) buildWorkspaceRouting(u *store.User, allProvs map[int64]*store.
 			if isTun {
 				tw = s.infTunnel.OnlineWorkers(m.ProviderID)
 			}
+			modelInFlight := snap.ByModel[m.Model]
 			tone := "ok"
 			switch {
 			case isTun && tw == 0:
 				tone = "warn"
 			case !snap.CoolUntil.IsZero():
 				tone = "err"
-			case snap.InFlight > 0:
+			case modelInFlight > 0:
 				tone = "busy"
 			}
 			grp.Backends = append(grp.Backends, modelBackendView{
@@ -256,12 +258,13 @@ func (s *Server) buildWorkspaceRouting(u *store.User, allProvs map[int64]*store.
 				IsTunnel:      isTun,
 				TunnelOnline:  tw > 0,
 				TunnelWorkers: tw,
-				InFlight:      snap.InFlight,
+				ModelInFlight: modelInFlight,
+				ProvInFlight:  snap.InFlight,
 				MaxConcurrent: m.MaxConcurrent,
 				CoolingDown:   !snap.CoolUntil.IsZero(),
 				StatusTone:    tone,
 			})
-			grp.InFlight += snap.InFlight
+			grp.InFlight += modelInFlight
 			if m.MaxConcurrent <= 0 {
 				grp.Unlimited = true
 			} else {

@@ -193,8 +193,8 @@
             </div>
             <div class="prov-chip-row">
               {{range .Backends}}
-              {{if .CanView}}<a href="/providers/{{.ProviderID}}" class="prov-chip tone-{{.StatusTone}}">{{else}}<span class="prov-chip tone-{{.StatusTone}}">{{end}}
-                {{.ProviderName}}{{if .IsTunnel}}{{if .TunnelOnline}} (tunnel:{{.TunnelWorkers}}){{else}} (offline){{end}}{{end}}{{if .MaxConcurrent}} · {{.InFlight}}/{{.MaxConcurrent}}{{else if .InFlight}} · {{.InFlight}}{{end}}
+              {{if .CanView}}<a href="/providers/{{.ProviderID}}" class="prov-chip tone-{{.StatusTone}}"{{if .ProvInFlight}} title="Provider total load: {{.ProvInFlight}}{{if .MaxConcurrent}}/{{.MaxConcurrent}}{{end}}"{{end}}>{{else}}<span class="prov-chip tone-{{.StatusTone}}">{{end}}
+                {{.ProviderName}}{{if .IsTunnel}}{{if .TunnelOnline}} (tunnel:{{.TunnelWorkers}}){{else}} (offline){{end}}{{end}}{{if .ModelInFlight}} · {{.ModelInFlight}} active{{if .MaxConcurrent}} (cap {{.MaxConcurrent}}){{end}}{{else if .MaxConcurrent}} · cap {{.MaxConcurrent}}{{end}}
               {{if .CanView}}</a>{{else}}</span>{{end}}
               {{end}}
             </div>
@@ -209,11 +209,11 @@
       {{if .CanvasSlots}}
       <div class="prov-ws-group">
         <h4>Live Canvas Routing</h4>
-        <div class="prov-chip-row">
+        <ul class="prov-canvas-list">
           {{range .CanvasSlots}}
-          <span class="prov-chip tone-{{.Tone}}"><strong>{{.Kind}} {{.Role}}:</strong> {{.Target}}</span>
+          <li class="prov-canvas-row tone-{{.Tone}}"><strong>{{.Kind}} {{.Role}}</strong><span>{{.Target}}</span></li>
           {{end}}
-        </div>
+        </ul>
       </div>
       {{end}}
 

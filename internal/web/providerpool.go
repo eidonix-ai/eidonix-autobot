@@ -26,6 +26,7 @@ const defaultPoolWaitCap = 30 * time.Second
 
 type providerState struct {
 	inFlight  int
+	byModel   map[string]int
 	lastSeq   uint64
 	fails     int
 	coolUntil time.Time
@@ -35,6 +36,7 @@ type providerState struct {
 // providerSnapshot is a provider's live load and health, shown on the provider settings page.
 type providerSnapshot struct {
 	InFlight  int
+	ByModel   map[string]int
 	CoolUntil time.Time
 	LastErr   string
 }
@@ -80,6 +82,14 @@ func (p *providerPool) snapshot(id int64) providerSnapshot {
 		return providerSnapshot{}
 	}
 	snap := providerSnapshot{InFlight: st.inFlight}
+	if len(st.byModel) > 0 {
+		snap.ByModel = make(map[string]int, len(st.byModel))
+		for k, v := range st.byModel {
+			if v > 0 {
+				snap.ByModel[k] = v
+			}
+		}
+	}
 	if p.now().Before(st.coolUntil) {
 		snap.CoolUntil = st.coolUntil
 		snap.LastErr = st.lastErr
@@ -107,7 +117,7 @@ func (p *providerPool) acquire(ctx context.Context, candidates []store.Available
 		p.mu.Lock()
 		chosen, ok := p.pickLocked(eligible, false)
 		if ok {
-			release := p.claimLocked(chosen.ProviderID)
+			release := p.claimLocked(chosen.ProviderID, chosen.Model)
 			p.mu.Unlock()
 			return chosen, release, nil
 		}
@@ -119,7 +129,7 @@ func (p *providerPool) acquire(ctx context.Context, candidates []store.Available
 			if waitCap <= 0 {
 				p.mu.Lock()
 				chosen, _ := p.pickLocked(eligible, true)
-				release := p.claimLocked(chosen.ProviderID)
+				release := p.claimLocked(chosen.ProviderID, chosen.Model)
 				p.mu.Unlock()
 				return chosen, release, nil
 			}
@@ -136,32 +146,44 @@ func (p *providerPool) acquire(ctx context.Context, candidates []store.Available
 		case <-deadline:
 			p.mu.Lock()
 			chosen, _ := p.pickLocked(eligible, true)
-			release := p.claimLocked(chosen.ProviderID)
+			release := p.claimLocked(chosen.ProviderID, chosen.Model)
 			p.mu.Unlock()
 			return chosen, release, nil
 		}
 	}
 }
 
-func (p *providerPool) claimLocked(id int64) func(error) {
+func (p *providerPool) claimLocked(id int64, model string) func(error) {
 	st := p.stateLocked(id)
 	st.inFlight++
+	if model != "" {
+		if st.byModel == nil {
+			st.byModel = map[string]int{}
+		}
+		st.byModel[model]++
+	}
 	p.seq++
 	st.lastSeq = p.seq
 	var once sync.Once
 	return func(err error) {
 		once.Do(func() {
-			p.release(id, err)
+			p.release(id, model, err)
 		})
 	}
 }
 
-func (p *providerPool) release(id int64, err error) {
+func (p *providerPool) release(id int64, model string, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	st := p.stateLocked(id)
 	if st.inFlight > 0 {
 		st.inFlight--
+	}
+	if model != "" && st.byModel[model] > 0 {
+		st.byModel[model]--
+		if st.byModel[model] == 0 {
+			delete(st.byModel, model)
+		}
 	}
 	if err == nil {
 		st.fails = 0
