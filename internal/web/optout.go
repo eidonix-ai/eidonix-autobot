@@ -118,6 +118,14 @@ func (s *Server) stopRule(ctx context.Context, ws *store.Workspace, token string
 	if id, _ := s.identity(ws); id != nil {
 		login = id.Login
 	}
+	assocByUser := map[string]string{}
+	if it != nil {
+		for _, c := range it.comments {
+			if c.Author != "" && c.Association != "" {
+				assocByUser[strings.ToLower(c.Author)] = c.Association
+			}
+		}
+	}
 	return func(author string) bool {
 		switch {
 		case login != "" && strings.EqualFold(author, login):
@@ -126,6 +134,9 @@ func (s *Server) stopRule(ctx context.Context, ws *store.Workspace, token string
 			return true
 		}
 		role, err := s.gh.Role(ctx, token, ws.Name, author)
+		if err != nil && isCollaboratorPermDenied(err) {
+			return associationWrites(assocByUser[strings.ToLower(author)])
+		}
 		return err == nil && writes(role)
 	}
 }

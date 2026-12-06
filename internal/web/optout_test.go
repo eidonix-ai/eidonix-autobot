@@ -1,7 +1,9 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -312,5 +314,42 @@ func TestQueuedRunStoppedOnOptOutAtDequeue(t *testing.T) {
 	r3, _ := e.st.WorkflowRun(run3)
 	if r3.Status != "done" {
 		t.Fatalf("PR 3 (explicit @flare-autobot after #autobot:ignore must win): status=%q, want done", r3.Status)
+	}
+}
+
+type triageOnlyGH struct{ fakeGitHub }
+
+func (triageOnlyGH) Role(context.Context, string, string, string) (string, error) {
+	return "", errors.New("GitHub refused: Must have push access to view collaborator permission.")
+}
+
+// When the workspace's GitHub bot intentionally holds Triage permission (not Push), GitHub refuses
+// /collaborators/{user}/permission with 403 "Must have push access to view collaborator permission."
+// Autobot must fall back cleanly to author_association without failing polling or opt-out checks.
+func TestTriageRoleCollaboratorFallback(t *testing.T) {
+	e := newEnv(t)
+	e.ui.gh = triageOnlyGH{}
+	derek := e.user("derek", true)
+	ws, _ := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+
+	it := &item{
+		kind: workflow.PR, number: 5, author: "alice",
+		comments: []github.Comment{
+			{Author: "maint", Association: "MEMBER", Body: "#autobot:ignore"},
+			{Author: "stranger", Association: "NONE", Body: "#autobot:ignore"},
+		},
+	}
+	rule := e.ui.stopRule(t.Context(), ws, "tok-good", it)
+	if !rule("alice") {
+		t.Fatal("PR author should always be trusted")
+	}
+	if !rule("maint") {
+		t.Fatal("MEMBER should be trusted via author_association fallback when Role() requires push access")
+	}
+	if rule("stranger") {
+		t.Fatal("NONE association must not be trusted")
+	}
+	if rule("flare-autobot") {
+		t.Fatal("bot itself must never be trusted")
 	}
 }

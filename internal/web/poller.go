@@ -839,9 +839,14 @@ func (pw *pollWS) facts(ctx context.Context, kind string, n workflow.Node, ev wo
 		if ev.SkipMaintain {
 			role, err := pw.role(ctx, pr.Author)
 			if err != nil {
-				return f, err
+				if isCollaboratorPermDenied(err) {
+					f.MaintainerKnown, f.AuthorMaintains = true, associationWrites(pr.Association)
+				} else {
+					return f, err
+				}
+			} else {
+				f.MaintainerKnown, f.AuthorMaintains = true, writes(role)
 			}
-			f.MaintainerKnown, f.AuthorMaintains = true, writes(role)
 		}
 		if n.Type == "pr_activity" && ev.CaseExists || (n.Type != "pr_activity" && ev.Mode != "summoned") {
 			_, err := pw.s.st.CaseByNumber(pw.ws.ID, it.Number)
@@ -868,9 +873,17 @@ func (pw *pollWS) facts(ctx context.Context, kind string, n workflow.Node, ev wo
 	if err != nil {
 		return f, err
 	}
+	assocByUser := map[string]string{}
+	for _, c := range comments {
+		if c.Author != "" && c.Association != "" {
+			assocByUser[strings.ToLower(c.Author)] = c.Association
+		}
+	}
 	// Trusted is the item's author, or someone with write access. Only a comment that has the opt-out
 	// tag, or the summon phrase where summons are for the trusted only, needs it looked up.
-	trusted := func(who, text string) (bool, error) {
+	// When the bot only has Triage permission on a repo, GitHub refuses /collaborators/.../permission
+	// ("Must have push access to view collaborator permission"); fall back to author_association.
+	trusted := func(who, assoc, text string) (bool, error) {
 		if strings.EqualFold(who, f.Author) {
 			return true, nil
 		}
@@ -878,13 +891,19 @@ func (pw *pollWS) facts(ctx context.Context, kind string, n workflow.Node, ev wo
 			return false, nil
 		}
 		role, err := pw.role(ctx, who)
+		if err != nil && isCollaboratorPermDenied(err) {
+			if assoc == "" {
+				assoc = assocByUser[strings.ToLower(who)]
+			}
+			return associationWrites(assoc), nil
+		}
 		return writes(role), err
 	}
 	for _, c := range comments {
 		if pw.login != "" && strings.EqualFold(c.Author, pw.login) {
 			continue // what Autobot says itself is never an opt-out nor a summons
 		}
-		t, err := trusted(c.Author, c.Body)
+		t, err := trusted(c.Author, c.Association, c.Body)
 		if err != nil {
 			return f, err
 		}
@@ -892,7 +911,7 @@ func (pw *pollWS) facts(ctx context.Context, kind string, n workflow.Node, ev wo
 	}
 	for i, e := range f.Events {
 		if e.Kind == workflow.EvComments {
-			if f.Events[i].Trusted, err = trusted(e.Who, e.Text); err != nil {
+			if f.Events[i].Trusted, err = trusted(e.Who, assocByUser[strings.ToLower(e.Who)], e.Text); err != nil {
 				return f, err
 			}
 		}
@@ -901,6 +920,26 @@ func (pw *pollWS) facts(ctx context.Context, kind string, n workflow.Node, ev wo
 }
 
 func writes(role string) bool { return role == "write" || role == "maintain" || role == "admin" }
+
+// associationWrites reports whether GitHub's author_association identifies a repo maintainer or
+// collaborator, used when a Triage-permission bot cannot query /collaborators/{user}/permission.
+func associationWrites(assoc string) bool {
+	switch strings.ToUpper(strings.TrimSpace(assoc)) {
+	case "OWNER", "MEMBER", "COLLABORATOR":
+		return true
+	}
+	return false
+}
+
+// isCollaboratorPermDenied reports whether GitHub refused /collaborators/{user}/permission because
+// the workspace's GitHub identity intentionally holds Triage/Read rather than Push access.
+func isCollaboratorPermDenied(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "must have push access") || strings.Contains(msg, "view collaborator permission")
+}
 
 func (pw *pollWS) defaultBranch(ctx context.Context) (string, error) {
 	if pw.branch == "" {

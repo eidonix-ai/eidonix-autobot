@@ -231,6 +231,8 @@ func (s *Server) tryBacklogNode(ctx context.Context, ws *store.Workspace, kind s
 				rcancel()
 				if rerr == nil {
 					facts.MaintainerKnown, facts.AuthorMaintains = true, writes(role)
+				} else if isCollaboratorPermDenied(rerr) {
+					facts.MaintainerKnown, facts.AuthorMaintains = true, associationWrites(it.assoc)
 				}
 			}
 			ok := true
