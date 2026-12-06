@@ -633,8 +633,7 @@ func (s *Store) ReviewQueueCounts(workspaceIDs []int64) (ReviewQueueSummary, err
 // reviewer API token ID, used to derive "Reviewing (N)" status without racy busy/ready flipping.
 func (s *Store) ActiveClaimCountsByToken() (map[int64]int, error) {
 	ts := now()
-	_ = s.releaseExpiredReviewLeases(s.db, ts)
-	rows, err := s.db.Query(`SELECT claimed_token, COUNT(*) FROM review_jobs
+	rows, err := s.ro().Query(`SELECT claimed_token, COUNT(*) FROM review_jobs
 		WHERE status = 'claimed' AND claimed_token IS NOT NULL AND expires_at > ?
 		GROUP BY claimed_token`, ts)
 	if err != nil {

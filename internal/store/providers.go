@@ -172,7 +172,7 @@ func scanProvider(row scanner, extra ...any) (*Provider, error) {
 // Providers lists providers by owner then name, with how many models each permits: the owner's own
 // when ownerID is not 0, otherwise everyone's (for an admin's read-only view).
 func (s *Store) Providers(ownerID int64) ([]*Provider, error) {
-	rows, err := s.db.Query(`SELECT `+providerCols+`, (SELECT count(*) FROM provider_models m WHERE m.provider_id = p.id)`+
+	rows, err := s.ro().Query(`SELECT `+providerCols+`, (SELECT count(*) FROM provider_models m WHERE m.provider_id = p.id)`+
 		providerFrom+` WHERE ? = 0 OR p.owner_id = ? ORDER BY p.owner_id <> ?, u.username, p.name`, ownerID, ownerID, ownerID)
 	if err != nil {
 		return nil, err
@@ -193,11 +193,11 @@ func (s *Store) Providers(ownerID int64) ([]*Provider, error) {
 
 // Provider returns one provider with its permitted models, or ErrNotFound.
 func (s *Store) Provider(id int64) (*Provider, error) {
-	p, err := scanProvider(s.db.QueryRow(`SELECT `+providerCols+providerFrom+` WHERE p.id = ?`, id))
+	p, err := scanProvider(s.ro().QueryRow(`SELECT `+providerCols+providerFrom+` WHERE p.id = ?`, id))
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT model_id FROM provider_models WHERE provider_id = ? ORDER BY model_id`, id)
+	rows, err := s.ro().Query(`SELECT model_id FROM provider_models WHERE provider_id = ? ORDER BY model_id`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -497,7 +497,7 @@ const (
 // SearchProviders lists the web search providers a workspace may use, by name, by the same rule as
 // its models.
 func (s *Store) SearchProviders(workspaceID int64) ([]AvailableModel, error) {
-	rows, err := s.db.Query(`SELECT p.id, p.name, p.owner_id, `+authorName+`, p.kind`+lentFrom+lentWhere+
+	rows, err := s.ro().Query(`SELECT p.id, p.name, p.owner_id, `+authorName+`, p.kind`+lentFrom+lentWhere+
 		` AND p.kind IN ('`+KindTavily+`', '`+KindBrave+`') ORDER BY p.name`, workspaceID)
 	if err != nil {
 		return nil, err
@@ -518,7 +518,7 @@ func (s *Store) SearchProviders(workspaceID int64) ([]AvailableModel, error) {
 // model of every provider lent to it whose owner is still enabled and still assigned to the
 // workspace (or an admin). A provider with no permitted models, or lent nowhere, contributes nothing.
 func (s *Store) AvailableModels(workspaceID int64) ([]AvailableModel, error) {
-	rows, err := s.db.Query(`SELECT p.id, p.name, p.owner_id, `+authorName+`, p.kind, m.model_id, p.decisions_route, p.systemone_route, p.max_concurrent`+
+	rows, err := s.ro().Query(`SELECT p.id, p.name, p.owner_id, `+authorName+`, p.kind, m.model_id, p.decisions_route, p.systemone_route, p.max_concurrent`+
 		lentFrom+` JOIN provider_models m ON m.provider_id = p.id`+lentWhere+` AND p.kind NOT IN ('`+KindTavily+`', '`+KindBrave+`')
 		ORDER BY p.name, m.model_id`, workspaceID)
 	if err != nil {
@@ -540,7 +540,7 @@ func (s *Store) AvailableModels(workspaceID int64) ([]AvailableModel, error) {
 
 // ProviderLoans returns the set of workspace IDs a provider is lent to.
 func (s *Store) ProviderLoans(providerID int64) (map[int64]bool, error) {
-	rows, err := s.db.Query(`SELECT workspace_id FROM provider_loans WHERE provider_id = ?`, providerID)
+	rows, err := s.ro().Query(`SELECT workspace_id FROM provider_loans WHERE provider_id = ?`, providerID)
 	if err != nil {
 		return nil, err
 	}

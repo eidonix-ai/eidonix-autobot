@@ -408,8 +408,38 @@ CREATE TABLE contribute_invites (
 CREATE INDEX contribute_invites_active ON contribute_invites (slug) WHERE revoked_at = 0;
 `
 
+// schemaReviewerRequestTokenHashPartialUnique replaces the table-level UNIQUE constraint on
+// reviewer_requests.token_hash with a partial UNIQUE index (WHERE token_hash != '') so approving
+// or rejecting multiple requests can wipe token_hash to '' without colliding on the second row.
+const schemaReviewerRequestTokenHashPartialUnique = `
+CREATE TABLE reviewer_requests_new (
+	id               INTEGER PRIMARY KEY AUTOINCREMENT,
+	prefix           TEXT    NOT NULL,
+	token_hash       TEXT    NOT NULL DEFAULT '',
+	workspace_id     INTEGER NOT NULL DEFAULT 0,
+	workspace_ids    TEXT    NOT NULL DEFAULT '',
+	reviewer_discord TEXT    NOT NULL,
+	reviewer_model   TEXT    NOT NULL,
+	credit_public    INTEGER NOT NULL DEFAULT 1,
+	note             TEXT    NOT NULL DEFAULT '',
+	status           TEXT    NOT NULL DEFAULT 'pending',
+	created_at       INTEGER NOT NULL,
+	decided_by       INTEGER REFERENCES users(id) ON DELETE SET NULL,
+	decided_at       INTEGER NOT NULL DEFAULT 0,
+	token_id         INTEGER REFERENCES api_tokens(id) ON DELETE SET NULL
+);
+INSERT INTO reviewer_requests_new
+	(id, prefix, token_hash, workspace_id, workspace_ids, reviewer_discord, reviewer_model, credit_public, note, status, created_at, decided_by, decided_at, token_id)
+	SELECT id, prefix, token_hash, workspace_id, workspace_ids, reviewer_discord, reviewer_model, credit_public, note, status, created_at, decided_by, decided_at, token_id
+	FROM reviewer_requests;
+DROP TABLE reviewer_requests;
+ALTER TABLE reviewer_requests_new RENAME TO reviewer_requests;
+CREATE INDEX reviewer_requests_status ON reviewer_requests (status, created_at DESC);
+CREATE UNIQUE INDEX reviewer_requests_token_hash ON reviewer_requests (token_hash) WHERE token_hash != '';
+`
+
 // migrations[i] takes the schema from version i to i+1. Append only; never edit a released entry.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens, schemaMergeReadyIndexes, schemaPerfIndexes, schemaDiscordBots, schemaPRQueueState, schemaPRQueuePostTestRisk, schemaExternalReviews, schemaReviewerStatus, schemaReviewerHardeningAndContribute, schemaReviewerWorkspaceList, schemaInferenceRequests, schemaContributeHardening}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens, schemaMergeReadyIndexes, schemaPerfIndexes, schemaDiscordBots, schemaPRQueueState, schemaPRQueuePostTestRisk, schemaExternalReviews, schemaReviewerStatus, schemaReviewerHardeningAndContribute, schemaReviewerWorkspaceList, schemaInferenceRequests, schemaContributeHardening, schemaReviewerRequestTokenHashPartialUnique}
 
 const schemaV1 = `
 CREATE TABLE users (
