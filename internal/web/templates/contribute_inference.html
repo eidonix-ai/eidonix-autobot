@@ -22,8 +22,8 @@
   <div class="contrib-step">
     <span class="contrib-num">1</span>
     <div>
-      <strong>Serve an OpenAI-compatible endpoint</strong>
-      <p>Expose your local GPU server over HTTPS (for example via Cloudflare Tunnel, Tailscale Funnel, or a reverse proxy) with a bearer API key.</p>
+      <strong>Put <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">go-llm-proxy</a> in front</strong>
+      <p>We recommend <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener"><strong>go-llm-proxy</strong></a> in front of your vLLM, SGLang, llama.cpp, or Ollama server to issue a dedicated scoped API key, restrict exposed models, and monitor usage.</p>
     </div>
   </div>
   <div class="contrib-step">
@@ -52,9 +52,10 @@
         <strong>Recommended models &amp; context</strong>
       </div>
       <ul class="contrib-list">
+        <li><strong>Recommended proxy: <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">eidonix-ai/go-llm-proxy</a></strong> — lightweight single-binary proxy that sits in front of your local GPU backends with per-key model allowlists, usage monitoring, IP rate limiting, hot reload, and automatic context-window detection.</li>
         <li><strong>Fast open-weight coding models</strong> — e.g. DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3-Coder, or similar tool-calling capable models with &ge;64K context.</li>
         <li><strong>Standard API shape</strong> — any OpenAI-compatible <code>/v1/chat/completions</code> + <code>/v1/models</code> endpoint with tool calling enabled.</li>
-        <li><strong>TLS + Bearer auth</strong> — put a simple bearer token on your endpoint; Autobot encrypts your key at rest and never displays it again.</li>
+        <li><strong>TLS + scoped key</strong> — issue a dedicated Autobot key in <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">go-llm-proxy</a> (or your reverse proxy); Autobot encrypts your key at rest and never displays it again.</li>
       </ul>
     </div>
 
@@ -106,8 +107,8 @@
   </aside>
 </div>
 
-<section class="contrib-more" aria-label="Other ways to help">
-  <h2>Other ways to relieve load</h2>
+<section class="contrib-more" aria-label="Other ways to contribute">
+  <h2>Other ways to contribute</h2>
   <div class="contrib-other-grid">
     <a href="/contribute" class="panel contrib-other-card">
       <strong>Donate Frontier PR Reviews &rarr;</strong>
