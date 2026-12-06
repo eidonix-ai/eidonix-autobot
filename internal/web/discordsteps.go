@@ -126,7 +126,57 @@ func (s *Server) discordStep(ctx context.Context, rs *runState, summary bool, te
 // workspace's attached Discord bot, allowing explicit <@userID> user mentions (e.g. from
 // {pr:author_discord} herding pings) while still blocking @everyone and role pings.
 // Respects trial mode, dry runs, private repo exclusion, and never auto-opens bogus case files.
-func (s *Server) discordChannelStep(ctx context.Context, rs *runState, n workflow.Node, channelID string, trial bool, text string) stepOutcome {
+type discordAuthorRollupItem struct {
+	Number int    `json:"number"`
+	URL    string `json:"url"`
+}
+
+type discordAuthorRollup struct {
+	MessageID string                      `json:"message_id"`
+	Header    string                      `json:"header"`
+	Items     []discordAuthorRollupItem   `json:"items"`
+	UpdatedAt string                      `json:"updated_at"`
+}
+
+const discordAuthorRollupWindow = 24 * time.Hour
+
+// splitDiscordRollupHeader separates a rendered single-PR message into its reusable header line(s)
+// (everything before the bullet/URL line) so multiple PRs for the same author combine cleanly into
+// one bulleted Discord message.
+func splitDiscordRollupHeader(text string, prURL string) string {
+	lines := strings.Split(strings.ReplaceAll(strings.TrimSpace(text), "\r\n", "\n"), "\n")
+	var kept []string
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if trim == "" {
+			continue
+		}
+		if prURL != "" && strings.Contains(trim, prURL) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if len(kept) == 0 {
+		return strings.TrimSpace(text)
+	}
+	return strings.Join(kept, "\n")
+}
+
+func formatDiscordAuthorRollup(header string, items []discordAuthorRollupItem) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(header))
+	for _, it := range items {
+		line := fmt.Sprintf("\n• #%d — <%s>", it.Number, it.URL)
+		if b.Len()+len(line) > 1940 {
+			b.WriteString("\n• …")
+			break
+		}
+		b.WriteString(line)
+	}
+	return b.String()
+}
+
+func (s *Server) discordChannelStep(ctx context.Context, rs *runState, n workflow.Node, channelID string, trial, groupByAuthor bool, text string) stepOutcome {
 	if rs.stopped() {
 		return stepOutcome{err: rs.errStopped()}
 	}
@@ -145,10 +195,83 @@ func (s *Server) discordChannelStep(ctx context.Context, rs *runState, n workflo
 	if b == nil {
 		return stepOutcome{err: errors.New("this workspace has no Discord bot attached")}
 	}
-	if _, err := b.Send(ctx, channelID, discord.Message{Text: text, AllowUserMentions: true}); err != nil {
+	if !groupByAuthor || rs.it == nil || rs.it.number <= 0 || strings.TrimSpace(rs.it.author) == "" {
+		if _, err := b.Send(ctx, channelID, discord.Message{Text: text, AllowUserMentions: true}); err != nil {
+			return stepOutcome{err: fmt.Errorf("posting to Discord channel %s: %v", channelID, err)}
+		}
+		return stepOutcome{port: "out", output: text, note: "posted to Discord channel " + channelID}
+	}
+
+	// Group multiple PRs for the same author into a single Discord message edited in place within 24h.
+	authorKey := strings.ToLower(strings.TrimSpace(rs.it.author))
+	settingKey := fmt.Sprintf("discord_author_post/%d/%s/%s/%s", rs.ws.ID, channelID, n.ID, authorKey)
+	prURL := rs.it.url
+	if prURL == "" {
+		prURL = fmt.Sprintf("https://github.com/%s/pull/%d", rs.ws.Name, rs.it.number)
+	}
+	now := s.clockNow()
+
+	s.mergeDiscordMu.Lock()
+	defer s.mergeDiscordMu.Unlock()
+
+	var cur discordAuthorRollup
+	if raw, err := s.st.Setting(settingKey); err == nil && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &cur)
+	}
+	fresh := false
+	if cur.MessageID != "" && cur.UpdatedAt != "" {
+		if ts, err := time.Parse(time.RFC3339, cur.UpdatedAt); err == nil && now.Sub(ts) < discordAuthorRollupWindow {
+			fresh = true
+		}
+	}
+	if !fresh {
+		cur = discordAuthorRollup{
+			Header: splitDiscordRollupHeader(text, prURL),
+			Items:  []discordAuthorRollupItem{{Number: rs.it.number, URL: prURL}},
+		}
+	} else {
+		if cur.Header == "" {
+			cur.Header = splitDiscordRollupHeader(text, prURL)
+		}
+		found := false
+		for i := range cur.Items {
+			if cur.Items[i].Number == rs.it.number {
+				cur.Items[i].URL = prURL
+				found = true
+				break
+			}
+		}
+		if !found {
+			cur.Items = append(cur.Items, discordAuthorRollupItem{Number: rs.it.number, URL: prURL})
+		}
+	}
+
+	rendered := formatDiscordAuthorRollup(cur.Header, cur.Items)
+	if fresh && cur.MessageID != "" {
+		if err := b.Edit(ctx, channelID, cur.MessageID, discord.Message{Text: rendered, AllowUserMentions: true}); err == nil {
+			cur.UpdatedAt = now.UTC().Format(time.RFC3339)
+			if raw, merr := json.Marshal(cur); merr == nil {
+				_ = s.st.SetSetting(settingKey, string(raw))
+			}
+			return stepOutcome{port: "out", output: rendered, note: fmt.Sprintf("updated grouped Discord message %s (%d PRs)", cur.MessageID, len(cur.Items))}
+		}
+		// Previous message was deleted/purged — start a fresh single message containing this PR.
+		cur.MessageID = ""
+		cur.Header = splitDiscordRollupHeader(text, prURL)
+		cur.Items = []discordAuthorRollupItem{{Number: rs.it.number, URL: prURL}}
+		rendered = formatDiscordAuthorRollup(cur.Header, cur.Items)
+	}
+
+	posted, err := b.Send(ctx, channelID, discord.Message{Text: rendered, AllowUserMentions: true})
+	if err != nil {
 		return stepOutcome{err: fmt.Errorf("posting to Discord channel %s: %v", channelID, err)}
 	}
-	return stepOutcome{port: "out", output: text, note: "posted to Discord channel " + channelID}
+	cur.MessageID = posted.ID
+	cur.UpdatedAt = now.UTC().Format(time.RFC3339)
+	if raw, merr := json.Marshal(cur); merr == nil {
+		_ = s.st.SetSetting(settingKey, string(raw))
+	}
+	return stepOutcome{port: "out", output: rendered, note: "posted grouped message to Discord channel " + channelID}
 }
 
 // discordReplyStep replies directly to the Discord message that triggered a Discord workflow run.

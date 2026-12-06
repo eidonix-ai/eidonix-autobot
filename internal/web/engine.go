@@ -1466,7 +1466,7 @@ func (s *Server) postStep(ctx context.Context, rs *runState, n workflow.Node, p 
 			// Hold Discord posting until the queued GitHub retry runs so we don't post to Discord twice.
 			reports = append(reports, "Discord: deferred until GitHub retry")
 		} else if ch := strings.TrimSpace(p.DiscordChannel); ch != "" {
-			report("Discord", s.discordChannelStep(ctx, rs, n, ch, p.Trial, text))
+			report("Discord", s.discordChannelStep(ctx, rs, n, ch, p.Trial, p.GroupByAuthor, text))
 		} else if rs.run.DryRun {
 			report("Discord", stepOutcome{note: "dry run: not posted"})
 		} else {

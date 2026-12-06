@@ -895,6 +895,127 @@ func TestPRConflictSubHourMinutesSplit(t *testing.T) {
 	})
 }
 
+func TestDiscordChannelPostGroupByAuthor(t *testing.T) {
+	md := startMockMergeDiscord(t)
+	e := newEnv(t)
+	gh := &recordingMergeGH{}
+	e.ui.gh = gh
+	now := time.Date(2026, 12, 6, 16, 0, 0, 0, time.UTC)
+	e.ui.nowFn = func() time.Time { return now }
+
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, _ := ed25519.GenerateKey(nil)
+	if err := e.st.SetDiscordBot(ws, "good-token", hex.EncodeToString(pub), derek); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+	g := workflow.Graph{
+		Nodes: []workflow.Node{
+			{ID: "cf_dc", Type: workflow.PRConflict, Name: "PR Conflict (5m Discord)", Settings: raw(workflow.EventSettings{
+				ConflictAfterHours: 0, ConflictAfterMinutes: 0, ConflictMaxPerSweep: 5,
+			})},
+			{ID: "dc1", Type: workflow.Post, Name: "Ping Rebase Nudge", Settings: raw(workflow.PostSettings{
+				Trial: false, Discord: true, DiscordChannel: "ch-autobot", GroupByAuthor: true,
+				Message: "{pr:author_discord} Your PR(s) in {repo} have merge conflicts — please rebase when you have a moment:\n{pr}",
+			})},
+		},
+		Links: []workflow.Link{{From: "cf_dc", Out: "out", To: "dc1", In: "in"}},
+	}
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(raw(g)), derek); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetWorkflowLive(ws.ID, workflow.PR, true, derek); err != nil {
+		t.Fatal(err)
+	}
+	for _, num := range []int{101, 102, 103} {
+		sha := fmt.Sprintf("bbbb000000000000000000000000000000000%03d", num)
+		_ = e.st.SaveItem(ws.ID, store.Item{
+			Number: num, Kind: "pr", Title: fmt.Sprintf("PR %d", num), State: "open", Author: "jcartu",
+			Body: "Discord: jcartu_dc", HeadSHA: sha, Created: now, Updated: now,
+		}, nil)
+		gh.conflicts = append(gh.conflicts, github.OpenPRConflict{
+			Number: num, Title: fmt.Sprintf("PR %d", num), Author: "jcartu", HeadSHA: sha, Mergeable: "CONFLICTING",
+		})
+	}
+
+	e.ui.scanCanvasPRConflicts(t.Context(), ws)
+	waitFor(t, "all 3 PR runs finished", func() bool {
+		for _, num := range []int{101, 102, 103} {
+			if active, _ := e.st.ItemHasActiveRun(ws.ID, workflow.PR, num); active {
+				return false
+			}
+		}
+		var sends, edits int
+		for _, r := range md.snapshot() {
+			if r.Method == http.MethodPost && r.Path == "/channels/ch-autobot/messages" {
+				sends++
+			}
+			if r.Method == http.MethodPatch && strings.HasPrefix(r.Path, "/channels/ch-autobot/messages/") {
+				edits++
+			}
+		}
+		return sends == 1 && edits == 2
+	})
+
+	var sends, edits int
+	var lastContent string
+	for _, r := range md.snapshot() {
+		if r.Method == http.MethodPost && r.Path == "/channels/ch-autobot/messages" {
+			sends++
+			lastContent, _ = r.Body["content"].(string)
+		}
+		if r.Method == http.MethodPatch && strings.HasPrefix(r.Path, "/channels/ch-autobot/messages/") {
+			edits++
+			lastContent, _ = r.Body["content"].(string)
+		}
+	}
+	if sends != 1 || edits != 2 {
+		t.Fatalf("expected 1 Discord send + 2 in-place edits for 3 PRs by same author, got sends=%d edits=%d", sends, edits)
+	}
+	for _, want := range []string{"<@u-jcartu-99>", "#101", "#102", "#103"} {
+		if !strings.Contains(lastContent, want) {
+			t.Fatalf("final grouped Discord message missing %q: %q", want, lastContent)
+		}
+	}
+
+	// Still CONFLICTING on a new commit SHA must NOT re-notify during the same conflict episode!
+	gh.conflicts[0].HeadSHA = "cccc000000000000000000000000000000000101"
+	now = now.Add(10 * time.Minute)
+	e.ui.scanCanvasPRConflicts(t.Context(), ws)
+	time.Sleep(100 * time.Millisecond)
+	var afterStillConf int
+	for _, r := range md.snapshot() {
+		if (r.Method == http.MethodPost || r.Method == http.MethodPatch) && strings.HasPrefix(r.Path, "/channels/ch-autobot/messages") {
+			afterStillConf++
+		}
+	}
+	if afterStillConf != 3 {
+		t.Fatalf("still-conflicted push must NOT re-notify: want 3 total Discord calls, got %d", afterStillConf)
+	}
+
+	// Once fixed (MERGEABLE), watch clears; if a new conflict appears later (after 24h), it notifies again!
+	gh.conflicts[0].Mergeable = "MERGEABLE"
+	e.ui.scanCanvasPRConflicts(t.Context(), ws)
+	gh.conflicts[0].Mergeable = "CONFLICTING"
+	gh.conflicts[0].HeadSHA = "dddd000000000000000000000000000000000101"
+	now = now.Add(25 * time.Hour)
+	e.ui.scanCanvasPRConflicts(t.Context(), ws)
+	waitFor(t, "fresh notification after conflict resolved and returned", func() bool {
+		postCount := 0
+		for _, r := range md.snapshot() {
+			if r.Method == http.MethodPost && r.Path == "/channels/ch-autobot/messages" {
+				postCount++
+			}
+		}
+		return postCount == 2
+	})
+}
+
 // TestPRConflictLeavesHeadSHAEmptyNoCaseAndRespectsCommentOptOut verifies that PR Conflict runs:
 // 1. Leave workflow_runs.head_sha empty so HasReviewedHead & BacklogCount still treat unreviewed PRs as unreviewed.
 // 2. Never auto-open a bogus case file via DiscordDM / ClosePR (trial or live).

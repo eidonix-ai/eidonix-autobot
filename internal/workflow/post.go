@@ -29,6 +29,10 @@ type PostSettings struct {
 	// DiscordChannel, when set with Discord=true, posts a fire-and-forget message directly into
 	// that Discord text channel (e.g. #autobot for @author herding pings), allowing <@userID> pings.
 	DiscordChannel string `json:"discord_channel,omitempty"`
+	// GroupByAuthor, when set with DiscordChannel, coalesces multiple PRs for the same author
+	// triggered by this block within 24 hours into a single Discord message edited in place (so
+	// an author with 4 conflicted PRs gets 1 ping with a bullet list instead of 4 separate pings).
+	GroupByAuthor bool `json:"group_by_author,omitempty"`
 	// Summary: replace the forum post's first message (its summary) instead of adding a message.
 	Summary bool `json:"summary"`
 	// Once: post at most once per pull request or issue; later runs skip if this block already posted.
@@ -68,6 +72,7 @@ func PostFromForm(get func(string) string) PostSettings {
 		Trial:          get("trial") == "on",
 		Discord:        get("discord") == "on",
 		DiscordChannel: strings.TrimSpace(get("discord_channel")),
+		GroupByAuthor:  get("group_by_author") == "on",
 		Summary:        get("summary") == "on",
 		Once:           get("once") == "on",
 	}
@@ -106,6 +111,8 @@ func (s PostSettings) Where() string {
 		switch {
 		case s.DiscordChannel != "" && s.Trial:
 			parts = append(parts, "Discord channel (trial)")
+		case s.DiscordChannel != "" && s.GroupByAuthor:
+			parts = append(parts, "Discord channel (grouped)")
 		case s.DiscordChannel != "":
 			parts = append(parts, "Discord channel")
 		case s.Summary:

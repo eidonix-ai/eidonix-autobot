@@ -28,6 +28,7 @@
     <label class="sub">Discord channel ID (optional — leave blank for legacy case forum)
       <input name="discord_channel" value="{{.S.DiscordChannel}}" placeholder="Attach a Discord bot in Workspace Settings to pick a channel" autocomplete="off" spellcheck="false"></label>
     {{end}}
+    <label class="check sub"><input type="checkbox" name="group_by_author"{{if .S.GroupByAuthor}} checked{{end}}> Combine multiple PRs per author into one message <span class="info" tabindex="0" data-tip="When posting to a Discord channel, edits the author's existing message from the last 24 hours in place to append additional PRs (1 ping instead of spamming multiple messages).">ⓘ</span></label>
     <label class="check sub"><input type="checkbox" name="summary"{{if .S.Summary}} checked{{end}}> Update forum summary (legacy forum only) <span class="info" tabindex="0" data-tip="Replaces the forum post's first message instead of adding a message. Ignored when posting to a Discord text channel.">ⓘ</span></label>
     <label class="check"><input type="checkbox" name="trial"{{if .S.Trial}} checked{{end}}> Trial run <span class="info" tabindex="0" data-tip="Records what would be posted without posting externally to GitHub or Discord.">ⓘ</span></label>
     <label class="check"><input type="checkbox" name="once"{{if .S.Once}} checked{{end}}> Post once per item <span class="info" tabindex="0" data-tip="Skips posting on later runs for the same pull request or issue once this block has already posted. Dry runs and trial runs still run.">ⓘ</span></label>

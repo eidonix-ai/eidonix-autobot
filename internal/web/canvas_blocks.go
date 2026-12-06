@@ -720,9 +720,15 @@ func (s *Server) scanCanvasPRConflicts(ctx context.Context, ws *store.Workspace)
 				}
 			}
 		case "CONFLICTING":
-			ent := watch[pr.Number]
-			if !strings.EqualFold(ent.SHA, pr.HeadSHA) {
+			ent, exists := watch[pr.Number]
+			if !exists || ent.FirstSeenAt == "" {
 				ent = conflictWatchEntry{SHA: pr.HeadSHA, FirstSeenAt: nowStr, FiredAt: map[string]string{}}
+				watch[pr.Number] = ent
+				dirty = true
+			} else if !strings.EqualFold(ent.SHA, pr.HeadSHA) {
+				// Author pushed a new commit that is still conflicted: update SHA without clearing
+				// FiredAt so we only notify ONCE per conflict episode (clearing only when MERGEABLE).
+				ent.SHA = pr.HeadSHA
 				watch[pr.Number] = ent
 				dirty = true
 			}
