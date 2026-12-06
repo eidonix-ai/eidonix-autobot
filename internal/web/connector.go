@@ -89,6 +89,10 @@ func (s *Server) connectorAPIMax(max int64, next func(http.ResponseWriter, *http
 			m, err = s.st.MachineByToken(token)
 		}
 		if !ok || errors.Is(err, store.ErrNotFound) {
+			if ok && s.st.IsPendingHardwareToken(token) {
+				http.Error(w, "machine token is pending maintainer approval", http.StatusForbidden)
+				return
+			}
 			http.Error(w, "unknown or removed machine token", http.StatusUnauthorized)
 			return
 		}

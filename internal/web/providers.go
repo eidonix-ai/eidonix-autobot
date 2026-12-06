@@ -114,7 +114,18 @@ func (s *Server) providersPage(w http.ResponseWriter, r *http.Request, status in
 	if r.URL.Query().Has("trusted") {
 		data["Notice"] = "Saved."
 	}
-	data["Title"], data["Providers"], data["Others"], data["Presets"] = "Providers", list, others, presets
+	tunnelWorkers := map[int64]int{}
+	for _, p := range list {
+		if p.IsTunnel {
+			tunnelWorkers[p.ID] = s.infTunnel.OnlineWorkers(p.ID)
+		}
+	}
+	for _, p := range others {
+		if p.IsTunnel {
+			tunnelWorkers[p.ID] = s.infTunnel.OnlineWorkers(p.ID)
+		}
+	}
+	data["Title"], data["Providers"], data["Others"], data["Presets"], data["TunnelWorkers"] = "Providers", list, others, presets, tunnelWorkers
 	if me(r).IsAdmin {
 		hosts, err := s.st.TrustedHosts()
 		if err != nil {

@@ -48,6 +48,7 @@ type Provider struct {
 	SystemOneRoute bool      // the endpoint was found to serve /systemone
 	RoutesChecked  time.Time // when that was last asked; zero if never
 	MaxConcurrent  int       // optional concurrency cap across runs; 0 = unlimited
+	IsTunnel       bool      // backed by an outbound autobot-connector inference tunnel
 }
 
 // Text reports whether the provider answers chat requests (the text models an agent uses).
@@ -124,6 +125,9 @@ func checkProviderEdit(e ProviderEdit) (ProviderEdit, error) {
 	if e.Endpoint, err = NormalizeEndpoint(e.Endpoint); err != nil {
 		return e, err
 	}
+	if IsTunnelEndpoint(e.Endpoint) {
+		return e, invalid("That endpoint host is reserved for approved outbound inference tunnels.")
+	}
 	if strings.ContainsFunc(e.Key, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 		return e, invalid("The API key cannot contain spaces or line breaks.")
 	}
@@ -141,7 +145,7 @@ func ValidModelID(id string) bool {
 	return !strings.ContainsFunc(id, func(r rune) bool { return !unicode.IsPrint(r) || unicode.IsSpace(r) })
 }
 
-const providerCols = `p.id, p.owner_id, ` + authorName + `, p.name, p.kind, p.endpoint, length(p.api_key) > 0, p.updated_at, p.decisions_route, p.systemone_route, p.routes_checked, p.max_concurrent`
+const providerCols = `p.id, p.owner_id, ` + authorName + `, p.name, p.kind, p.endpoint, length(p.api_key) > 0, p.updated_at, p.decisions_route, p.systemone_route, p.routes_checked, p.max_concurrent, length(p.tunnel_token_hash) > 0`
 
 const providerFrom = ` FROM providers p LEFT JOIN users u ON u.id = p.owner_id`
 
@@ -149,7 +153,7 @@ func scanProvider(row scanner, extra ...any) (*Provider, error) {
 	var p Provider
 	var at, checked int64
 	dest := append([]any{&p.ID, &p.OwnerID, &p.Owner, &p.Name, &p.Kind, &p.Endpoint, &p.HasKey, &at,
-		&p.DecisionsRoute, &p.SystemOneRoute, &checked, &p.MaxConcurrent}, extra...)
+		&p.DecisionsRoute, &p.SystemOneRoute, &checked, &p.MaxConcurrent, &p.IsTunnel}, extra...)
 	if err := row.Scan(dest...); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -276,20 +280,27 @@ func (s *Store) saveProviderKey(q querier, id int64, key string) error {
 
 // UpdateProvider changes a provider's connection settings.
 func (s *Store) UpdateProvider(id int64, e ProviderEdit) error {
-	e, err := checkProviderEdit(e)
-	if err != nil {
-		return err
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	var owner int64
-	if err := tx.QueryRow(`SELECT owner_id FROM providers WHERE id = ?`, id).Scan(&owner); errors.Is(err, sql.ErrNoRows) {
+	var isTunnel bool
+	if err := tx.QueryRow(`SELECT owner_id, length(tunnel_token_hash) > 0 FROM providers WHERE id = ?`, id).Scan(&owner, &isTunnel); errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	} else if err != nil {
 		return err
+	}
+	if isTunnel {
+		e.Endpoint = "https://placeholder.example.com" // satisfy checkProviderEdit, then restore canonical tunnel URL
+	}
+	e, err = checkProviderEdit(e)
+	if err != nil {
+		return err
+	}
+	if isTunnel {
+		e.Endpoint = TunnelEndpoint(id)
 	}
 	if taken, err := nameTaken(tx, owner, e.Name, id); err != nil {
 		return err

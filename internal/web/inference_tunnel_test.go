@@ -1,0 +1,277 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/eidonix-ai/autobot/internal/agent"
+	"github.com/eidonix-ai/autobot/internal/connector"
+	"github.com/eidonix-ai/autobot/internal/providers"
+	"github.com/eidonix-ai/autobot/internal/store"
+)
+
+func TestPublicInferenceAndHardwareSelfServiceEndToEnd(t *testing.T) {
+	e := newEnv(t)
+	admin := e.user("admin", true)
+	ws1, err := e.st.CreateWorkspace("org/repo1", admin, "bot", "gh-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := e.st.CreateWorkspace("org/repo2", admin, "bot", "gh-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cAdmin := e.signIn("admin")
+	anon := e.browser()
+
+	// 1. Direct HTTPS inference submission: reject SSRF/private/non-HTTPS endpoints.
+	for _, bad := range []string{
+		"http://llm.donor.example/v1",
+		"https://127.0.0.1:8000/v1",
+		"https://192.168.1.50/v1",
+		"https://localhost/v1",
+		"http://tunnel.autobot.internal/p/1/v1",
+	} {
+		code, _, _ := anon.post("/contribute/inference", url.Values{
+			"mode":           {"direct"},
+			"donor_discord":  {"donor_direct"},
+			"name":           {"Bad Endpoint"},
+			"endpoint":       {bad},
+			"models":         {"deepseek-4.1-flash-1017"},
+			"max_concurrent": {"2"},
+			"workspace_ids":  {fmt.Sprint(ws1.ID)},
+		})
+		if code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for disallowed direct endpoint %q, got %d", bad, code)
+		}
+	}
+
+	// 2. Valid direct HTTPS inference submission -> sealed API key -> maintainer approval creates real provider.
+	const donorSecret = "sk-donor-secret-key-xyz"
+	code, _, html := anon.post("/contribute/inference", url.Values{
+		"mode":           {"direct"},
+		"donor_discord":  {"donor_direct"},
+		"name":           {"Lab GPU Proxy"},
+		"endpoint":       {"https://llm.donor.example/v1"},
+		"api_key":        {donorSecret},
+		"models":         {"deepseek-4.1-flash-1017, GLM-5.3-Flash"},
+		"max_concurrent": {"4"},
+		"workspace_ids":  {fmt.Sprint(ws1.ID), fmt.Sprint(ws2.ID)},
+		"note":           {"Behind go-llm-proxy"},
+	})
+	if code != http.StatusOK || !strings.Contains(html, "Inference endpoint submitted for approval") {
+		t.Fatalf("direct inference submit failed: code=%d", code)
+	}
+	if strings.Contains(html, donorSecret) {
+		t.Fatalf("direct inference confirmation page must NEVER echo back the API key")
+	}
+	pendingInf, err := e.st.PendingInferenceRequests([]int64{ws1.ID, ws2.ID}, true)
+	if err != nil || len(pendingInf) != 1 || !pendingInf[0].HasKey || pendingInf[0].Mode != "direct" {
+		t.Fatalf("expected 1 pending direct inference request with sealed key, got %+v err=%v", pendingInf, err)
+	}
+	// Approve via maintainer UI.
+	appCode, appLoc, _ := cAdmin.post(fmt.Sprintf("/account/inference-requests/%d/approve", pendingInf[0].ID), url.Values{
+		"csrf":           {cAdmin.csrf()},
+		"workspace_ids":  {fmt.Sprint(ws1.ID), fmt.Sprint(ws2.ID)},
+		"max_concurrent": {"4"},
+	})
+	if appCode != http.StatusSeeOther || !strings.Contains(appLoc, "inf_approved=1") {
+		t.Fatalf("approve direct inference failed: code=%d loc=%q", appCode, appLoc)
+	}
+	provs, err := e.st.Providers(admin.ID)
+	if err != nil || len(provs) != 1 {
+		t.Fatalf("expected 1 created provider, got %+v err=%v", provs, err)
+	}
+	gotKey, err := e.st.ProviderKey(provs[0].ID)
+	if err != nil || gotKey != donorSecret {
+		t.Fatalf("approved provider key mismatch: got=%q err=%v", gotKey, err)
+	}
+	avail1, err := e.st.AvailableModels(ws1.ID)
+	if err != nil || len(avail1) != 2 {
+		t.Fatalf("expected 2 lent models on ws1, got %+v err=%v", avail1, err)
+	}
+
+	// 3. Outbound inference tunnel submission + live autobot-connector proxy E2E!
+	tCode, _, tHTML := anon.post("/contribute/inference", url.Values{
+		"mode":           {"tunnel"},
+		"donor_discord":  {"donor_tunnel"},
+		"name":           {"Home 4x6000 Rig"},
+		"models":         {"deepseek-4.1-flash-1017"},
+		"max_concurrent": {"2"},
+		"workspace_ids":  {fmt.Sprint(ws1.ID)},
+	})
+	if tCode != http.StatusOK || !strings.Contains(tHTML, `id="inf-tok" class="code">ab_inf_`) {
+		t.Fatalf("tunnel inference submit failed: code=%d", tCode)
+	}
+	idx := strings.Index(tHTML, `id="inf-tok" class="code">ab_inf_`)
+	rest := tHTML[idx+len(`id="inf-tok" class="code">`):]
+	tunnelTok := rest[:strings.Index(rest, "</pre>")]
+
+	// Before approval, /connector/v1/inference/poll must return 403 pending.
+	pollReq, _ := http.NewRequest(http.MethodPost, e.srv.URL+"/connector/v1/inference/poll", nil)
+	pollReq.Header.Set("Authorization", "Bearer "+tunnelTok)
+	pollResp, err := http.DefaultClient.Do(pollReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pollResp.Body.Close()
+	if pollResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("pending tunnel token poll: want 403, got %d", pollResp.StatusCode)
+	}
+
+	// Approve tunnel request -> creates tunnel provider.
+	pendingInf, _ = e.st.PendingInferenceRequests([]int64{ws1.ID}, true)
+	if len(pendingInf) != 1 || pendingInf[0].Mode != "tunnel" {
+		t.Fatalf("expected 1 pending tunnel request, got %+v", pendingInf)
+	}
+	tAppCode, tAppLoc, _ := cAdmin.post(fmt.Sprintf("/account/inference-requests/%d/approve", pendingInf[0].ID), url.Values{
+		"csrf":           {cAdmin.csrf()},
+		"workspace_ids":  {fmt.Sprint(ws1.ID)},
+		"max_concurrent": {"2"},
+	})
+	if tAppCode != http.StatusSeeOther || !strings.Contains(tAppLoc, "inf_approved=1") {
+		t.Fatalf("approve tunnel inference failed: code=%d loc=%q", tAppCode, tAppLoc)
+	}
+	provs, _ = e.st.Providers(admin.ID)
+	var tunProv *store.Provider
+	for _, p := range provs {
+		if p.IsTunnel {
+			tunProv = p
+		}
+	}
+	if tunProv == nil || !store.IsTunnelEndpoint(tunProv.Endpoint) {
+		t.Fatalf("expected approved tunnel provider, got %+v", provs)
+	}
+
+	// While connector is offline, Discover fails fast (no 30s hang!).
+	if _, derr := providers.Discover(t.Context(), store.KindOpenAI, tunProv.Endpoint, ""); derr == nil {
+		t.Fatalf("expected error while tunnel connector is offline")
+	}
+
+	// Start a local mock OpenAI backend behind a local-only key, then start connector.RunProxy!
+	const localSecret = "local-only-go-llm-proxy-secret"
+	var sawLocalAuth bool
+	localLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+localSecret {
+			http.Error(w, "missing local key", http.StatusUnauthorized)
+			return
+		}
+		sawLocalAuth = true
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"deepseek-4.1-flash-1017","max_model_len":131072}]}`))
+		case "/v1/chat/completions":
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"tunnel hello"}}],"usage":{"prompt_tokens":10,"completion_tokens":3}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer localLLM.Close()
+
+	proxyCtx, proxyCancel := context.WithCancel(t.Context())
+	proxyDone := make(chan struct{})
+	go func() {
+		defer close(proxyDone)
+		_ = connector.RunProxy(proxyCtx, connector.ProxyConfig{
+			AutobotURL:    e.srv.URL,
+			Token:         tunnelTok,
+			LocalEndpoint: localLLM.URL + "/v1",
+			LocalAPIKey:   localSecret,
+			AllowedModels: map[string]bool{"deepseek-4.1-flash-1017": true},
+			MaxConcurrent: 2,
+		})
+	}()
+
+	waitFor(t, "tunnel connector online", func() bool {
+		return e.ui.infTunnel.OnlineWorkers(tunProv.ID) >= 1
+	})
+
+	// Discover models end-to-end through the outbound tunnel!
+	disc, err := providers.Discover(t.Context(), store.KindOpenAI, tunProv.Endpoint, "")
+	if err != nil || len(disc) != 1 || disc[0].ID != "deepseek-4.1-flash-1017" || !sawLocalAuth {
+		t.Fatalf("Discover through tunnel failed: disc=%+v sawLocalAuth=%v err=%v", disc, sawLocalAuth, err)
+	}
+
+	// Run a real agent.OpenAI completion end-to-end through the outbound tunnel!
+	msg, usage, err := (&agent.OpenAI{
+		Endpoint: tunProv.Endpoint,
+		Model:    "deepseek-4.1-flash-1017",
+	}).Complete(t.Context(), []agent.Message{{Role: "user", Content: "hi"}}, nil)
+	if err != nil || msg.Content != "tunnel hello" || usage.In != 10 {
+		t.Fatalf("agent.OpenAI.Complete through tunnel failed: msg=%+v usage=%+v err=%v", msg, usage, err)
+	}
+
+	// Local ALLOWED_MODELS guard must reject unapproved models before touching localLLM.
+	if _, _, err := (&agent.OpenAI{
+		Endpoint: tunProv.Endpoint,
+		Model:    "unapproved-model",
+	}).Complete(t.Context(), []agent.Message{{Role: "user", Content: "hi"}}, nil); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected local ALLOWED_MODELS 403 rejection, got err=%v", err)
+	}
+
+	proxyCancel()
+	select {
+	case <-proxyDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("proxy did not exit on cancel")
+	}
+
+	// 4. Self-service Test Hardware submission -> pending 403 -> maintainer approval activates exact abm_ token!
+	hwCode, _, hwHTML := anon.post("/contribute/hardware", url.Values{
+		"donor_discord": {"donor_gpu"},
+		"name":          {"lab-rtx6000-1"},
+		"workspace_id":  {fmt.Sprint(ws1.ID)},
+		"notes":         {"2x RTX PRO 6000 Blackwell"},
+	})
+	if hwCode != http.StatusOK || !strings.Contains(hwHTML, `id="hw-tok" class="code">abm_`) {
+		t.Fatalf("hardware self-service submit failed: code=%d", hwCode)
+	}
+	hIdx := strings.Index(hwHTML, `id="hw-tok" class="code">abm_`)
+	hRest := hwHTML[hIdx+len(`id="hw-tok" class="code">`):]
+	hwTok := hRest[:strings.Index(hRest, "</pre>")]
+
+	// Before approval, connector heartbeat returns 403 pending.
+	hbBody, _ := json.Marshal(map[string]any{"busy": false})
+	hbReq, _ := http.NewRequest(http.MethodPost, e.srv.URL+"/connector/v1/heartbeat", bytes.NewReader(hbBody))
+	hbReq.Header.Set("Authorization", "Bearer "+hwTok)
+	hbResp, err := http.DefaultClient.Do(hbReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hbResp.Body.Close()
+	if hbResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("pending hardware token heartbeat: want 403, got %d", hbResp.StatusCode)
+	}
+
+	// Maintainer approves hardware request -> exact same abm_ token now succeeds on heartbeat!
+	pendingHW, err := e.st.PendingHardwareRequests([]int64{ws1.ID}, true)
+	if err != nil || len(pendingHW) != 1 {
+		t.Fatalf("expected 1 pending hardware request, got %+v err=%v", pendingHW, err)
+	}
+	hwAppCode, hwAppLoc, _ := cAdmin.post(fmt.Sprintf("/account/hardware-requests/%d/approve", pendingHW[0].ID), url.Values{
+		"csrf":         {cAdmin.csrf()},
+		"workspace_id": {fmt.Sprint(ws1.ID)},
+	})
+	if hwAppCode != http.StatusSeeOther || !strings.Contains(hwAppLoc, "hw_approved=1") {
+		t.Fatalf("approve hardware failed: code=%d loc=%q", hwAppCode, hwAppLoc)
+	}
+	hbReq2, _ := http.NewRequest(http.MethodPost, e.srv.URL+"/connector/v1/heartbeat", bytes.NewReader(hbBody))
+	hbReq2.Header.Set("Authorization", "Bearer "+hwTok)
+	hbResp2, err := http.DefaultClient.Do(hbReq2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hbResp2.Body.Close()
+	if hbResp2.StatusCode != http.StatusOK {
+		t.Fatalf("approved hardware token heartbeat: want 200, got %d", hbResp2.StatusCode)
+	}
+}

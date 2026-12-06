@@ -72,8 +72,12 @@ type Server struct {
 	nowFn           func() time.Time     // optional clock override for unit tests
 	settingsCacheMu sync.Mutex           // guards settingsCache
 	settingsCache   map[int64]*wsSettingsProbe
-	botIDMu         sync.Mutex        // guards botIDByTok
-	botIDByTok      map[string]string // bot token -> Discord bot user ID (cached in RAM)
+	botIDMu          sync.Mutex               // guards botIDByTok
+	botIDByTok       map[string]string        // bot token -> Discord bot user ID (cached in RAM)
+	infTunnel        *inferenceTunnelHub      // outbound autobot-connector inference proxy hub
+	contribLimiter   *contributeRateLimiter   // per-IP rate limiter for /contribute
+	inferenceLimiter *contributeRateLimiter   // per-IP rate limiter for /contribute/inference
+	hardwareLimiter  *contributeRateLimiter   // per-IP rate limiter for /contribute/hardware
 }
 
 // GitHub is what the web interface asks of GitHub. *github.Client is the real one; tests use a fake.
@@ -143,9 +147,13 @@ func New(st *store.Store, gh GitHub) (*Server, error) {
 		access:     &repoAccess{byWS: map[int64]repoFacts{}},
 		poll:       newPoller(),
 		backlog:    newBacklogState(),
-		discordHub: newDiscordHub(),
-		pool:       newProviderPool(),
-		pages:      map[string]*template.Template{},
+		discordHub:       newDiscordHub(),
+		pool:             newProviderPool(),
+		infTunnel:        newInferenceTunnelHub(),
+		contribLimiter:   newContributeLimiter(10),
+		inferenceLimiter: newContributeLimiter(10),
+		hardwareLimiter:  newContributeLimiter(10),
+		pages:            map[string]*template.Template{},
 		// Goldmark escapes raw HTML and drops javascript: links unless told otherwise; keep it that way.
 		md:  goldmark.New(goldmark.WithExtensions(extension.GFM), goldmark.WithParserOptions(parser.WithAutoHeadingID())),
 		mux: http.NewServeMux(),
@@ -171,6 +179,7 @@ func New(st *store.Store, gh GitHub) (*Server, error) {
 		return nil, err
 	}
 	s.routes()
+	netguard.SetTunnel(s.infTunnel)
 	s.MigrateWorkflows() // blocks' tags are their names now: older workflows are brought up to date
 	return s, nil
 }
@@ -186,7 +195,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /contribute", s.contributePage)
 	s.mux.HandleFunc("POST /contribute", s.submitContribute)
 	s.mux.HandleFunc("GET /contribute/hardware", s.contributeHardwarePage)
+	s.mux.HandleFunc("POST /contribute/hardware", s.submitContributeHardware)
 	s.mux.HandleFunc("GET /contribute/inference", s.contributeInferencePage)
+	s.mux.HandleFunc("POST /contribute/inference", s.submitContributeInference)
 	s.mux.Handle("POST /logout", s.auth(s.logout))
 	s.mux.Handle("GET /account", s.auth(s.account))
 	s.mux.Handle("POST /account/password", s.auth(s.changePassword))
@@ -194,6 +205,12 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /account/tokens/{id}/revoke", s.auth(s.revokeAPIToken))
 	s.mux.Handle("POST /account/reviewer-requests/{id}/approve", s.auth(s.approveReviewerRequest))
 	s.mux.Handle("POST /account/reviewer-requests/{id}/reject", s.auth(s.rejectReviewerRequest))
+	s.mux.Handle("POST /account/inference-requests/{id}/approve", s.auth(s.approveInferenceRequest))
+	s.mux.Handle("POST /account/inference-requests/{id}/reject", s.auth(s.rejectInferenceRequest))
+	s.mux.Handle("POST /account/hardware-requests/{id}/approve", s.auth(s.approveHardwareRequest))
+	s.mux.Handle("POST /account/hardware-requests/{id}/reject", s.auth(s.rejectHardwareRequest))
+	s.mux.HandleFunc("POST /connector/v1/inference/poll", s.inferenceTunnelPoll)
+	s.mux.HandleFunc("POST /connector/v1/inference/reply/{id}", s.inferenceTunnelReply)
 
 	s.mux.Handle("GET /{$}", s.auth(s.home))
 	s.mux.Handle("GET /merge-ready", s.auth(s.mergeReadyAll))

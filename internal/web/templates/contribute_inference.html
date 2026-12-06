@@ -9,7 +9,7 @@
 <div class="contrib-hero">
   <span class="contrib-kicker">Community Inference Pool</span>
   <h1>Donate local LLM inference on your hardware</h1>
-  <p class="contrib-lead">Already running GPUs with <strong>vLLM</strong>, <strong>SGLang</strong>, <strong>llama.cpp</strong>, or <strong>Ollama</strong>? Lend spare OpenAI-compatible inference capacity to Autobot's provider pool to speed up first-pass code lenses, triage, and PR summaries while keeping full control of concurrency and access.</p>
+  <p class="contrib-lead">Already running GPUs with <strong>vLLM</strong>, <strong>SGLang</strong>, <strong>llama.cpp</strong>, or <strong>Ollama</strong>? Connect your OpenAI-compatible inference capacity to Autobot's provider pool — no Autobot account needed. Choose an <strong>outbound tunnel</strong> (zero open ports) or a <strong>direct HTTPS endpoint</strong> behind <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener"><strong>go-llm-proxy</strong></a>.</p>
   {{if .PublicWorkspaces}}
   <div class="contrib-repos" aria-label="Participating repositories">
     <span class="muted">Active repositories:</span>
@@ -23,87 +23,174 @@
     <span class="contrib-num">1</span>
     <div>
       <strong>Put <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">go-llm-proxy</a> in front</strong>
-      <p>We recommend <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener"><strong>go-llm-proxy</strong></a> in front of your vLLM, SGLang, llama.cpp, or Ollama server to issue a dedicated scoped API key, restrict exposed models, and monitor usage.</p>
+      <p>We recommend <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener"><strong>go-llm-proxy</strong></a> in front of vLLM, SGLang, llama.cpp, or Ollama for scoped API keys, model allowlists, and local usage monitoring.</p>
     </div>
   </div>
   <div class="contrib-step">
     <span class="contrib-num">2</span>
     <div>
-      <strong>Register it in Providers</strong>
-      <p>In Autobot, add a Custom OpenAI-compatible provider, discover available models, opt in only the models you want to share, and set your <code>Max concurrent</code> limit.</p>
+      <strong>Submit below (no account needed)</strong>
+      <p>Pick <strong>Outbound Tunnel</strong> (for machines behind NAT — generates a pending <code>autobot-connector proxy</code> token) or <strong>Direct HTTPS Endpoint</strong> (submits your URL + encrypted key into the approval queue).</p>
     </div>
   </div>
   <div class="contrib-step">
     <span class="contrib-num">3</span>
     <div>
-      <strong>Lend to chosen repositories</strong>
-      <p>Choose exactly which workspaces may borrow your endpoint. Autobot load-balances across donated endpoints automatically and fails over cleanly if you go offline.</p>
+      <strong>Maintainer approves &amp; routes</strong>
+      <p>Once approved, Autobot load-balances across donated backends up to your concurrency cap and fails over automatically whenever you stop your server.</p>
     </div>
   </div>
 </div>
 
-<div class="contrib-grid">
-  <section class="panel">
-    <h2>What Works Best</h2>
-    <p class="hint">Autobot runs high-volume first-pass review lenses (correctness, simplicity, gates &amp; contracts, intake triage) on fast open-weight models so frontier models focus on final adjudication.</p>
-
-    <div class="contrib-block">
-      <div class="contrib-block-head">
-        <strong>Recommended models &amp; context</strong>
-      </div>
-      <ul class="contrib-list">
-        <li><strong>Recommended proxy: <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">eidonix-ai/go-llm-proxy</a></strong> — lightweight single-binary proxy that sits in front of your local GPU backends with per-key model allowlists, usage monitoring, IP rate limiting, hot reload, and automatic context-window detection.</li>
-        <li><strong>Fast open-weight coding models</strong> — e.g. DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3-Coder, or similar tool-calling capable models with &ge;64K context.</li>
-        <li><strong>Standard API shape</strong> — any OpenAI-compatible <code>/v1/chat/completions</code> + <code>/v1/models</code> endpoint with tool calling enabled.</li>
-        <li><strong>TLS + scoped key</strong> — issue a dedicated Autobot key in <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">go-llm-proxy</a> (or your reverse proxy); Autobot encrypts your key at rest and never displays it again.</li>
-      </ul>
-    </div>
-
-    <div class="contrib-block">
-      <div class="contrib-block-head">
-        <strong>Example: verify your endpoint before lending</strong>
-        <button type="button" class="secondary contrib-copy" data-copy="inf-check">Copy curl</button>
-      </div>
-      <pre id="inf-check" class="code">curl -fsS https://your-llm.example.com/v1/models \
-  -H "Authorization: Bearer &lt;YOUR_ENDPOINT_KEY&gt;"</pre>
-    </div>
-
-    <p class="hint spaced">Once verified, open <strong>Providers &rarr; Add a provider</strong>, pick <em>Custom (OpenAI-compatible)</em>, click <strong>Discover models</strong>, set <strong>Max concurrent</strong> (e.g. <code>2</code> or <code>4</code>), and check the workspaces you'd like to support.</p>
-
-    <div class="contrib-cta-row">
-      {{if .LoggedIn}}
-      <a href="/providers" class="contrib-btn">Open Providers to Lend Inference</a>
+{{if .CreatedInference}}
+<section class="panel contrib-setup">
+  <div class="contrib-setup-head">
+    <div>
+      {{if .CreatedTunnelToken}}
+      <h2>Your pending inference tunnel token is ready</h2>
       {{else}}
-      <a href="/login" class="contrib-btn">Sign in to Autobot</a>
-      <span class="hint">Need an Autobot account to register your provider? Ping a maintainer in Discord with your handle and the models you're serving.</span>
+      <h2>Inference endpoint submitted for approval</h2>
       {{end}}
+      <p class="muted">Donor <code>@{{.CreatedInference.DonorDiscord}}</code> · <strong>{{.CreatedInference.Name}}</strong> · models <code>{{.CreatedInference.Models}}</code> · max {{.CreatedInference.MaxConcurrent}} concurrent</p>
     </div>
+    <span class="rev-pill warn">Pending maintainer approval</span>
+  </div>
+
+  {{if .CreatedTunnelToken}}
+  <div class="contrib-block">
+    <div class="contrib-block-head">
+      <strong>Step 1 · Save your tunnel token (shown once)</strong>
+      <button type="button" class="secondary contrib-copy" data-copy="inf-tok">Copy token</button>
+    </div>
+    <pre id="inf-tok" class="code">{{.CreatedTunnelToken}}</pre>
+  </div>
+  <div class="contrib-block">
+    <div class="contrib-block-head">
+      <strong>Step 2 · Start <code>autobot-connector proxy</code> inside your network</strong>
+      <button type="button" class="secondary contrib-copy" data-copy="inf-proxy-cmd">Copy command</button>
+    </div>
+    <pre id="inf-proxy-cmd" class="code">{{.CreatedProxyCmd}}</pre>
+  </div>
+  <p class="hint spaced">Point <code>LOCAL_ENDPOINT</code> at your local <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">go-llm-proxy</a> or vLLM server (set optional <code>LOCAL_API_KEY</code> locally if needed — it never leaves your machine). The proxy waits cleanly until approved, and pressing <code>Ctrl-C</code> stops donations immediately.</p>
+  {{else}}
+  <p class="hint">Your HTTPS endpoint <code>{{.CreatedInference.Endpoint}}</code> and encrypted API key are queued for review. Once a maintainer clicks <strong>Approve</strong>, Autobot will add it to the pool for {{if .CreatedInference.WorkspaceName}}<code>{{.CreatedInference.WorkspaceName}}</code>{{else}}the selected repositories{{end}}.</p>
+  {{end}}
+
+  <p class="contrib-next"><strong>Next step:</strong> Ping a maintainer in Discord with your handle <code>@{{.CreatedInference.DonorDiscord}}</code> so they can approve your submission in Autobot.</p>
+</section>
+{{end}}
+
+<div class="contrib-grid">
+  <section class="panel contrib-form-card">
+    <h2>Submit Inference Capacity</h2>
+    <p class="hint">No Autobot account required. Submissions enter the maintainer approval queue and stay completely inactive until approved.</p>
+
+    <form method="post" action="/contribute/inference" class="contrib-form" data-inf-form>
+      <fieldset class="contrib-fieldset">
+        <legend>Connection method</legend>
+        <div class="contrib-mode-grid">
+          <label class="contrib-mode-opt">
+            <input type="radio" name="mode" value="tunnel" data-inf-mode{{if ne .Mode "direct"}} checked{{end}}>
+            <div>
+              <strong>Outbound Tunnel (<code>autobot-connector</code>)</strong>
+              <span>Best for home/LAN GPUs behind NAT. Zero inbound ports; your local API key never leaves your network.</span>
+            </div>
+          </label>
+          <label class="contrib-mode-opt">
+            <input type="radio" name="mode" value="direct" data-inf-mode{{if eq .Mode "direct"}} checked{{end}}>
+            <div>
+              <strong>Direct HTTPS Endpoint + API Key</strong>
+              <span>Submit a public <code>https://</code> OpenAI-compatible URL (recommended behind <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">go-llm-proxy</a>) with a scoped key.</span>
+            </div>
+          </label>
+        </div>
+      </fieldset>
+
+      <label class="contrib-field">
+        <span>Discord username</span>
+        <input name="donor_discord" value="{{if .Form}}{{.Form.Get "donor_discord"}}{{end}}" placeholder="e.g. your_discord_handle" maxlength="64" required autocomplete="off">
+      </label>
+
+      <label class="contrib-field">
+        <span>Endpoint / rig name</span>
+        <input name="name" value="{{if .Form}}{{.Form.Get "name"}}{{end}}" placeholder="e.g. Lab 4x RTX6000 (go-llm-proxy)" maxlength="80" required autocomplete="off">
+      </label>
+
+      <div class="contrib-mode-fields{{if ne .Mode "direct"}} is-hidden{{end}}" data-mode-only="direct">
+        <label class="contrib-field">
+          <span>Public HTTPS OpenAI-compatible endpoint</span>
+          <input name="endpoint" value="{{if .Form}}{{.Form.Get "endpoint"}}{{end}}" placeholder="https://llm.example.com/v1" autocomplete="off" autocapitalize="none" spellcheck="false"{{if eq .Mode "direct"}} required{{end}} data-direct-required>
+        </label>
+
+        <label class="contrib-field">
+          <span>Scoped API key <span class="muted">(encrypted at rest, never shown again)</span></span>
+          <input type="password" name="api_key" placeholder="Recommended: dedicated model-restricted key from go-llm-proxy" autocomplete="new-password">
+        </label>
+      </div>
+
+      <label class="contrib-field">
+        <span>Allowed model IDs <span class="muted">(comma-separated, exact IDs served by your backend)</span></span>
+        <input name="models" value="{{if .Form}}{{.Form.Get "models"}}{{end}}" placeholder="e.g. deepseek-4.1-flash-1017, GLM-5.3-Flash" maxlength="500" required autocomplete="off" spellcheck="false">
+      </label>
+
+      <label class="contrib-field">
+        <span>Max concurrent requests <span class="muted">(1–32; Autobot strictly respects this cap)</span></span>
+        {{$mc := "2"}}{{if .Form}}{{if .Form.Get "max_concurrent"}}{{$mc = .Form.Get "max_concurrent"}}{{end}}{{end}}
+        <input type="number" name="max_concurrent" min="1" max="32" value="{{$mc}}" required>
+      </label>
+
+      {{if .PublicWorkspaces}}
+      <fieldset class="contrib-fieldset">
+        <legend>Repositories to support <span class="muted">(select one or more)</span></legend>
+        <div class="contrib-repo-grid">
+          {{range .PublicWorkspaces}}
+          <label class="contrib-repo-opt">
+            <input type="checkbox" name="workspace_ids" value="{{.ID}}"{{if index $.SelectedWS .ID}} checked{{end}}>
+            <span>{{.Name}}</span>
+          </label>
+          {{end}}
+        </div>
+      </fieldset>
+      {{end}}
+
+      <label class="contrib-field">
+        <span>Short note for maintainers <span class="muted">(optional)</span></span>
+        <input name="note" value="{{if .Form}}{{.Form.Get "note"}}{{end}}" placeholder="e.g. 128K context, online evenings &amp; weekends" maxlength="200" autocomplete="off">
+      </label>
+
+      <button type="submit" class="contrib-submit" data-inf-submit>{{if eq .Mode "direct"}}Submit Endpoint for Approval{{else}}Generate Pending Tunnel Token{{end}}</button>
+    </form>
   </section>
 
   <aside class="panel contrib-info-card">
-    <h2>Built for Owner Control</h2>
+    <h2>Built for Safety &amp; Control</h2>
     <ul class="contrib-checks">
       <li>
+        <strong>Recommended: <a href="https://github.com/eidonix-ai/go-llm-proxy" target="_blank" rel="noopener">eidonix-ai/go-llm-proxy</a></strong>
+        <span>Single-binary proxy in front of vLLM, SGLang, llama.cpp, or Ollama with per-key model allowlists, usage dashboards, IP rate limiting, and hot reload.</span>
+      </li>
+      <li>
+        <strong>Zero open ports with Outbound Tunnel</strong>
+        <span><code>autobot-connector proxy</code> dials out over standard HTTPS, only forwards <code>/models</code> &amp; <code>/chat/completions</code>, and enforces <code>ALLOWED_MODELS</code> locally on your machine.</span>
+      </li>
+      <li>
         <strong>Strict concurrency cap</strong>
-        <span>Set <code>Max concurrent</code> on your provider so Autobot never sends more simultaneous requests than your GPUs can comfortably handle.</span>
+        <span>Autobot enforces your <code>Max concurrent</code> cap so background reviews never saturate your GPUs.</span>
       </li>
       <li>
-        <strong>Models &amp; workspaces are opt-in</strong>
-        <span>Nothing is used until you explicitly permit specific models and lend the provider to specific workspaces.</span>
+        <strong>Encrypted &amp; revocable</strong>
+        <span>Direct API keys are sealed at rest (and wiped immediately if rejected). Tunnel tokens are stored only as SHA-256 hashes.</span>
       </li>
       <li>
-        <strong>You stay sole owner</strong>
-        <span>Your endpoint config and encrypted API key belong exclusively to your account — not even instance admins can edit your provider or read your key.</span>
-      </li>
-      <li>
-        <strong>Automatic failover when you stop</strong>
-        <span>Take your GPUs offline for personal work or unlend a workspace anytime. Autobot's provider pool automatically routes traffic to other healthy backends.</span>
-      </li>
-      <li>
-        <strong>No inbound open-public requirement</strong>
-        <span>Protect your endpoint with a strong bearer key and optional reverse-proxy IP allowlist or tunnel.</span>
+        <strong>Stop anytime with instant failover</strong>
+        <span>Stop <code>autobot-connector proxy</code> or take your endpoint offline whenever you need your GPUs — Autobot automatically routes around unavailable providers.</span>
       </li>
     </ul>
+    {{if .LoggedIn}}
+    <div class="contrib-cta-row">
+      <a href="/providers" class="contrib-btn">Manage Your Providers</a>
+    </div>
+    {{end}}
   </aside>
 </div>
 

@@ -165,7 +165,9 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, status int,
 		wsIDs = append(wsIDs, w.ID)
 	}
 	pendingReqs, _ := s.st.PendingReviewerRequests(wsIDs, me(r).IsAdmin)
-	data["Title"], data["Workspaces"], data["Tokens"], data["ReviewerStatuses"], data["PendingReviewerRequests"], data["MCPURL"] = "Your account", wss, tokens, revStatuses, pendingReqs, s.mcpEndpointURL(r)
+	pendingInf, _ := s.st.PendingInferenceRequests(wsIDs, me(r).IsAdmin)
+	pendingHW, _ := s.st.PendingHardwareRequests(wsIDs, me(r).IsAdmin)
+	data["Title"], data["Workspaces"], data["Tokens"], data["ReviewerStatuses"], data["PendingReviewerRequests"], data["PendingInferenceRequests"], data["PendingHardwareRequests"], data["MCPURL"] = "Your account", wss, tokens, revStatuses, pendingReqs, pendingInf, pendingHW, s.mcpEndpointURL(r)
 	if r.URL.Query().Has("changed") {
 		data["Notice"] = "Your password has been changed. Your other sessions were signed out."
 	}
@@ -177,6 +179,18 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, status int,
 	}
 	if r.URL.Query().Has("rejected") {
 		data["Notice"] = "Reviewer token request rejected."
+	}
+	if r.URL.Query().Has("inf_approved") {
+		data["Notice"] = "Inference donation approved — provider created, models enabled, and workspaces linked."
+	}
+	if r.URL.Query().Has("inf_rejected") {
+		data["Notice"] = "Inference donation request rejected and credentials wiped."
+	}
+	if r.URL.Query().Has("hw_approved") {
+		data["Notice"] = "Test machine approved — the donor's connector will automatically come online on its next heartbeat."
+	}
+	if r.URL.Query().Has("hw_rejected") {
+		data["Notice"] = "Test machine donation request rejected and token wiped."
 	}
 	s.render(w, r, status, "account.html", data)
 }

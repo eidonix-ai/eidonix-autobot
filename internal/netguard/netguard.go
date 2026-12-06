@@ -9,6 +9,7 @@ package netguard
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -18,6 +19,39 @@ import (
 	"syscall"
 	"time"
 )
+
+// TunnelHost is the reserved internal host intercepted by Transport and routed to the in-process
+// outbound inference tunnel hub (never dialed over the network).
+const TunnelHost = "tunnel.autobot.internal"
+
+var tunnelReg struct {
+	sync.RWMutex
+	rt http.RoundTripper
+}
+
+// SetTunnel registers the in-process RoundTripper that handles requests addressed to TunnelHost.
+func SetTunnel(rt http.RoundTripper) {
+	tunnelReg.Lock()
+	tunnelReg.rt = rt
+	tunnelReg.Unlock()
+}
+
+type tunnelAwareTransport struct {
+	base *http.Transport
+}
+
+func (t *tunnelAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req != nil && req.URL != nil && strings.EqualFold(req.URL.Hostname(), TunnelHost) {
+		tunnelReg.RLock()
+		rt := tunnelReg.rt
+		tunnelReg.RUnlock()
+		if rt == nil {
+			return nil, errors.New("inference tunnel is not available")
+		}
+		return rt.RoundTrip(req)
+	}
+	return t.base.RoundTrip(req)
+}
 
 // PublicOnly refuses a connection to anything but an ordinary public address that is not
 // Autobot's own. It is a net.Dialer Control function.
@@ -146,15 +180,18 @@ func DialContext(ctx context.Context, network, address string) (net.Conn, error)
 	return guarded.DialContext(ctx, network, address)
 }
 
-// Transport is an HTTP transport whose connections go through DialContext, with no proxy.
-func Transport() *http.Transport {
-	return &http.Transport{
-		Proxy:                 nil,
-		DialContext:           DialContext,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 5 * time.Minute,
-		IdleConnTimeout:       90 * time.Second,
-		MaxIdleConnsPerHost:   4,
-		ForceAttemptHTTP2:     true,
+// Transport is an HTTP RoundTripper whose network connections go through DialContext with no proxy,
+// and whose requests to TunnelHost are dispatched to the in-process inference tunnel hub.
+func Transport() http.RoundTripper {
+	return &tunnelAwareTransport{
+		base: &http.Transport{
+			Proxy:                 nil,
+			DialContext:           DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 5 * time.Minute,
+			IdleConnTimeout:       90 * time.Second,
+			MaxIdleConnsPerHost:   4,
+			ForceAttemptHTTP2:     true,
+		},
 	}
 }

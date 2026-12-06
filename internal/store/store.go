@@ -334,8 +334,53 @@ ALTER TABLE api_tokens        ADD COLUMN workspace_ids TEXT NOT NULL DEFAULT '';
 ALTER TABLE reviewer_requests ADD COLUMN workspace_ids TEXT NOT NULL DEFAULT '';
 `
 
+// schemaInferenceRequests stores public /contribute/inference donation requests (either direct
+// OpenAI-compatible HTTPS endpoints with sealed API keys, or outbound autobot-connector tunnel
+// tokens) pending maintainer approval, plus tunnel token hashes on approved providers.
+const schemaInferenceRequests = `
+CREATE TABLE inference_requests (
+	id             INTEGER PRIMARY KEY,
+	mode           TEXT    NOT NULL DEFAULT 'direct',
+	donor_discord  TEXT    NOT NULL,
+	name           TEXT    NOT NULL,
+	endpoint       TEXT    NOT NULL DEFAULT '',
+	key_box        BLOB,
+	token_hash     TEXT    NOT NULL DEFAULT '',
+	token_prefix   TEXT    NOT NULL DEFAULT '',
+	models         TEXT    NOT NULL,
+	max_concurrent INTEGER NOT NULL DEFAULT 2,
+	workspace_ids  TEXT    NOT NULL DEFAULT '',
+	note           TEXT    NOT NULL DEFAULT '',
+	status         TEXT    NOT NULL DEFAULT 'pending',
+	created_at     INTEGER NOT NULL,
+	decided_by     INTEGER REFERENCES users(id),
+	decided_at     INTEGER NOT NULL DEFAULT 0,
+	provider_id    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX inference_requests_status ON inference_requests (status, created_at);
+CREATE INDEX inference_requests_token ON inference_requests (token_hash) WHERE token_hash != '';
+ALTER TABLE providers ADD COLUMN tunnel_token_hash TEXT NOT NULL DEFAULT '';
+CREATE INDEX providers_tunnel_token ON providers (tunnel_token_hash) WHERE tunnel_token_hash != '';
+CREATE TABLE hardware_requests (
+	id            INTEGER PRIMARY KEY,
+	workspace_id  INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+	donor_discord TEXT    NOT NULL,
+	name          TEXT    NOT NULL,
+	token_hash    TEXT    NOT NULL DEFAULT '',
+	token_prefix  TEXT    NOT NULL DEFAULT '',
+	notes         TEXT    NOT NULL DEFAULT '',
+	status        TEXT    NOT NULL DEFAULT 'pending',
+	created_at    INTEGER NOT NULL,
+	decided_by    INTEGER REFERENCES users(id),
+	decided_at    INTEGER NOT NULL DEFAULT 0,
+	machine_id    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX hardware_requests_status ON hardware_requests (status, created_at);
+CREATE INDEX hardware_requests_token ON hardware_requests (token_hash) WHERE token_hash != '';
+`
+
 // migrations[i] takes the schema from version i to i+1. Append only; never edit a released entry.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens, schemaMergeReadyIndexes, schemaPerfIndexes, schemaDiscordBots, schemaPRQueueState, schemaPRQueuePostTestRisk, schemaExternalReviews, schemaReviewerStatus, schemaReviewerHardeningAndContribute, schemaReviewerWorkspaceList}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens, schemaMergeReadyIndexes, schemaPerfIndexes, schemaDiscordBots, schemaPRQueueState, schemaPRQueuePostTestRisk, schemaExternalReviews, schemaReviewerStatus, schemaReviewerHardeningAndContribute, schemaReviewerWorkspaceList, schemaInferenceRequests}
 
 const schemaV1 = `
 CREATE TABLE users (

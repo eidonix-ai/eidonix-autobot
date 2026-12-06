@@ -103,6 +103,77 @@
 </div>
 {{end}}
 
+{{if .PendingInferenceRequests}}
+<h3 id="inference-requests" class="spaced">Pending Community Inference Donations ({{len .PendingInferenceRequests}})</h3>
+<p class="hint">Submitted via <a href="/contribute/inference">/contribute/inference</a>. Approving creates a provider under your account with the requested models enabled and lent to the checked workspaces (or activates the donor's outbound tunnel token).</p>
+<div class="scroll">
+<table class="list">
+<thead><tr><th>Donor</th><th>Name &amp; mode</th><th>Endpoint / Key</th><th>Allowed models</th><th>Max conc.</th><th>Note</th><th>Decision</th></tr></thead>
+<tbody>
+{{range .PendingInferenceRequests}}
+<tr>
+  <td><code>@{{.DonorDiscord}}</code><br><span class="muted">{{tsShort .CreatedAt}}</span></td>
+  <td><strong>{{.Name}}</strong><br>{{if eq .Mode "tunnel"}}<span class="rev-pill info">Outbound tunnel</span>{{else}}<span class="rev-pill">Direct HTTPS</span>{{end}}</td>
+  <td>{{if eq .Mode "tunnel"}}<code>{{.TokenPrefix}}…</code><br><span class="muted">autobot-connector proxy</span>{{else}}<code>{{.Endpoint}}</code><br><span class="muted">API key: {{if .HasKey}}encrypted{{else}}none{{end}}</span>{{end}}</td>
+  <td><code>{{.Models}}</code></td>
+  <td>{{.MaxConcurrent}}</td>
+  <td>{{if .Note}}{{.Note}}{{else}}<span class="muted">—</span>{{end}}</td>
+  <td>
+    <form method="post" action="/account/inference-requests/{{.ID}}/approve">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <div class="approve-ws-list">
+        {{$req := .}}
+        {{range $.Workspaces}}
+        <label class="approve-ws-opt"><input type="checkbox" name="workspace_ids" value="{{.ID}}"{{if $req.HasWorkspace .ID}} checked{{end}}> {{.Name}}</label>
+        {{end}}
+      </div>
+      <input type="hidden" name="max_concurrent" value="{{.MaxConcurrent}}">
+      <button>Approve</button>
+    </form>
+    <form method="post" action="/account/inference-requests/{{.ID}}/reject" class="spaced">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <button class="danger">Reject</button>
+    </form>
+  </td>
+</tr>
+{{end}}
+</tbody>
+</table>
+</div>
+{{end}}
+
+{{if .PendingHardwareRequests}}
+<h3 id="hardware-requests" class="spaced">Pending Community Test Hardware Donations ({{len .PendingHardwareRequests}})</h3>
+<p class="hint">Submitted via <a href="/contribute/hardware">/contribute/hardware</a>. Approving activates the donor's already-configured <code>abm_</code> connector token so their machine starts checking in automatically.</p>
+<div class="scroll">
+<table class="list">
+<thead><tr><th>Donor</th><th>Machine name</th><th>Token prefix</th><th>Repository</th><th>Hardware notes</th><th>Decision</th></tr></thead>
+<tbody>
+{{range .PendingHardwareRequests}}
+<tr>
+  <td><code>@{{.DonorDiscord}}</code><br><span class="muted">{{tsShort .CreatedAt}}</span></td>
+  <td><strong>{{.Name}}</strong></td>
+  <td><code>{{.TokenPrefix}}…</code></td>
+  <td>{{.WorkspaceName}}</td>
+  <td>{{if .Notes}}{{.Notes}}{{else}}<span class="muted">—</span>{{end}}</td>
+  <td>
+    <form method="post" action="/account/hardware-requests/{{.ID}}/approve">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <input type="hidden" name="workspace_id" value="{{.WorkspaceID}}">
+      <button>Approve</button>
+    </form>
+    <form method="post" action="/account/hardware-requests/{{.ID}}/reject" class="spaced">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <button class="danger">Reject</button>
+    </form>
+  </td>
+</tr>
+{{end}}
+</tbody>
+</table>
+</div>
+{{end}}
+
 <h3 id="reviewer-tokens" class="spaced">External Reviewer MCP Token</h3>
 <p class="hint">Issue a tightly sandboxed <code>reviewer</code> MCP token directly, or share <a href="/contribute">/contribute</a> so trusted contributors can generate their own pending token for you to approve above.</p>
 <form method="post" action="/account/tokens" class="stack spaced">
@@ -115,7 +186,7 @@
       {{range .Workspaces}}<option value="{{.ID}}"{{if eq $revWS (printf "%d" .ID)}} selected{{end}}>{{.Name}}</option>{{end}}
     </select>
   </label>
-  <label>Reviewer Discord username <input name="reviewer_discord" value="{{if .Form}}{{.Form.Get "reviewer_discord"}}{{end}}" placeholder="e.g. D-Rock" maxlength="64" required autocomplete="off"></label>
+  <label>Reviewer Discord username <input name="reviewer_discord" value="{{if .Form}}{{.Form.Get "reviewer_discord"}}{{end}}" placeholder="e.g. your_discord_handle" maxlength="64" required autocomplete="off"></label>
   <label>Agreed model <input name="reviewer_model" value="{{if .Form}}{{.Form.Get "reviewer_model"}}{{end}}" placeholder="e.g. gemini-4-neon, gpt-6.2-astra, gpt-6.0-astra" maxlength="120" required autocomplete="off"></label>
   <label>Token label (optional) <input name="name" value="{{if .Form}}{{if eq (.Form.Get "scope") "reviewer"}}{{.Form.Get "name"}}{{end}}{{end}}" placeholder="Auto-filled from Discord handle &amp; model if left blank" maxlength="80" autocomplete="off"></label>
   <label>Expiration

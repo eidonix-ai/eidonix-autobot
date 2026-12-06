@@ -416,6 +416,46 @@ func (s *Store) DeleteWorkspace(id int64) error {
 	if _, err := tx.Exec(`UPDATE reviewer_requests SET status = 'rejected', decided_at = ? WHERE workspace_id = ? AND status = 'pending'`, ts, id); err != nil {
 		return err
 	}
+	// Strip deleted workspace ID from pending inference_requests; reject & wipe secrets if none remain.
+	irRows, err := tx.Query(`SELECT id, workspace_ids FROM inference_requests WHERE status = 'pending' AND workspace_ids != ''`)
+	if err != nil {
+		return err
+	}
+	var irFix []idPair
+	for irRows.Next() {
+		var p idPair
+		if err := irRows.Scan(&p.id, &p.raw); err == nil {
+			irFix = append(irFix, p)
+		}
+	}
+	irRows.Close()
+	for _, p := range irFix {
+		ids := parseWorkspaceIDList(p.raw)
+		var kept []int64
+		removed := false
+		for _, wid := range ids {
+			if wid == id {
+				removed = true
+				continue
+			}
+			kept = append(kept, wid)
+		}
+		if !removed {
+			continue
+		}
+		if len(kept) == 0 {
+			if _, err := tx.Exec(`UPDATE inference_requests SET workspace_ids = '', status = 'rejected', key_box = NULL, token_hash = '', decided_at = ? WHERE id = ?`, ts, p.id); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(`UPDATE inference_requests SET workspace_ids = ? WHERE id = ?`, formatWorkspaceIDList(kept), p.id); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec(`UPDATE hardware_requests SET status = 'rejected', token_hash = '', decided_at = ? WHERE workspace_id = ? AND status = 'pending'`, ts, id); err != nil {
+		return err
+	}
 	res, err := tx.Exec(`DELETE FROM workspaces WHERE id = ?`, id)
 	if err != nil {
 		return err

@@ -9,7 +9,7 @@
 <div class="contrib-hero">
   <span class="contrib-kicker">Community Hardware</span>
   <h1>Donate GPU hardware for PR testing</h1>
-  <p class="contrib-lead">Help verify pull requests on real hardware by attaching a dedicated Linux GPU machine using Autobot's outbound-only Docker connector. Test jobs run inside ephemeral isolated containers — no inbound ports, no SSH access, and you can stop the connector at any time.</p>
+  <p class="contrib-lead">Help verify pull requests on real hardware by attaching a dedicated Linux GPU machine using Autobot's outbound-only Docker connector — no Autobot account needed. Generate a pending connector token below, set up your isolated Docker stack right away, and it activates automatically once a workspace maintainer approves it.</p>
   {{if .PublicWorkspaces}}
   <div class="contrib-repos" aria-label="Participating repositories">
     <span class="muted">Active repositories:</span>
@@ -22,71 +22,112 @@
   <div class="contrib-step">
     <span class="contrib-num">1</span>
     <div>
-      <strong>Get a machine token</strong>
-      <p>Ask a repository maintainer in Discord to add your machine (or add it directly from the workspace page if you already have an Autobot account).</p>
+      <strong>Generate a pending token</strong>
+      <p>Enter your Discord handle, a machine name, the repository to test, and your GPU specs. You get an <code>abm_</code> connector token immediately.</p>
     </div>
   </div>
   <div class="contrib-step">
     <span class="contrib-num">2</span>
     <div>
-      <strong>Start the Docker connector</strong>
-      <p>Pull the lightweight <code>autobot-connector</code> compose stack on a dedicated Docker + NVIDIA Container Toolkit host and paste your token into <code>.env</code>.</p>
+      <strong>Start &amp; verify the connector</strong>
+      <p>Bring up the lightweight <code>autobot-connector</code> compose stack with Docker + NVIDIA Container Toolkit and run <code>connector check</code>. It stays safely idle until approved.</p>
     </div>
   </div>
   <div class="contrib-step">
     <span class="contrib-num">3</span>
     <div>
-      <strong>Verify container isolation</strong>
-      <p>Run <code>docker compose run --rm connector check</code>. Once it reports isolated and ready, the workspace can dispatch sandboxed PR test runs to it.</p>
+      <strong>Auto-connects on approval</strong>
+      <p>As soon as a workspace maintainer clicks <strong>Approve</strong> in Autobot, your already-running connector starts reporting GPU health and accepting isolated PR test jobs.</p>
     </div>
   </div>
 </div>
 
-<div class="contrib-grid">
-  <section class="panel">
-    <h2>Quickstart Connector Setup</h2>
-    <p class="hint">Requires a dedicated Linux machine with Docker and the NVIDIA Container Toolkit. Run these commands in a fresh folder on your test host:</p>
-
-    <div class="contrib-block">
-      <div class="contrib-block-head">
-        <strong>1. Download the connector stack</strong>
-        <button type="button" class="secondary contrib-copy" data-copy="hw-fetch">Copy commands</button>
-      </div>
-      <pre id="hw-fetch" class="code">curl -fsSLO https://raw.githubusercontent.com/eidonix-ai/autobot/main/deploy/connector/compose.yml
-curl -fsSL -o .env https://raw.githubusercontent.com/eidonix-ai/autobot/main/deploy/connector/example.env
-chmod 600 .env</pre>
+{{if .CreatedHardwareToken}}
+<section class="panel contrib-setup">
+  <div class="contrib-setup-head">
+    <div>
+      <h2>Your pending machine connector token is ready</h2>
+      <p class="muted">Machine <strong>{{.CreatedHardware.Name}}</strong> · Donor <code>@{{.CreatedHardware.DonorDiscord}}</code> · Repo <code>{{.CreatedHardware.WorkspaceName}}</code></p>
     </div>
+    <span class="rev-pill warn">Pending maintainer approval</span>
+  </div>
 
-    <div class="contrib-block">
-      <div class="contrib-block-head">
-        <strong>2. Configure <code>.env</code> with your machine token</strong>
-        <button type="button" class="secondary contrib-copy" data-copy="hw-env">Copy template</button>
-      </div>
-      <pre id="hw-env" class="code">AUTOBOT_URL={{.AutobotURL}}
-CONNECTOR_TOKEN=&lt;YOUR_MACHINE_TOKEN&gt;
+  <div class="contrib-block">
+    <div class="contrib-block-head">
+      <strong>Step 1 · Save your connector token (shown once)</strong>
+      <button type="button" class="secondary contrib-copy" data-copy="hw-tok">Copy token</button>
+    </div>
+    <pre id="hw-tok" class="code">{{.CreatedHardwareToken}}</pre>
+  </div>
+
+  <div class="contrib-block">
+    <div class="contrib-block-head">
+      <strong>Step 2 · Download the connector stack</strong>
+      <button type="button" class="secondary contrib-copy" data-copy="hw-fetch">Copy commands</button>
+    </div>
+    <pre id="hw-fetch" class="code">curl -fsSLO https://raw.githubusercontent.com/eidonix-ai/eidonix-autobot/main/deploy/connector/compose.yml
+curl -fsSL -o .env https://raw.githubusercontent.com/eidonix-ai/eidonix-autobot/main/deploy/connector/example.env
+chmod 600 .env</pre>
+  </div>
+
+  <div class="contrib-block">
+    <div class="contrib-block-head">
+      <strong>Step 3 · Put your token into <code>.env</code></strong>
+      <button type="button" class="secondary contrib-copy" data-copy="hw-env">Copy .env</button>
+    </div>
+    <pre id="hw-env" class="code">AUTOBOT_URL={{.AutobotURL}}
+CONNECTOR_TOKEN={{.CreatedHardwareToken}}
 WORK_IMAGE=flare-donor-work:local
 MODELS_DIR=/home/you/.cache/huggingface/hub</pre>
-    </div>
+  </div>
 
-    <div class="contrib-block">
-      <div class="contrib-block-head">
-        <strong>3. Start and verify isolation</strong>
-        <button type="button" class="secondary contrib-copy" data-copy="hw-run">Copy commands</button>
-      </div>
-      <pre id="hw-run" class="code">docker compose pull &amp;&amp; docker compose up -d
+  <div class="contrib-block">
+    <div class="contrib-block-head">
+      <strong>Step 4 · Start and confirm container isolation</strong>
+      <button type="button" class="secondary contrib-copy" data-copy="hw-run">Copy commands</button>
+    </div>
+    <pre id="hw-run" class="code">docker compose pull &amp;&amp; docker compose up -d
 docker compose run --rm connector check</pre>
-    </div>
+  </div>
 
-    <p class="hint spaced">The check must end with <code>The job container is isolated as required.</code> To pause or stop donating at any time, simply run <code>docker compose down</code>.</p>
+  <p class="contrib-next"><strong>Step 5 · Get approved:</strong> Confirm <code>connector check</code> ends with <code>The job container is isolated as required.</code>, then ping a maintainer in Discord with <code>@{{.CreatedHardware.DonorDiscord}}</code> and machine name <code>{{.CreatedHardware.Name}}</code>. Stop anytime with <code>docker compose down</code>.</p>
+</section>
+{{end}}
 
-    <div class="contrib-cta-row">
-      {{if .LoggedIn}}
-      <a href="/" class="contrib-btn">Open Workspaces to Add a Machine</a>
-      {{else}}
-      <a href="/login" class="contrib-btn">Sign in to Autobot</a>
-      <span class="hint">Don't have an account yet? Ping a maintainer in Discord with your GPU model and the repositories you'd like to test.</span>
+<div class="contrib-grid">
+  <section class="panel contrib-form-card">
+    <h2>Register a Test Machine</h2>
+    <p class="hint">No Autobot account required. Generates an inactive <code>abm_</code> connector token so you can set up and verify Docker isolation before maintainer approval.</p>
+    <form method="post" action="/contribute/hardware" class="contrib-form">
+      <label class="contrib-field">
+        <span>Discord username</span>
+        <input name="donor_discord" value="{{if .Form}}{{.Form.Get "donor_discord"}}{{end}}" placeholder="e.g. your_discord_handle" maxlength="64" required autocomplete="off">
+      </label>
+
+      <label class="contrib-field">
+        <span>Machine name <span class="muted">(letters, digits, dots, dashes, underscores)</span></span>
+        <input name="name" value="{{if .Form}}{{.Form.Get "name"}}{{end}}" placeholder="e.g. lab-rtx6000-1" maxlength="64" required autocomplete="off" spellcheck="false">
+      </label>
+
+      {{if .PublicWorkspaces}}
+      <label class="contrib-field">
+        <span>Repository to test</span>
+        {{$selWS := ""}}{{if .Form}}{{$selWS = .Form.Get "workspace_id"}}{{end}}
+        <select name="workspace_id" required>
+          {{range .PublicWorkspaces}}
+          <option value="{{.ID}}"{{if eq $selWS (printf "%d" .ID)}} selected{{end}}>{{.Name}}</option>
+          {{end}}
+        </select>
+      </label>
       {{end}}
-    </div>
+
+      <label class="contrib-field">
+        <span>Hardware specs &amp; notes <span class="muted">(GPUs, VRAM, architecture, driver, available hours)</span></span>
+        <input name="notes" value="{{if .Form}}{{.Form.Get "notes"}}{{end}}" placeholder="e.g. 2x RTX PRO 6000 Blackwell (96GB), CUDA 13.0, dedicated box" maxlength="400" autocomplete="off">
+      </label>
+
+      <button type="submit" class="contrib-submit">Generate Pending Connector Token</button>
+    </form>
   </section>
 
   <aside class="panel contrib-info-card">
@@ -106,7 +147,7 @@ docker compose run --rm connector check</pre>
       </li>
       <li>
         <strong>Dedicated &amp; revocable</strong>
-        <span>Stop the stack anytime with <code>docker compose down</code>, or remove the machine token in Autobot for immediate disconnect.</span>
+        <span>Stop the stack anytime with <code>docker compose down</code>, or ask a maintainer to revoke the machine token for immediate disconnect.</span>
       </li>
       <li>
         <strong>Visible health &amp; telemetry</strong>
@@ -125,7 +166,7 @@ docker compose run --rm connector check</pre>
     </a>
     <a href="/contribute/inference" class="panel contrib-other-card">
       <strong>Donate Inference on Your Hardware &rarr;</strong>
-      <p>Serve open-weight review models (such as DeepSeek or GLM) from your own GPUs via any OpenAI-compatible endpoint.</p>
+      <p>Lend local GPU inference via an outbound <code>autobot-connector proxy</code> tunnel or a direct HTTPS endpoint behind <strong>go-llm-proxy</strong>.</p>
     </a>
   </div>
 </section>

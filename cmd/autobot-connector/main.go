@@ -16,8 +16,9 @@ import (
 const usage = `Usage:
   autobot-connector run     check in with Autobot and run its test runs (the default)
   autobot-connector check   start a job container and confirm it is isolated
+  autobot-connector proxy   tunnel a local OpenAI-compatible LLM server to Autobot (no Docker needed)
 
-Settings come from the environment (see deploy/connector/example.env).
+Settings come from the environment (see deploy/connector/example.env or /contribute/inference).
 `
 
 func main() {
@@ -26,17 +27,28 @@ func main() {
 	if len(os.Args) > 1 {
 		cmd = os.Args[1]
 	}
-	cfg, err := connector.ConfigFromEnv()
-	if err != nil && cmd != "help" {
-		log.Fatal(err)
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	var err error
 	switch cmd {
-	case "run":
-		err = connector.New(cfg).Run(ctx)
-	case "check":
-		err = connector.Check(ctx, cfg, os.Stdout)
+	case "proxy":
+		var pcfg connector.ProxyConfig
+		pcfg, err = connector.ProxyConfigFromEnv()
+		if err != nil {
+			log.Fatal(err)
+		}
+		err = connector.RunProxy(ctx, pcfg)
+	case "run", "check":
+		var cfg connector.Config
+		cfg, err = connector.ConfigFromEnv()
+		if err != nil {
+			log.Fatal(err)
+		}
+		if cmd == "run" {
+			err = connector.New(cfg).Run(ctx)
+		} else {
+			err = connector.Check(ctx, cfg, os.Stdout)
+		}
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
