@@ -102,10 +102,24 @@ func TestStarterGraphsValid(t *testing.T) {
 					if err := s.Check(kind); err != nil {
 						t.Fatalf("node %s condition check: %v", n.ID, err)
 					}
-					if s.Tag != "" {
-						if err := g.CheckOutputRef(kind, n.ID, s.Tag); err != nil {
-							t.Fatalf("node %s condition tag: %v", n.ID, err)
+					for _, r := range s.EffectiveTagRules() {
+						if err := g.CheckConditionTagRef(kind, n.ID, r.Tag); err != nil {
+							t.Fatalf("node %s condition tag %q: %v", n.ID, r.Tag, err)
 						}
+					}
+				case MergeQueue:
+					s, err := SettingsOf(n, DefaultMergeQueue())
+					if err != nil {
+						t.Fatalf("node %s merge_queue parse: %v", n.ID, err)
+					}
+					if err := s.Check(); err != nil {
+						t.Fatalf("node %s merge_queue check: %v", n.ID, err)
+					}
+					if !s.Trial {
+						t.Errorf("starter merge_queue node %s should default to trial=true", n.ID)
+					}
+					if err := g.CheckNodeTemplates(kind, n.ID, s.ReviewReport, s.ReviewSummary, s.ValueProp, s.MergeRisk, s.AuthorContext, s.TestReport); err != nil {
+						t.Fatalf("node %s templates: %v", n.ID, err)
 					}
 				case ModelOverride:
 					s, err := SettingsOf(n, DefaultModelOverride())

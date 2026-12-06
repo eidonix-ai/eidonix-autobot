@@ -142,21 +142,26 @@ func TestFinishedStepsWriteToTheCaseFile(t *testing.T) {
 	}
 }
 
-// With the box unticked a step writes nothing, though its output is kept as always; each block decides for
-// itself.
+// With the box unticked a step writes nothing and never auto-opens a new case file (its tags stay
+// in memory for downstream steps in the same run, and persist only once a case file exists); each
+// block decides for itself.
 func TestUntickedStepsWriteNothing(t *testing.T) {
 	c := newAutoCase(t)
 	c.build(c.gather(func(s *workflow.AgentSettings) { s.NoCaseEntry = true }), c.route(func(d *workflow.DecisionSettings) { d.NoCaseEntry = true }))
 	steps := c.run("ev1")
-	if steps["ag"].Status != "done" || steps["route"].Status != "done" || c.caseValues()["gather.summary"] != "THE SUMMARY" {
+	if steps["ag"].Status != "done" || steps["route"].Status != "done" {
 		t.Fatalf("%+v", steps)
 	}
-	if text := c.caseText(); strings.Contains(text, "Gather") || strings.Contains(text, "Route") {
-		t.Errorf("unticked steps wrote:\n%s", text)
+	if _, err := c.st.CaseByNumber(c.ws.ID, 1); err == nil {
+		t.Fatal("unticked steps unexpectedly auto-opened a new case file")
 	}
-	// One ticked, one not.
+	// One ticked, one not: the ticked step opens the case and writes its entry; the unticked step
+	// writes no prose entry and never auto-opens a case file.
 	c.build(c.gather(nil), c.route(func(d *workflow.DecisionSettings) { d.NoCaseEntry = true }))
 	c.run("ev1")
+	if c.caseValues()["gather.summary"] != "THE SUMMARY" {
+		t.Fatalf("case values: %+v", c.caseValues())
+	}
 	if text := c.caseText(); !strings.Contains(text, agentEntryHead) || strings.Contains(text, "Route:") {
 		t.Errorf("one ticked:\n%s", text)
 	}

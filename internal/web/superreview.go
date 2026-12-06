@@ -58,6 +58,8 @@ func runTriggerTag(g workflow.Graph, run *store.WorkflowRun) string {
 				return "backlog"
 			case "pr_draft":
 				return "draft"
+			case workflow.PRConflict:
+				return "conflict"
 			case workflow.PRSuperReview:
 				return "super_review"
 			default:

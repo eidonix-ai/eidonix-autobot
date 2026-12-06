@@ -15,18 +15,27 @@ const (
 	TestRun   = "test_run"
 )
 
+// TagRule checks one output or built-in tag against an operator in a Condition block.
+// Supported ops: "is_set", "is_empty", "contains", "not_contains", "equals", "not_equals", "starts_with".
+type TagRule struct {
+	Tag   string `json:"tag"`
+	Op    string `json:"op"`
+	Value string `json:"value,omitempty"`
+}
+
 // ConditionSettings are a Condition node's settings: rules about the item, each on or off, and
 // whether all of the ones on must hold or any. It routes without a model.
 type ConditionSettings struct {
 	Match string `json:"match"` // "all" or "any"
 
-	Files     string `json:"files,omitempty"`      // a changed file matches this pattern (pull requests)
-	MoreLines int    `json:"more_lines,omitempty"` // more changed lines than this (pull requests); 0: off
-	Author    string `json:"author,omitempty"`     // "bot", "first_time", "outside" or "member"; "": off
-	Label     string `json:"label,omitempty"`      // has this label
-	Contains  string `json:"contains,omitempty"`   // the title or description contains this (any case)
-	Tag       string `json:"tag,omitempty"`        // an output tag ...
-	TagHas    string `json:"tag_has,omitempty"`    // ... contains this (any case)
+	Files     string    `json:"files,omitempty"`      // a changed file matches this pattern (pull requests)
+	MoreLines int       `json:"more_lines,omitempty"` // more changed lines than this (pull requests); 0: off
+	Author    string    `json:"author,omitempty"`     // "bot", "first_time", "outside" or "member"; "": off
+	Label     string    `json:"label,omitempty"`      // has this label
+	Contains  string    `json:"contains,omitempty"`   // the title or description contains this (any case)
+	Tag       string    `json:"tag,omitempty"`        // legacy single output tag ...
+	TagHas    string    `json:"tag_has,omitempty"`    // ... contains this (any case)
+	TagRules  []TagRule `json:"tag_rules,omitempty"`  // structured tag rules (takes precedence over legacy Tag/TagHas)
 
 	OutputTo string `json:"output_to,omitempty"` // what each rule found, as a tag
 }
@@ -34,14 +43,91 @@ type ConditionSettings struct {
 // DefaultCondition is a new Condition node's settings.
 func DefaultCondition() ConditionSettings { return ConditionSettings{Match: "all"} }
 
+// EffectiveTagRules returns the active tag rules (TagRules when present, else the legacy single Tag/TagHas rule).
+func (s ConditionSettings) EffectiveTagRules() []TagRule {
+	if len(s.TagRules) > 0 {
+		return s.TagRules
+	}
+	if s.Tag != "" {
+		return []TagRule{{Tag: s.Tag, Op: "contains", Value: s.TagHas}}
+	}
+	return nil
+}
+
+// TagRulesText formats EffectiveTagRules() as one rule per line for the canvas form textarea.
+func (s ConditionSettings) TagRulesText() string {
+	rules := s.EffectiveTagRules()
+	if len(rules) == 0 {
+		return ""
+	}
+	lines := make([]string, 0, len(rules))
+	for _, r := range rules {
+		op := r.Op
+		if op == "" {
+			op = "contains"
+		}
+		if op == "is_set" || op == "is_empty" {
+			lines = append(lines, r.Tag+" "+op)
+		} else {
+			lines = append(lines, strings.TrimSpace(r.Tag+" "+op+" "+r.Value))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ParseTagRules parses multi-line tag rules ("tag op [value]" per non-empty line).
+func ParseTagRules(raw string) ([]TagRule, error) {
+	var out []TagRule
+	for i, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return nil, fmt.Errorf("tag rule line %d (%q): use 'tag is_set', 'tag is_empty', or 'tag <op> <value>'", i+1, line)
+		}
+		tag := strings.Trim(fields[0], "{}")
+		op := strings.ToLower(fields[1])
+		// Preserve spacing in value by slicing after the second token.
+		rest := strings.TrimSpace(line[len(fields[0]):])
+		val := strings.TrimSpace(rest[len(fields[1]):])
+		out = append(out, TagRule{Tag: tag, Op: op, Value: val})
+	}
+	return out, nil
+}
+
+func validTagOp(op string) bool {
+	switch op {
+	case "", "contains", "not_contains", "equals", "not_equals", "starts_with", "is_set", "is_empty":
+		return true
+	}
+	return false
+}
+
+func isValidConditionTagName(kind, tag string) bool {
+	if isBuiltInTag(kind, tag) {
+		return true
+	}
+	base, part, hasDot := strings.Cut(tag, ".")
+	if !tagNameRE.MatchString(base) {
+		return false
+	}
+	if !hasDot {
+		return true
+	}
+	return tagNameRE.MatchString(part)
+}
+
 // rules counts the rules that are on.
 func (s ConditionSettings) rules() int {
 	n := 0
-	for _, on := range []bool{s.Files != "", s.MoreLines > 0, s.Author != "", s.Label != "", s.Contains != "", s.Tag != ""} {
+	for _, on := range []bool{s.Files != "", s.MoreLines > 0, s.Author != "", s.Label != "", s.Contains != ""} {
 		if on {
 			n++
 		}
 	}
+	n += len(s.EffectiveTagRules())
 	return n
 }
 
@@ -60,8 +146,17 @@ func (s ConditionSettings) Check(kind string) error {
 		return errors.New("a Discord message has no files, labels or GitHub author: use Contains or Tag rules")
 	case s.Author != "" && s.Author != "bot" && s.Author != "first_time" && s.Author != "outside" && s.Author != "member":
 		return errors.New("choose who the author is")
-	case s.Tag != "" && !tagNameRE.MatchString(s.Tag) && !isBuiltInTag(kind, s.Tag):
-		return errors.New("the tag is a lower-case word or built-in tag, such as value_decision or run:trigger")
+	}
+	for _, r := range s.EffectiveTagRules() {
+		if !isValidConditionTagName(kind, r.Tag) {
+			return errors.New("the tag is a lower-case word, tag.part, or built-in tag, such as value_proposition.report or run:trigger")
+		}
+		if !validTagOp(r.Op) {
+			return fmt.Errorf("unknown tag operator %q: use is_set, is_empty, contains, not_contains, equals, not_equals, or starts_with", r.Op)
+		}
+		if (r.Op == "not_contains" || r.Op == "equals" || r.Op == "not_equals" || r.Op == "starts_with") && r.Value == "" {
+			return fmt.Errorf("tag rule {%s} %s needs a value", r.Tag, r.Op)
+		}
 	}
 	if s.Files != "" {
 		if _, err := path.Match(s.Files, "x"); err != nil {
@@ -72,7 +167,7 @@ func (s ConditionSettings) Check(kind string) error {
 }
 
 // ConditionFromForm reads a Condition node's settings from its form: each rule's box, then its value.
-func ConditionFromForm(get func(string) string) ConditionSettings {
+func ConditionFromForm(get func(string) string) (ConditionSettings, error) {
 	on := func(k string) bool { return get("on_"+k) == "on" }
 	s := ConditionSettings{Match: get("match")}
 	if on("files") {
@@ -90,10 +185,16 @@ func ConditionFromForm(get func(string) string) ConditionSettings {
 	if on("contains") {
 		s.Contains = strings.TrimSpace(get("contains"))
 	}
-	if on("tag") {
+	if on("tag_rules") {
+		rules, err := ParseTagRules(get("tag_rules"))
+		if err != nil {
+			return s, err
+		}
+		s.TagRules = rules
+	} else if on("tag") {
 		s.Tag, s.TagHas = strings.Trim(strings.TrimSpace(get("tag")), "{}"), strings.TrimSpace(get("tag_has"))
 	}
-	return s
+	return s, nil
 }
 
 // ItemFacts are what a Condition knows of the item.
@@ -158,8 +259,29 @@ func (s ConditionSettings) Holds(f ItemFacts) (bool, []string) {
 	if s.Contains != "" {
 		rule(strings.Contains(strings.ToLower(f.Title+"\n"+f.Body), strings.ToLower(s.Contains)), "its title or description contains “"+s.Contains+"”")
 	}
-	if s.Tag != "" {
-		rule(strings.Contains(strings.ToLower(f.Tags[s.Tag]), strings.ToLower(s.TagHas)), "{"+s.Tag+"} contains “"+s.TagHas+"”")
+	for _, r := range s.EffectiveTagRules() {
+		raw := f.Tags[r.Tag]
+		trimmed := strings.TrimSpace(raw)
+		op := r.Op
+		if op == "" {
+			op = "contains"
+		}
+		switch op {
+		case "is_set":
+			rule(trimmed != "", "{"+r.Tag+"} is set")
+		case "is_empty":
+			rule(trimmed == "", "{"+r.Tag+"} is empty")
+		case "not_contains":
+			rule(!strings.Contains(strings.ToLower(raw), strings.ToLower(r.Value)), "{"+r.Tag+"} does not contain “"+r.Value+"”")
+		case "equals":
+			rule(strings.EqualFold(trimmed, strings.TrimSpace(r.Value)), "{"+r.Tag+"} equals “"+r.Value+"”")
+		case "not_equals":
+			rule(!strings.EqualFold(trimmed, strings.TrimSpace(r.Value)), "{"+r.Tag+"} does not equal “"+r.Value+"”")
+		case "starts_with":
+			rule(strings.HasPrefix(strings.ToLower(trimmed), strings.ToLower(strings.TrimSpace(r.Value))), "{"+r.Tag+"} starts with “"+r.Value+"”")
+		default:
+			rule(strings.Contains(strings.ToLower(raw), strings.ToLower(r.Value)), "{"+r.Tag+"} contains “"+r.Value+"”")
+		}
 	}
 	all, any := true, false
 	for _, r := range results {

@@ -310,4 +310,26 @@ func TestBacklogIncludesDraftLabelOnlyPRs(t *testing.T) {
 	if cnt != 1 {
 		t.Fatalf("BacklogCount = %d, want 1", cnt)
 	}
+
+	// Custom canvas-configured SkipLabels and PriorityLabels must override built-in defaults.
+	for _, s := range []struct {
+		num    int
+		labels []string
+	}{
+		{301, []string{"custom:low"}},
+		{302, []string{"custom:urgent"}},
+		{303, []string{"custom:skipme"}},
+	} {
+		_ = e.st.SaveItem(ws.ID, store.Item{Number: s.num, Kind: workflow.Issue, Title: "Issue", State: "open", Author: "alice", Labels: s.labels, Updated: now}, nil)
+	}
+	customCands, err := e.st.BacklogCandidates(ws.ID, workflow.Issue, "evis", "priority", 20, store.BacklogOptions{
+		SkipLabels:     []string{"custom:skipme"},
+		PriorityLabels: []string{"custom:urgent", "custom:low"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(customCands) != 2 || customCands[0].Number != 302 || customCands[1].Number != 301 {
+		t.Fatalf("custom backlog candidates = %+v, want [302, 301]", customCands)
+	}
 }

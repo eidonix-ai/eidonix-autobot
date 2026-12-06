@@ -169,7 +169,11 @@ func (s *Server) tryBacklogNode(ctx context.Context, ws *store.Workspace, kind s
 	if order != "oldest" && order != "priority" {
 		order = "newest"
 	}
-	cands, err := s.st.BacklogCandidates(ws.ID, kind, evNode.ID, order, 50)
+	opts := store.BacklogOptions{
+		SkipLabels:     workflow.ParseLabelList(ev.BacklogSkipLabels),
+		PriorityLabels: workflow.ParseLabelList(ev.BacklogPriorityLabels),
+	}
+	cands, err := s.st.BacklogCandidates(ws.ID, kind, evNode.ID, order, 50, opts)
 	if err != nil {
 		return false, err
 	}

@@ -2752,7 +2752,7 @@ func matchingMergeForumTags(ctx context.Context, b *discord.Bot, forumID, wsName
 // Discord iff the PR is fresh, Ready to Merge, and not blocked on GitHub (no conflicts, CI done).
 // Returns status "created", "updated", "skipped", or "removed".
 func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, it store.MergeReadyItem, gate *github.PRGate, fromReviewRun bool) (string, error) {
-	forumID, _, _ := s.st.DiscordMergeChannel(ws.ID)
+	forumID, _, _, _ := s.mergeQueueConfig(ws.ID)
 	if forumID == "" {
 		return "skipped", nil
 	}
@@ -2942,7 +2942,7 @@ func (s *Server) workspacesForDiscordMergeChannel(channelID string, fallback *st
 	out := map[int64]*store.Workspace{}
 	if wss, err := s.st.AllWorkspaces(); err == nil {
 		for i := range wss {
-			if ch, _, _ := s.st.DiscordMergeChannel(wss[i].ID); ch == channelID {
+			if ch, _, _, _ := s.mergeQueueConfig(wss[i].ID); ch == channelID {
 				ws := wss[i]
 				out[ws.ID] = &ws
 			}
@@ -3227,7 +3227,7 @@ func (s *Server) notifyMergeReady(ctx context.Context, rs *runState) {
 	if rs == nil || rs.run == nil || rs.run.DryRun || rs.run.Kind != workflow.PR || rs.run.Item <= 0 {
 		return
 	}
-	forumID, _, _ := s.st.DiscordMergeChannel(rs.ws.ID)
+	forumID, _, _, _ := s.mergeQueueConfig(rs.ws.ID)
 	if forumID == "" {
 		return
 	}
@@ -3281,7 +3281,7 @@ func (s *Server) reconcileMergeQueueDiscord(ctx context.Context, wsByID map[int6
 	textBot := map[string]*discord.Bot{}
 	forumWS := map[int64]bool{}
 	for id, ws := range wsByID {
-		forumID, _, _ := s.st.DiscordMergeChannel(id)
+		forumID, _, _, _ := s.mergeQueueConfig(id)
 		if forumID == "" {
 			continue
 		}
@@ -3361,7 +3361,7 @@ type syncMergeQueueResult struct {
 // then posts every currently actionable PR sorted Green -> Yellow -> Red and removes stale/blocked posts.
 func (s *Server) syncMergeQueueForWorkspace(ctx context.Context, ws *store.Workspace, emptyFirst bool) (syncMergeQueueResult, error) {
 	var res syncMergeQueueResult
-	forumID, _, _ := s.st.DiscordMergeChannel(ws.ID)
+	forumID, _, _, _ := s.mergeQueueConfig(ws.ID)
 	if forumID == "" {
 		return res, errors.New("no Action-Only Merge Queue forum is configured on this workspace")
 	}
@@ -3468,7 +3468,7 @@ func (s *Server) syncMergeChannelDiscord(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if r.PostForm.Get("purge_chat") == "1" {
-		forumID, _, _ := s.st.DiscordMergeChannel(ws.ID)
+		forumID, _, _, _ := s.mergeQueueConfig(ws.ID)
 		b, _ := s.bot(ws)
 		if forumID == "" || b == nil {
 			http.Redirect(w, r, ws.Path()+"/settings?discord_error="+url.QueryEscape("No Discord bot or merge channel is configured.")+"#discord", http.StatusSeeOther)
@@ -3543,7 +3543,7 @@ func (s *Server) removeMergeForumPost(ctx context.Context, ws *store.Workspace, 
 }
 
 func (s *Server) removeMergeForumPostLocked(ctx context.Context, ws *store.Workspace, num int, fallbackThreadID, note string) {
-	channelID, _, _ := s.st.DiscordMergeChannel(ws.ID)
+	channelID, _, _, _ := s.mergeQueueConfig(ws.ID)
 	if channelID == "" {
 		return
 	}
@@ -4036,7 +4036,7 @@ func (s *Server) resolveDiscordMergeAction(w http.ResponseWriter, ws *store.Work
 		}
 		targetWS = other
 	}
-	_, _, reqRole := s.st.DiscordMergeChannel(targetWS.ID)
+	_, reqRole, _, _ := s.mergeQueueConfig(targetWS.ID)
 	if !discordMemberCanAct(perms, roles, reqRole) {
 		w.Write(discord.Private("Only Discord server admins or the configured maintainer role can run this action from Discord. Use the Autobot Merge Dashboard instead."))
 		return nil, false
@@ -4417,12 +4417,20 @@ func (s *Server) sendAuthorDiscordDM(ctx context.Context, ws *store.Workspace, a
 	if ws == nil || strings.TrimSpace(text) == "" {
 		return false
 	}
-	forumID, _, _ := s.st.DiscordMergeChannel(ws.ID)
-	if forumID == "" {
-		return false
-	}
+	forumID, _, _, _ := s.mergeQueueConfig(ws.ID)
 	b, _ := s.bot(ws)
 	if b == nil {
+		return false
+	}
+	if forumID == "" {
+		forumID, _ = s.st.DiscordForum(ws.ID)
+	}
+	if forumID == "" {
+		if chs := s.discordChannelsForWorkspace(ctx, ws); len(chs) > 0 {
+			forumID = chs[0].ID
+		}
+	}
+	if forumID == "" {
 		return false
 	}
 	handle := strings.TrimSpace(explicitHandle)
@@ -4449,11 +4457,26 @@ func (s *Server) sendAuthorDiscordDM(ctx context.Context, ws *store.Workspace, a
 }
 
 // maybePurgeMergeChannelChat periodically deletes non-bot, non-pinned human chat messages older
-// than 24 hours from a regular #text merge queue channel so the dashboard stays clean over time.
+// than the workspace's configured ChatPurgeHours (from its Merge Queue canvas block; 0 = disabled)
+// from a regular #text merge queue channel so the dashboard stays clean over time.
 func (s *Server) maybePurgeMergeChannelChat(ctx context.Context, channelID string, b *discord.Bot) {
 	if channelID == "" || b == nil {
 		return
 	}
+	// Resolve the active chat purge window from workspaces targeting channelID (smallest positive hours wins; 0 = off).
+	purgeHours := 0
+	if wss, err := s.st.AllWorkspaces(); err == nil {
+		for i := range wss {
+			ch, _, hrs, _ := s.mergeQueueConfig(wss[i].ID)
+			if ch == channelID && hrs > 0 && (purgeHours == 0 || hrs < purgeHours) {
+				purgeHours = hrs
+			}
+		}
+	}
+	if purgeHours <= 0 {
+		return
+	}
+	maxAge := time.Duration(purgeHours) * time.Hour
 	now := s.clockNow()
 	s.herdMu.Lock()
 	if s.lastPurgeAt == nil {
@@ -4466,29 +4489,24 @@ func (s *Server) maybePurgeMergeChannelChat(ctx context.Context, channelID strin
 	s.lastPurgeAt[channelID] = now
 	s.herdMu.Unlock()
 
-	deleted, err := b.PurgeHumanMessagesOlderThan(ctx, channelID, chatPurgeMaxAge, now)
+	deleted, err := b.PurgeHumanMessagesOlderThan(ctx, channelID, maxAge, now)
 	if err != nil {
 		log.Printf("purging old human messages in Discord merge channel %s: %v", channelID, err)
 		return
 	}
 	if deleted > 0 {
-		log.Printf("purged %d non-bot message(s) older than 24h from Discord merge channel %s", deleted, channelID)
+		log.Printf("purged %d non-bot message(s) older than %dh from Discord merge channel %s", deleted, purgeHours, channelID)
 	}
 }
 
-// herdConflictedPRs scans open non-draft PRs (1 GraphQL call per configured workspace every 10m):
-//   - After 48h with merge conflicts on the same SHA: nudges the author on GitHub + Discord DM
-//     with a 7-day auto-close notice.
-//   - After 7 full days since the nudge with no rebase/push: closes the PR automatically via
-//     GitHub Triage permission, posts a friendly closing note (GitHub + Discord DM), and cleans up.
+// herdConflictedPRs scans open PRs every 10 minutes for workspaces whose live PR canvas has at
+// least one linked PR Conflict event block. All conflict nudges, DMs, delays, copy, and auto-close
+// rules live on the visual PR canvas — never hardcoded in Go.
 func (s *Server) herdConflictedPRs(ctx context.Context, wsByID map[int64]*store.Workspace) {
 	now := s.clockNow()
 	for id, ws := range wsByID {
 		if ctx.Err() != nil {
 			return
-		}
-		if forumID, _, _ := s.st.DiscordMergeChannel(id); forumID == "" {
-			continue
 		}
 		s.herdMu.Lock()
 		if s.lastHerdAt == nil {
@@ -4501,7 +4519,7 @@ func (s *Server) herdConflictedPRs(ctx context.Context, wsByID map[int64]*store.
 		s.lastHerdAt[id] = now
 		s.herdMu.Unlock()
 
-		s.herdWorkspaceConflictedPRs(ctx, ws)
+		s.scanCanvasPRConflicts(ctx, ws)
 	}
 }
 

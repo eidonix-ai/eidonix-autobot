@@ -40,3 +40,69 @@ func TestConditionHolds(t *testing.T) {
 		t.Error("an issue condition on changed files passed")
 	}
 }
+
+func TestConditionTagRulesAndRetag(t *testing.T) {
+	f := ItemFacts{Tags: map[string]string{
+		"value_proposition.report": "Strong fit",
+		"decide_value":             "yes\nyes: 99.6%",
+		"empty_tag":                "   ",
+	}}
+	for _, tc := range []struct {
+		s    ConditionSettings
+		want bool
+	}{
+		{ConditionSettings{Match: "all", TagRules: []TagRule{{Tag: "value_proposition.report", Op: "is_set"}, {Tag: "decide_value", Op: "starts_with", Value: "yes"}}}, true},
+		{ConditionSettings{Match: "all", TagRules: []TagRule{{Tag: "value_proposition.report", Op: "is_set"}, {Tag: "final_review.report", Op: "is_set"}}}, false},
+		{ConditionSettings{Match: "any", TagRules: []TagRule{{Tag: "final_review.report", Op: "is_set"}, {Tag: "empty_tag", Op: "is_empty"}}}, true},
+		{ConditionSettings{Match: "all", TagRules: []TagRule{{Tag: "decide_value", Op: "not_contains", Value: "obsolete"}}}, true},
+		{ConditionSettings{Match: "all", TagRules: []TagRule{{Tag: "value_proposition.report", Op: "equals", Value: "strong fit"}}}, true},
+		{ConditionSettings{Match: "all", TagRules: []TagRule{{Tag: "value_proposition.report", Op: "not_equals", Value: "low value"}}}, true},
+	} {
+		if err := tc.s.Check(PR); err != nil {
+			t.Fatalf("Check(%+v): %v", tc.s, err)
+		}
+		if got, _ := tc.s.Holds(f); got != tc.want {
+			t.Errorf("Holds(%+v) = %v, want %v", tc.s, got, tc.want)
+		}
+	}
+
+	raw := "value_proposition.report is_set\ndecide_value starts_with yes\n"
+	parsed, err := ParseTagRules(raw)
+	if err != nil || len(parsed) != 2 || parsed[0].Tag != "value_proposition.report" || parsed[0].Op != "is_set" || parsed[1].Op != "starts_with" || parsed[1].Value != "yes" {
+		t.Fatalf("ParseTagRules = %+v, err=%v", parsed, err)
+	}
+	roundtrip := (ConditionSettings{Match: "all", TagRules: parsed}).TagRulesText()
+	if roundtrip != strings.TrimSpace(raw) {
+		t.Fatalf("TagRulesText = %q, want %q", roundtrip, strings.TrimSpace(raw))
+	}
+
+	// Retag must rewrite dotted references inside TagRules cleanly when a block is renamed.
+	n := Node{ID: "c1", Type: Condition, Settings: mustJSON(ConditionSettings{
+		Match:    "all",
+		TagRules: []TagRule{{Tag: "value_proposition.report", Op: "is_set"}},
+	})}
+	rn, changed := Retag(n, PR, "value_proposition", "charter_value")
+	if !changed {
+		t.Fatal("expected Retag to update Condition TagRules")
+	}
+	got, _ := SettingsOf(rn, DefaultCondition())
+	if len(got.TagRules) != 1 || got.TagRules[0].Tag != "charter_value.report" {
+		t.Fatalf("retagged rules = %+v", got.TagRules)
+	}
+
+	// CheckConditionTagRef allows downstream/prior-run tags and rejects typos/bad parts.
+	g := Graph{Nodes: []Node{
+		{ID: "ev", Type: "pr_ready"},
+		{ID: "c1", Type: Condition, Name: "Skip"},
+		{ID: "vp", Type: Agent, Name: "Value Proposition"},
+	}, Links: []Link{{From: "ev", Out: "out", To: "c1", In: "in"}, {From: "c1", Out: "no", To: "vp", In: "in"}}}
+	if err := g.CheckConditionTagRef(PR, "c1", "value_proposition.report"); err != nil {
+		t.Fatalf("downstream prior-run tag rejected: %v", err)
+	}
+	if err := g.CheckConditionTagRef(PR, "c1", "value_proposition.bogus"); err == nil {
+		t.Fatal("invalid part should be rejected")
+	}
+	if err := g.CheckConditionTagRef(PR, "c1", "nonexistent.report"); err == nil {
+		t.Fatal("unknown tag should be rejected")
+	}
+}

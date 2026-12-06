@@ -35,17 +35,21 @@ const mcpEngineeringGuide = `# Autobot Workflow Engineering Playbook
 - Workflow-level defaults ("defaults.agent", "defaults.super", "defaults.decision") are inherited by blocks whose own model is unset. Agent blocks can also set model_tier="super" to inherit the Super Agent default.
 
 ## Key Node Types & Semantics
-- **Event nodes** (pr_ready, pr_activity, pr_backlog, pr_draft, pr_super_review, issue_new, issue_activity, issue_backlog, discord_mention, lfa_kickoff): entry points.
+- **Event nodes** (pr_ready, pr_activity, pr_backlog, pr_draft, pr_conflict, pr_super_review, issue_opened, issue_backlog, discord_mention, lfa_kickoff): entry points.
+  - **PR Backlog / Issue Backlog**: configurable backlog_order ("newest", "oldest", "priority"), idle_slots, include_drafts, backlog_skip_labels, and backlog_priority_labels.
+  - **PR Conflict**: 10-minute GraphQL conflict scanner with conflict_after_hours, optional conflict_after_tag (e.g. rebase_nudge), conflict_max_per_sweep, and include_drafts.
 - **Agent**: LLM with tools (or no_tools=true for pure formatting/synthesis). Produces outputs under its slug tag {tag}:
   - {tag} (combined), {tag.summary}, {tag.report}, {tag.scratchpad}, {tag.model} (the actual model that ran).
   - continue_of links a follow-up Agent (e.g. Re-review) to an earlier Agent's thread/scratchpad.
+  - no_case_entry=true keeps tags in memory for this run without auto-opening a new case file (also supported on Decision, Classify, and Apply Labels — set no_case_entry=true on lightweight draft labeling chains).
 - **Decision**: chooses one named choice using /v1/decisions. Each choice name is an output port! Also exposes {tag}, {tag.confidence}, {tag.reason}.
 - **Classify**: runs exclusive groups and independent yes/no predicates for GitHub labeling. Exposes {tag.selected} and {tag.remove}.
-- **Condition**: deterministic filter on files, lines, author, labels, or a tag value (e.g. {run:trigger}). Ports: "yes" / "no".
+- **Condition**: deterministic filter on files, lines, author, labels, or structured tag_rules ([{tag, op, value}] where op is is_set, is_empty, contains, not_contains, equals, not_equals, starts_with; may inspect prior-run case tags of any block in the workflow). Ports: "yes" / "no".
 - **Junction**: fan-in merge node (waits for all reachable upstream branches).
 - **Model Override**: dynamically switches downstream Agent model (scope="next" or "downstream"), e.g. routing medium/high merge-risk PRs to the Super Agent.
-- **Post** & **Apply Labels**: external GitHub/Discord writes. Keep trial=true until verified by dry runs and human review.
-- **Approval**: pauses for human approval on the web UI or Discord. Ports: "approved" / "denied" / "expired".
+- **Merge Queue** (merge_queue, PR only): explicitly binds review_report, review_summary, value_prop, merge_risk, author_context, test_report, optional discord_channel (discover channel IDs via get_workspace), maintainer_role_id, and chat_purge_hours (0 = off). Keeps /merge-ready and Discord cards rename-safe!
+- **Post**, **Apply Labels**, **Open PR**, **Close PR** (close_pr), **Send Discord DM** (discord_dm): external GitHub/Discord writes. Keep trial=true until verified by dry runs and human review.
+- **Approval**: pauses for human approval on the web UI or Discord. Ports: "approved" / "denied" / "timed_out".
 
 ## Safe Iteration Loop (Mandatory)
 1. **Audit current state**:

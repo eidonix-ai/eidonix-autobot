@@ -108,8 +108,22 @@ func Retag(n Node, kind, old, new string) (Node, bool) {
 		if err != nil {
 			return n, false
 		}
-		if s.Tag == old {
-			s.Tag, changed = new, true
+		retagRef := func(ref string) (string, bool) {
+			if ref == old {
+				return new, true
+			}
+			if rest, ok := strings.CutPrefix(ref, old+"."); ok {
+				return new + "." + rest, true
+			}
+			return ref, false
+		}
+		if r, ok := retagRef(s.Tag); ok {
+			s.Tag, changed = r, true
+		}
+		for i := range s.TagRules {
+			if r, ok := retagRef(s.TagRules[i].Tag); ok {
+				s.TagRules[i].Tag, changed = r, true
+			}
 		}
 		settings = s
 	case Loop:
@@ -125,6 +139,27 @@ func Retag(n Node, kind, old, new string) (Node, bool) {
 			return n, false
 		}
 		fix(&s.Title, &s.Body, &s.Branch)
+		settings = s
+	case ClosePR:
+		s, err := SettingsOf(n, DefaultClosePR())
+		if err != nil {
+			return n, false
+		}
+		fix(&s.Comment)
+		settings = s
+	case DiscordDM:
+		s, err := SettingsOf(n, DefaultDiscordDM())
+		if err != nil {
+			return n, false
+		}
+		fix(&s.Message)
+		settings = s
+	case MergeQueue:
+		s, err := SettingsOf(n, DefaultMergeQueue())
+		if err != nil {
+			return n, false
+		}
+		fix(&s.ReviewReport, &s.ReviewSummary, &s.ValueProp, &s.MergeRisk, &s.AuthorContext, &s.TestReport)
 		settings = s
 	case Classify:
 		s, err := SettingsOf(n, DefaultClassify(kind))

@@ -1,0 +1,15 @@
+{{define "content"}}
+<div class="modal-head"><h2>{{.Type.Label}}</h2><button class="close" type="button" data-close aria-label="Close">✕</button></div>
+{{with .Error}}<p class="error">{{.}}</p>{{end}}
+<form method="post" action="{{.Action}}" class="stack wide node-form step-form">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="version" value="">
+  <label>Name <input name="name" value="{{.Name}}" maxlength="60" required autocomplete="off"></label>
+  {{template "tagline" .}}
+  <p class="hint">Closes the pull request on GitHub (requires triage or write access on the workspace's GitHub identity), optionally posts a closing comment afterward, and removes any active Merge Queue Discord card.</p>
+  <label>Closing comment (optional) <textarea name="comment" rows="5" class="code" spellcheck="false" placeholder="Optional GitHub comment posted once the PR is closed">{{.S.Comment}}</textarea></label>
+  {{template "tags" .}}
+  <label class="check"><input type="checkbox" name="trial"{{if .S.Trial}} checked{{end}}> Trial run <span class="info" tabindex="0" data-tip="Logs that this PR would be closed (and the closing comment) into the case file without closing on GitHub.">ⓘ</span></label>
+  <div class="row"><button>Save</button><button type="button" class="secondary" data-close>Cancel</button></div>
+</form>
+{{end}}

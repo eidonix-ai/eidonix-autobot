@@ -198,6 +198,18 @@ func (s *Server) nodeTemplates(n workflow.Node, kind string) []string {
 		if op, err := workflow.SettingsOf(n, workflow.DefaultOpenPR(kind)); err == nil {
 			return []string{op.Title, op.Body, op.Branch}
 		}
+	case workflow.ClosePR:
+		if cp, err := workflow.SettingsOf(n, workflow.DefaultClosePR()); err == nil && cp.Comment != "" {
+			return []string{cp.Comment}
+		}
+	case workflow.DiscordDM:
+		if dm, err := workflow.SettingsOf(n, workflow.DefaultDiscordDM()); err == nil {
+			return []string{dm.Message}
+		}
+	case workflow.MergeQueue:
+		if mq, err := workflow.SettingsOf(n, workflow.DefaultMergeQueue()); err == nil {
+			return []string{mq.ReviewReport, mq.ReviewSummary, mq.ValueProp, mq.MergeRisk, mq.AuthorContext, mq.TestReport}
+		}
 	}
 	return nil
 }
@@ -222,8 +234,12 @@ func (s *Server) templateProblemDetails(g workflow.Graph, kind string) map[strin
 	out := map[string]string{}
 	for _, n := range g.Nodes {
 		err := g.CheckNodeTemplates(kind, n.ID, s.nodeTemplates(n, kind)...)
-		if c, e := workflow.SettingsOf(n, workflow.DefaultCondition()); err == nil && n.Type == workflow.Condition && e == nil && c.Tag != "" {
-			err = g.CheckOutputRef(kind, n.ID, c.Tag)
+		if c, e := workflow.SettingsOf(n, workflow.DefaultCondition()); err == nil && n.Type == workflow.Condition && e == nil {
+			for _, r := range c.EffectiveTagRules() {
+				if err = g.CheckConditionTagRef(kind, n.ID, r.Tag); err != nil {
+					break
+				}
+			}
 		}
 		if err != nil {
 			out[n.ID] = err.Error()
@@ -739,6 +755,35 @@ func adaptCopiedNode(src workflow.Node, fromKind, toKind string) (workflow.Node,
 		op.Branch = swap(op.Branch)
 		out.Settings, err = json.Marshal(op)
 		return out, err
+	case workflow.ClosePR:
+		cp, err := workflow.SettingsOf(src, workflow.DefaultClosePR())
+		if err != nil {
+			return out, err
+		}
+		cp.Comment = swap(cp.Comment)
+		out.Settings, err = json.Marshal(cp)
+		return out, err
+	case workflow.DiscordDM:
+		dm, err := workflow.SettingsOf(src, workflow.DefaultDiscordDM())
+		if err != nil {
+			return out, err
+		}
+		dm.Message = swap(dm.Message)
+		out.Settings, err = json.Marshal(dm)
+		return out, err
+	case workflow.MergeQueue:
+		mq, err := workflow.SettingsOf(src, workflow.DefaultMergeQueue())
+		if err != nil {
+			return out, err
+		}
+		mq.ReviewReport = swap(mq.ReviewReport)
+		mq.ReviewSummary = swap(mq.ReviewSummary)
+		mq.ValueProp = swap(mq.ValueProp)
+		mq.MergeRisk = swap(mq.MergeRisk)
+		mq.AuthorContext = swap(mq.AuthorContext)
+		mq.TestReport = swap(mq.TestReport)
+		out.Settings, err = json.Marshal(mq)
+		return out, err
 	case workflow.Classify:
 		c, err := workflow.SettingsOf(src, workflow.DefaultClassify(fromKind))
 		if err != nil {
@@ -1057,6 +1102,12 @@ func (s *Server) nodeSettings(w http.ResponseWriter, r *http.Request) {
 		settings, err = workflow.SettingsOf(n, workflow.DefaultLoop())
 	case workflow.OpenPR:
 		settings, err = workflow.SettingsOf(n, workflow.DefaultOpenPR(kind))
+	case workflow.ClosePR:
+		settings, err = workflow.SettingsOf(n, workflow.DefaultClosePR())
+	case workflow.DiscordDM:
+		settings, err = workflow.SettingsOf(n, workflow.DefaultDiscordDM())
+	case workflow.MergeQueue:
+		settings, err = workflow.SettingsOf(n, workflow.DefaultMergeQueue())
 	case workflow.Junction:
 		settings = workflow.JunctionSettings{}
 	case workflow.ModelOverride:
@@ -1153,6 +1204,13 @@ func (s *Server) nodeForm(w http.ResponseWriter, r *http.Request, status int, ws
 		data["LoopTargets"] = opts
 	case workflow.OpenPRSettings:
 		page = "node_open_pr.html"
+	case workflow.ClosePRSettings:
+		page = "node_close_pr.html"
+	case workflow.DiscordDMSettings:
+		page = "node_discord_dm.html"
+	case workflow.MergeQueueSettings:
+		page = "node_merge_queue.html"
+		data["DiscordChannels"] = s.discordChannelsForWorkspace(r.Context(), ws)
 	case workflow.JunctionSettings:
 		page = "node_junction.html"
 	case workflow.ModelOverrideSettings:
@@ -1401,10 +1459,17 @@ func (s *Server) saveNodeSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		settings = p
 	case workflow.Condition:
-		c := workflow.ConditionFromForm(f.Get)
-		err = c.Check(kind)
-		if err == nil && c.Tag != "" {
-			err = g.CheckOutputRef(kind, n.ID, c.Tag)
+		var c workflow.ConditionSettings
+		c, err = workflow.ConditionFromForm(f.Get)
+		if err == nil {
+			err = c.Check(kind)
+		}
+		if err == nil {
+			for _, r := range c.EffectiveTagRules() {
+				if err = g.CheckConditionTagRef(kind, n.ID, r.Tag); err != nil {
+					break
+				}
+			}
 		}
 		settings = c
 	case workflow.TestRun:
@@ -1438,6 +1503,24 @@ func (s *Server) saveNodeSettings(w http.ResponseWriter, r *http.Request) {
 			err = g.CheckNodeTemplates(kind, n.ID, op.Title, op.Body, op.Branch)
 		}
 		settings = op
+	case workflow.ClosePR:
+		cp := workflow.ClosePRFromForm(f.Get)
+		if err = cp.Check(); err == nil && cp.Comment != "" {
+			err = g.CheckNodeTemplates(kind, n.ID, cp.Comment)
+		}
+		settings = cp
+	case workflow.DiscordDM:
+		dm := workflow.DiscordDMFromForm(f.Get)
+		if err = dm.Check(); err == nil {
+			err = g.CheckNodeTemplates(kind, n.ID, dm.Message)
+		}
+		settings = dm
+	case workflow.MergeQueue:
+		mq := workflow.MergeQueueFromForm(f.Get)
+		if err = mq.Check(); err == nil {
+			err = g.CheckNodeTemplates(kind, n.ID, mq.ReviewReport, mq.ReviewSummary, mq.ValueProp, mq.MergeRisk, mq.AuthorContext, mq.TestReport)
+		}
+		settings = mq
 	case workflow.Junction:
 		settings = workflow.JunctionSettings{}
 	case workflow.ModelOverride:

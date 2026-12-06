@@ -1,5 +1,7 @@
 # Autobot: Working Rules & Architecture
 
+> **Important:** See [AGENTS.md](AGENTS.md) for the authoritative **Configuration Boundaries** (Global vs. User-Owned Resources vs. Workspace Infrastructure vs. Canvas-First Workflows), **Case-File Integrity Rules**, and **MCP Tooling Parity** requirements. All new work must follow `AGENTS.md`.
+
 Autobot is a fresh start (2026-11-22) after an earlier attempt, the "triage harness", grew too complex to fix. Build it piece by piece in the original vision; each piece is small, works end to end, and is shown to Derek before the next begins.
 
 ## Principles

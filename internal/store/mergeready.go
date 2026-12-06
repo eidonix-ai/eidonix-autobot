@@ -167,7 +167,7 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 		JOIN cases c ON c.uuid = cv.case_uuid AND c.dry_run_of = 0
 		JOIN items i ON i.workspace_id = c.workspace_id AND i.number = c.number
 		WHERE c.workspace_id IN (`+placeholders+`) AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0
-		  AND cv.name IN ('re_review_summary','post_summary','re_review.summary','final_review.summary','re_review.report','final_review.report','re_review','final_review')`, args...)
+		  AND cv.name IN ('merge_queue:review_summary','merge_queue:review_report','re_review_summary','post_summary','re_review.summary','final_review.summary','re_review.report','final_review.report','re_review','final_review')`, args...)
 	if err == nil {
 		verdictMap := map[int]map[string]string{}
 		for vrows.Next() {
@@ -185,8 +185,8 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 		}
 		vrows.Close()
 		for idx, vals := range verdictMap {
-			items[idx].ReviewSummary = firstNonEmpty(vals["re_review_summary"], vals["post_summary"], vals["re_review.summary"], vals["final_review.summary"])
-			items[idx].ReviewReport = firstNonEmpty(vals["re_review.report"], vals["final_review.report"], vals["re_review"], vals["final_review"])
+			items[idx].ReviewSummary = firstNonEmpty(vals["merge_queue:review_summary"], vals["re_review_summary"], vals["post_summary"], vals["re_review.summary"], vals["final_review.summary"])
+			items[idx].ReviewReport = firstNonEmpty(vals["merge_queue:review_report"], vals["re_review.report"], vals["final_review.report"], vals["re_review"], vals["final_review"])
 		}
 	}
 
@@ -291,9 +291,13 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 	}
 
 	// 2. Targeted case_values ONLY (skips giant 40KB scratchpads and unrelated lens logs).
+	// Canonical merge_queue:* keys written by the Merge Queue canvas block take precedence over
+	// legacy tag names so renaming upstream blocks on the canvas never breaks Merge Ready.
 	vals := map[string]string{}
 	cvrows, err := s.db.Query(`SELECT name, value FROM case_values
 		WHERE case_uuid = ? AND name IN (
+			'merge_queue:author_context','merge_queue:review_report','merge_queue:review_summary',
+			'merge_queue:value_prop','merge_queue:merge_risk','merge_queue:model','merge_queue:test_report',
 			'explore.summary','explore',
 			're_review.report','final_review.report','re_review','final_review',
 			're_review_summary','post_summary','re_review.summary','final_review.summary',
@@ -312,14 +316,14 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 		}
 		cvrows.Close()
 	}
-	it.ExploreSummary = firstNonEmpty(vals["explore.summary"], vals["explore"])
-	it.ReviewReport = firstNonEmpty(vals["re_review.report"], vals["final_review.report"], vals["re_review"], vals["final_review"])
-	it.ReviewSummary = firstNonEmpty(vals["re_review_summary"], vals["post_summary"], vals["re_review.summary"], vals["final_review.summary"])
-	it.ValueProp = firstNonEmpty(vals["value_proposition.report"], vals["value_proposition.summary"], vals["value_proposition"])
-	it.MergeRisk = strings.TrimSpace(vals["merge_risk"])
+	it.ExploreSummary = firstNonEmpty(vals["merge_queue:author_context"], vals["explore.summary"], vals["explore"])
+	it.ReviewReport = firstNonEmpty(vals["merge_queue:review_report"], vals["re_review.report"], vals["final_review.report"], vals["re_review"], vals["final_review"])
+	it.ReviewSummary = firstNonEmpty(vals["merge_queue:review_summary"], vals["re_review_summary"], vals["post_summary"], vals["re_review.summary"], vals["final_review.summary"])
+	it.ValueProp = firstNonEmpty(vals["merge_queue:value_prop"], vals["value_proposition.report"], vals["value_proposition.summary"], vals["value_proposition"])
+	it.MergeRisk = strings.TrimSpace(firstNonEmpty(vals["merge_queue:merge_risk"], vals["merge_risk"]))
 	it.MergeRiskConfidence = strings.TrimSpace(vals["merge_risk.confidence"])
-	it.FinalModel = firstNonEmpty(vals["re_review.model"], vals["final_review.model"])
-	it.TestEngineerReport = firstNonEmpty(vals["test_engineer.report"], vals["test_engineer.summary"], vals["test_engineer"])
+	it.FinalModel = firstNonEmpty(vals["merge_queue:model"], vals["re_review.model"], vals["final_review.model"])
+	it.TestEngineerReport = firstNonEmpty(vals["merge_queue:test_report"], vals["test_engineer.report"], vals["test_engineer.summary"], vals["test_engineer"])
 	it.RebaseRequestedSHA = strings.TrimSpace(vals["rebase_requested_sha"])
 
 	// 3. Matching test_runs row on head_sha (uses test_runs_ws_sha index).
@@ -332,7 +336,7 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 
 	// 4. Published Value Proposition page UUID (uses published_case_tag index).
 	_ = s.db.QueryRow(`SELECT uuid FROM published
-		WHERE case_uuid = ? AND tag IN ('value_proposition.report', 'value_proposition.summary', 'value_proposition')
+		WHERE case_uuid = ? AND tag IN ('merge_queue:value_prop', 'value_proposition.report', 'value_proposition.summary', 'value_proposition')
 		ORDER BY created_at DESC LIMIT 1`, it.CaseUUID).Scan(&it.ValuePropPageUUID)
 
 	// 5. Latest completed non-dry PR workflow run (when not already populated by batch MergeReadyPRs).

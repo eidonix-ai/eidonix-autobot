@@ -42,6 +42,16 @@
     <p class="hint">Controls which models appear in the confirmation dropdown and may be requested. Leave all unchecked to allow only the default override model above.</p>
   </fieldset>
   <p class="optout">Stops on {{if .OptOut}}<code>{{.OptOut}}</code>{{else}}<span class="muted">no tag</span>{{end}} <a href="{{.WS.Path}}/settings#opt-out">(workspace setting)</a></p>
+  {{else if eq .Node.Type "pr_conflict"}}
+  <p class="hint">Scans open pull requests every 10 minutes (single GraphQL call) and fires when a PR stays conflicted against its base branch on the same commit for at least the delay below. Timers reset automatically if the author pushes a new commit or resolves the conflict.</p>
+  <div class="row">
+    <label>Wait hours conflicted <input type="number" name="conflict_after_hours" min="0" max="2160" value="{{.S.ConflictAfterHours}}" required></label>
+    <label>Max PRs per 10m sweep <input type="number" name="conflict_max_per_sweep" min="1" max="50" value="{{if .S.ConflictMaxPerSweep}}{{.S.ConflictMaxPerSweep}}{{else}}5{{end}}" required></label>
+  </div>
+  <label><span class="lbl">Measure wait after prior step tag (optional) <span class="info" tabindex="0" data-tip="Leave blank to measure from when merge conflicts were first detected on the current commit. Or enter an earlier step's tag or conflict node ID (e.g. rebase_nudge) to wait this many hours AFTER that reminder fired on the same commit.">ⓘ</span></span>
+    <input name="conflict_after_tag" value="{{.S.ConflictAfterTag}}" placeholder="Leave blank for first conflict detection (or e.g. rebase_nudge)" autocomplete="off" spellcheck="false"></label>
+  <label class="check"><input type="checkbox" name="include_drafts"{{if .S.IncludeDrafts}} checked{{end}}> Include draft pull requests</label>
+  <p class="optout">Stops on {{if .OptOut}}<code>{{.OptOut}}</code>{{else}}<span class="muted">no tag</span>{{end}} <a href="{{.WS.Path}}/settings#opt-out">(workspace setting)</a></p>
   {{else if or (eq .Node.Type "pr_backlog") (eq .Node.Type "issue_backlog")}}
   <p class="hint">Low-priority catch-up: while this workflow is Live and the workspace is idle (nothing queued or waiting on approvals), picks open {{if eq .Kind "pr"}}pull requests{{else}}issues{{end}} that have no case file yet.{{with .BacklogRemaining}} ({{.}} unreviewed right now.){{end}}</p>
   <div class="row">
@@ -55,6 +65,10 @@
       <input type="number" name="idle_slots" min="1" max="20" value="{{if .S.IdleSlots}}{{.S.IdleSlots}}{{else}}1{{end}}"></label>
   </div>
   {{if eq .Node.Type "pr_backlog"}}<label class="check"><input type="checkbox" name="include_drafts"{{if .S.IncludeDrafts}} checked{{end}}> Include draft pull requests</label>{{end}}
+  <label><span class="lbl">Skip labels (optional) <span class="info" tabindex="0" data-tip="Comma-separated labels skipped by Priority backlog order. Leave blank for defaults (duplicate, wontfix, invalid, triage:superseded, triage:verify-for-closure, triage:design-review, triage:needs-info).">ⓘ</span></span>
+    <input name="backlog_skip_labels" value="{{.S.BacklogSkipLabels}}" placeholder="Default deferred/closed labels" autocomplete="off"></label>
+  <label><span class="lbl">Priority label order (optional) <span class="info" tabindex="0" data-tip="Comma-separated labels ordered highest-to-lowest priority for Priority backlog order (e.g. priority:p0, priority:p1, bug, performance). Leave blank for defaults.">ⓘ</span></span>
+    <input name="backlog_priority_labels" value="{{.S.BacklogPriorityLabels}}" placeholder="priority:p0, priority:p1, bug, performance, ..." autocomplete="off"></label>
   <p class="optout">Stops on {{if .OptOut}}<code>{{.OptOut}}</code>{{else}}<span class="muted">no tag</span>{{end}} <a href="{{.WS.Path}}/settings#opt-out">(workspace setting)</a></p>
   {{if eq .Kind "pr"}}
   <details class="more" open><summary>Filters</summary>

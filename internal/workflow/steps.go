@@ -1196,6 +1196,24 @@ func stepWhat(n Node, kind string, d ModelDefaults, models func(ModelRef) string
 			return ""
 		}
 		return s.Summary()
+	case ClosePR:
+		s, err := SettingsOf(n, DefaultClosePR())
+		if err != nil {
+			return ""
+		}
+		return s.Summary()
+	case DiscordDM:
+		s, err := SettingsOf(n, DefaultDiscordDM())
+		if err != nil {
+			return ""
+		}
+		return s.Summary()
+	case MergeQueue:
+		s, err := SettingsOf(n, DefaultMergeQueue())
+		if err != nil {
+			return ""
+		}
+		return s.Summary()
 	case CaseEntry:
 		s, err := CaseEntrySettingsOf(n)
 		if err != nil {

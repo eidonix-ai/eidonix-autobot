@@ -15,7 +15,7 @@
     <input name="replace_prefixes" value="{{.S.ReplacePrefixes}}" placeholder="e.g. triage:, priority:" maxlength="400" autocomplete="off"></label>
   {{template "tags" .}}
   <label class="check"><input type="checkbox" name="trial"{{if .S.Trial}} checked{{end}}> Trial run <span class="info" tabindex="0" data-tip="Logs the exact +add / -remove diff without mutating labels on GitHub.">ⓘ</span></label>
-  <label class="check"><input type="checkbox" name="case_entry"{{if .S.WritesToCase}} checked{{end}}> Write to the case file <span class="info" tabindex="0" data-tip="Records the applied (or trial previewed) label changes in the case file.">ⓘ</span></label>
+  <label class="check"><input type="checkbox" name="case_entry"{{if .S.WritesToCase}} checked{{end}}> Write to the case file <span class="info" tabindex="0" data-tip="Records the applied (or trial previewed) label changes in the case file. When unchecked, no new case file is opened.">ⓘ</span></label>
   <div class="row"><button>Save</button><button type="button" class="secondary" data-close>Cancel</button></div>
 </form>
 {{end}}

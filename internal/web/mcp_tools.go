@@ -403,6 +403,29 @@ func (s *Server) mcpGetWorkspace(auth *mcpAuth, raw json.RawMessage) (any, error
 			}
 		}
 	}
+	discordInfo := map[string]any{"attached": false}
+	if botRec, err := s.st.WorkspaceDiscordBotRecord(ws.ID); err == nil && botRec != nil {
+		discordInfo["attached"] = true
+		discordInfo["bot_id"] = botRec.ID
+		discordInfo["bot_name"] = botRec.Name
+		if chs := s.discordChannelsForWorkspace(auth.r.Context(), ws); len(chs) > 0 {
+			discordInfo["channels"] = chs
+		}
+	} else if b, _ := s.bot(ws); b != nil {
+		discordInfo["attached"] = true
+		if chs := s.discordChannelsForWorkspace(auth.r.Context(), ws); len(chs) > 0 {
+			discordInfo["channels"] = chs
+		}
+	}
+	if mqCh, mqRole, mqPurge, mqCanvas := s.mergeQueueConfig(ws.ID); mqCh != "" || mqCanvas {
+		discordInfo["merge_queue"] = map[string]any{
+			"channel_id":         mqCh,
+			"maintainer_role_id": mqRole,
+			"chat_purge_hours":   mqPurge,
+			"from_canvas":        mqCanvas,
+		}
+	}
+
 	return map[string]any{
 		"id":               ws.ID,
 		"name":             ws.Name,
@@ -414,6 +437,7 @@ func (s *Server) mcpGetWorkspace(auth *mcpAuth, raw json.RawMessage) (any, error
 		"pooled_models":    pooled,
 		"models":           models,
 		"machines":         machList,
+		"discord":          discordInfo,
 		"workflows":        wfs,
 	}, nil
 }
@@ -464,6 +488,26 @@ func (s *Server) mcpGetWorkflow(auth *mcpAuth, raw json.RawMessage) (any, error)
 		case workflow.ApplyLabels:
 			if al, err := workflow.SettingsOf(n, workflow.DefaultApplyLabels()); err == nil {
 				t := al.Trial
+				it.Trial = &t
+			}
+		case workflow.MergeQueue:
+			if mq, err := workflow.SettingsOf(n, workflow.DefaultMergeQueue()); err == nil {
+				t := mq.Trial
+				it.Trial = &t
+			}
+		case workflow.DiscordDM:
+			if dm, err := workflow.SettingsOf(n, workflow.DefaultDiscordDM()); err == nil {
+				t := dm.Trial
+				it.Trial = &t
+			}
+		case workflow.ClosePR:
+			if cp, err := workflow.SettingsOf(n, workflow.DefaultClosePR()); err == nil {
+				t := cp.Trial
+				it.Trial = &t
+			}
+		case workflow.OpenPR:
+			if op, err := workflow.SettingsOf(n, workflow.DefaultOpenPR(kind)); err == nil {
+				t := op.Trial
 				it.Trial = &t
 			}
 		case workflow.Agent:
@@ -1566,7 +1610,21 @@ func defaultSettingsForMCP(typ, kind string) any {
 	case workflow.Loop:
 		return workflow.DefaultLoop()
 	case workflow.OpenPR:
-		return workflow.DefaultOpenPR(kind)
+		op := workflow.DefaultOpenPR(kind)
+		op.Trial = true
+		return op
+	case workflow.ClosePR:
+		cp := workflow.DefaultClosePR()
+		cp.Trial = true
+		return cp
+	case workflow.DiscordDM:
+		dm := workflow.DefaultDiscordDM()
+		dm.Trial = true
+		return dm
+	case workflow.MergeQueue:
+		mq := workflow.DefaultMergeQueue()
+		mq.Trial = true
+		return mq
 	}
 	if t, ok := workflow.TypeOf(typ); ok && t.Event {
 		return workflow.DefaultEvent(typ)
@@ -1574,36 +1632,54 @@ func defaultSettingsForMCP(typ, kind string) any {
 	return nil
 }
 
-// checkTrialNotWeakened ensures a draft-scoped token cannot disable Trial mode on existing Post or
-// ApplyLabels blocks or introduce a new external write block with trial=false.
+// checkTrialNotWeakened ensures a draft-scoped token cannot disable Trial mode on existing external
+// write blocks (Post, ApplyLabels, OpenPR, ClosePR, DiscordDM, MergeQueue) or introduce a new one
+// with trial=false.
 func checkTrialNotWeakened(before, after workflow.Graph, kind string) error {
+	trialOf := func(n workflow.Node) (trial bool, guarded bool) {
+		switch n.Type {
+		case workflow.Post:
+			if p, err := workflow.SettingsOf(n, workflow.DefaultPostFor(kind)); err == nil {
+				return p.Trial, true
+			}
+		case workflow.ApplyLabels:
+			if a, err := workflow.SettingsOf(n, workflow.DefaultApplyLabels()); err == nil {
+				return a.Trial, true
+			}
+		case workflow.OpenPR:
+			if op, err := workflow.SettingsOf(n, workflow.DefaultOpenPR(kind)); err == nil {
+				return op.Trial, true
+			}
+		case workflow.ClosePR:
+			if cp, err := workflow.SettingsOf(n, workflow.DefaultClosePR()); err == nil {
+				return cp.Trial, true
+			}
+		case workflow.DiscordDM:
+			if dm, err := workflow.SettingsOf(n, workflow.DefaultDiscordDM()); err == nil {
+				return dm.Trial, true
+			}
+		case workflow.MergeQueue:
+			if mq, err := workflow.SettingsOf(n, workflow.DefaultMergeQueue()); err == nil {
+				return mq.Trial, true
+			}
+		}
+		return false, false
+	}
 	wasTrial := map[string]bool{}
 	existed := map[string]bool{}
 	for _, n := range before.Nodes {
 		existed[n.ID] = true
-		switch n.Type {
-		case workflow.Post:
-			if p, err := workflow.SettingsOf(n, workflow.DefaultPostFor(kind)); err == nil {
-				wasTrial[n.ID] = p.Trial
-			}
-		case workflow.ApplyLabels:
-			if a, err := workflow.SettingsOf(n, workflow.DefaultApplyLabels()); err == nil {
-				wasTrial[n.ID] = a.Trial
-			}
+		if t, ok := trialOf(n); ok {
+			wasTrial[n.ID] = t
 		}
 	}
 	for _, n := range after.Nodes {
-		switch n.Type {
-		case workflow.Post:
-			p, err := workflow.SettingsOf(n, workflow.DefaultPostFor(kind))
-			if err == nil && !p.Trial && (!existed[n.ID] || wasTrial[n.ID]) {
-				return fmt.Errorf("draft-scoped tokens cannot disable trial mode on Post block %q (%s); keep trial=true until a human promotes", workflow.DisplayName(n), n.ID)
+		if t, ok := trialOf(n); ok && !t && (!existed[n.ID] || wasTrial[n.ID]) {
+			typLabel := n.Type
+			if nt, ok := workflow.TypeOf(n.Type); ok {
+				typLabel = nt.Label
 			}
-		case workflow.ApplyLabels:
-			a, err := workflow.SettingsOf(n, workflow.DefaultApplyLabels())
-			if err == nil && !a.Trial && (!existed[n.ID] || wasTrial[n.ID]) {
-				return fmt.Errorf("draft-scoped tokens cannot disable trial mode on Apply Labels block %q (%s); keep trial=true until a human promotes", workflow.DisplayName(n), n.ID)
-			}
+			return fmt.Errorf("draft-scoped tokens cannot disable trial mode on %s block %q (%s); keep trial=true until a human promotes", typLabel, workflow.DisplayName(n), n.ID)
 		}
 	}
 	return nil

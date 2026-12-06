@@ -30,6 +30,10 @@ const DiscordMention = "discord_mention"
 // LFAKickOff is the manual kick-off event node for Large Feature Addition workflow pages.
 const LFAKickOff = "lfa_kickoff"
 
+// PRConflict is the event node that triggers when an open pull request has remained conflicted
+// against its base branch on the same commit for a configurable duration.
+const PRConflict = "pr_conflict"
+
 // IsLFA reports whether kind is the LFA tab or one of its pages ("lfa:<pageID>").
 func IsLFA(kind string) bool { return kind == LFA || strings.HasPrefix(kind, LFA+":") }
 
@@ -100,6 +104,7 @@ var Types = []NodeType{
 	{Type: "pr_draft", Kind: PR, Label: "PR Draft", Event: true},
 	{Type: "pr_activity", Kind: PR, Label: "PR Activity", Event: true},
 	{Type: PRBacklog, Kind: PR, Label: "PR Backlog", Event: true},
+	{Type: PRConflict, Kind: PR, Label: "PR Conflict", Event: true},
 	{Type: PRSuperReview, Kind: PR, Label: "PR Super Review", Event: true},
 	{Type: "issue_opened", Kind: Issue, Label: "Issue Opened", Event: true},
 	{Type: IssueBacklog, Kind: Issue, Label: "Issue Backlog", Event: true},
@@ -110,12 +115,15 @@ var Types = []NodeType{
 	{Type: Classify, Label: "Classify"},
 	{Type: CaseEntry, Label: "Case Entry", OnlyItems: true},
 	{Type: Post, Label: "Post"},
+	{Type: MergeQueue, Kind: PR, Label: "Merge Queue", OnlyItems: true},
+	{Type: DiscordDM, Label: "Send Discord DM", OnlyItems: true},
 	{Type: ApplyLabels, Label: "Apply Labels", OnlyItems: true},
 	{Type: Condition, Label: "Condition"},
 	{Type: TestRun, Label: "Test Run", OnlyItems: true},
 	{Type: Approval, Label: "Human Approval", OnlyItems: true},
 	{Type: Loop, Label: "Loop"},
 	{Type: OpenPR, Label: "Open PR", OnlyItems: true},
+	{Type: ClosePR, Kind: PR, Label: "Close PR", OnlyItems: true},
 	{Type: ModelOverride, Label: "Model Override"},
 	{Type: Junction, Label: "Node"},
 	// The two blocks Post replaced: graphs saved with them load as Post nodes, but a run from before
@@ -334,6 +342,12 @@ func (g Graph) Check(kind string) error {
 			_, err = SettingsOf(n, DefaultLoop())
 		case OpenPR:
 			_, err = SettingsOf(n, DefaultOpenPR(kind))
+		case ClosePR:
+			_, err = SettingsOf(n, DefaultClosePR())
+		case DiscordDM:
+			_, err = SettingsOf(n, DefaultDiscordDM())
+		case MergeQueue:
+			_, err = SettingsOf(n, DefaultMergeQueue())
 		case ModelOverride:
 			var mo ModelOverrideSettings
 			if mo, err = SettingsOf(n, DefaultModelOverride()); err == nil {
@@ -435,9 +449,16 @@ type EventSettings struct {
 	CooldownSeconds int    `json:"cooldown_seconds,omitempty"` // per-channel cooldown in seconds; 0 is none
 
 	// PR Backlog / Issue Backlog only: idle catch-up on open items with no case file yet.
-	BacklogOrder  string `json:"backlog_order,omitempty"`  // "newest", "oldest", or "priority"
-	IdleSlots     int    `json:"idle_slots,omitempty"`     // max concurrent runs when idle (1..20)
-	IncludeDrafts bool   `json:"include_drafts,omitempty"` // PR Backlog only: also catch up draft PRs
+	BacklogOrder          string `json:"backlog_order,omitempty"`           // "newest", "oldest", or "priority"
+	IdleSlots             int    `json:"idle_slots,omitempty"`              // max concurrent runs when idle (1..20)
+	IncludeDrafts         bool   `json:"include_drafts,omitempty"`          // PR Backlog only: also catch up draft PRs
+	BacklogSkipLabels     string `json:"backlog_skip_labels,omitempty"`     // comma-separated labels to skip in priority backlog (blank = built-in defaults)
+	BacklogPriorityLabels string `json:"backlog_priority_labels,omitempty"` // comma-separated priority label order, highest first (blank = built-in defaults)
+
+	// PR Conflict only: fires when an open PR remains CONFLICTING on the same SHA.
+	ConflictAfterHours  int    `json:"conflict_after_hours,omitempty"`   // hours conflicted (or since ConflictAfterTag) before firing
+	ConflictAfterTag    string `json:"conflict_after_tag,omitempty"`     // optional prior step tag whose timestamp starts the clock
+	ConflictMaxPerSweep int    `json:"conflict_max_per_sweep,omitempty"` // max PRs triggered per 10-minute sweep (default 5)
 
 	// LFA Kick Off only: optional prompt guide shown in the Kick Off modal.
 	KickOffGuide string `json:"kickoff_guide,omitempty"`
@@ -477,6 +498,12 @@ func DefaultEvent(typ string) EventSettings {
 			s.Authors, s.OverLimit, s.WaitCI = "skip_bots", "skip", "finished"
 		}
 		return s
+	}
+	if typ == PRConflict {
+		return EventSettings{
+			ConflictAfterHours:  48,
+			ConflictMaxPerSweep: 5,
+		}
 	}
 	if typ == PRSuperReview {
 		return EventSettings{
@@ -556,6 +583,15 @@ func (s EventSettings) Check(typ string) error {
 			if b = strings.TrimSpace(b); b != "" && !branchRE.MatchString(b) {
 				return fmt.Errorf("%q is not a branch name", b)
 			}
+		}
+		return nil
+	}
+	if typ == PRConflict {
+		if s.ConflictAfterHours < 0 || s.ConflictAfterHours > 24*90 {
+			return errors.New("conflict delay must be 0 to 2160 hours")
+		}
+		if s.ConflictMaxPerSweep < 0 || s.ConflictMaxPerSweep > 50 {
+			return errors.New("max per sweep must be 0 to 50")
 		}
 		return nil
 	}
@@ -691,6 +727,19 @@ func (s EventSettings) SummaryFor(typ string) string {
 		}
 		return strings.Join(parts, " · ")
 	}
+	if typ == PRConflict {
+		h := s.ConflictAfterHours
+		var when string
+		if h >= 24 && h%24 == 0 {
+			when = fmt.Sprintf("After %dd conflicted", h/24)
+		} else {
+			when = fmt.Sprintf("After %dh conflicted", h)
+		}
+		if strings.TrimSpace(s.ConflictAfterTag) != "" {
+			when += " since " + strings.TrimSpace(s.ConflictAfterTag)
+		}
+		return when
+	}
 	if typ == PRSuperReview {
 		handle := SuperSummonHandle(s.SummonPhrase, "")
 		if handle == "" {
@@ -796,7 +845,13 @@ func EventFromForm(typ string, get func(string) string, all func(string) []strin
 		if order != "oldest" && order != "priority" {
 			order = "newest"
 		}
-		s := EventSettings{BacklogOrder: order, IdleSlots: slots, IncludeDrafts: get("include_drafts") == "on"}
+		s := EventSettings{
+			BacklogOrder:          order,
+			IdleSlots:             slots,
+			IncludeDrafts:         get("include_drafts") == "on",
+			BacklogSkipLabels:     strings.TrimSpace(get("backlog_skip_labels")),
+			BacklogPriorityLabels: strings.TrimSpace(get("backlog_priority_labels")),
+		}
 		if typ == PRBacklog {
 			s.Branches = strings.TrimSpace(get("branches"))
 			s.Authors = get("authors")
@@ -806,6 +861,19 @@ func EventFromForm(typ string, get func(string) string, all func(string) []strin
 			s.WaitCI = get("wait_ci")
 		}
 		return s
+	}
+	if typ == PRConflict {
+		h, _ := strconv.Atoi(strings.TrimSpace(get("conflict_after_hours")))
+		capN, _ := strconv.Atoi(strings.TrimSpace(get("conflict_max_per_sweep")))
+		if capN <= 0 {
+			capN = 5
+		}
+		return EventSettings{
+			ConflictAfterHours:  h,
+			ConflictAfterTag:    strings.TrimSpace(get("conflict_after_tag")),
+			ConflictMaxPerSweep: capN,
+			IncludeDrafts:       get("include_drafts") == "on",
+		}
 	}
 	if typ == PRSuperReview {
 		parseRef := func(raw string) ModelRef {

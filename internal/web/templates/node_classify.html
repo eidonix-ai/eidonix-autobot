@@ -25,7 +25,7 @@
     <textarea name="questions" rows="12" class="code" spellcheck="false" required>{{.S.Questions}}</textarea></label>
   <p class="hint" data-populate-status></p>
   {{if ne .Kind "discord"}}
-  <label class="check"><input type="checkbox" name="case_entry"{{if .S.WritesToCase}} checked{{end}}> Write to the case file <span class="info" tabindex="0" data-tip="Adds this classification's summary to the case file when it finishes.">ⓘ</span></label>
+  <label class="check"><input type="checkbox" name="case_entry"{{if .S.WritesToCase}} checked{{end}}> Write to the case file <span class="info" tabindex="0" data-tip="Adds this classification's summary to the case file when it finishes. When unchecked, tags stay in memory for this run and no new case file is opened.">ⓘ</span></label>
   {{end}}
   <div class="row"><button>Save</button><button type="button" class="secondary" data-close>Cancel</button></div>
 </form>

@@ -437,3 +437,80 @@ func anyStrings(v any) []string {
 	}
 	return out
 }
+
+// Verifies full MCP parity for canvas-first blocks: MergeQueue, PRConflict, DiscordDM, ClosePR,
+// multi-rule Condition TagRules, trial-weakening guards for draft tokens, and get_workspace Discord info.
+func TestMCPCanvasFirstBlocksAndTrialGuard(t *testing.T) {
+	e := newEnv(t)
+	derek := e.user("derek", true)
+	ws, _ := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+
+	baseG := workflow.Graph{
+		Nodes: []workflow.Node{
+			{ID: "ev", Type: "pr_ready", Name: "PR Ready"},
+		},
+	}
+	rawBase, _ := json.Marshal(baseG)
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(rawBase), derek); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetWorkflowLive(ws.ID, workflow.PR, true, derek); err != nil {
+		t.Fatal(err)
+	}
+	_, draftTok, err := e.st.CreateAPIToken(derek, "mcp-draft", store.TokenScopeDraft, 0, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. get_workspace returns discord metadata (attached=false when no bot attached).
+	isErr, wsRes, raw := mcpToolCall(t, e.srv, draftTok, "get_workspace", map[string]any{"workspace": "o/r"})
+	if isErr {
+		t.Fatalf("get_workspace failed: %s", raw)
+	}
+	if _, ok := wsRes["discord"].(map[string]any); !ok {
+		t.Fatalf("get_workspace missing discord section: %+v", wsRes)
+	}
+
+	// 2. Create a draft snapshot and add all canvas-first blocks with trial=true.
+	isErr, snapRes, raw := mcpToolCall(t, e.srv, draftTok, "manage_drafts", map[string]any{
+		"workspace": "o/r", "kind": "pr", "action": "create", "name": "canvas-first-test",
+	})
+	if isErr {
+		t.Fatalf("create draft: %s", raw)
+	}
+	snapID := int64(snapRes["snapshot_id"].(float64))
+
+	isErr, editRes, raw := mcpToolCall(t, e.srv, draftTok, "edit_workflow", map[string]any{
+		"workspace": "o/r", "kind": "pr", "snapshot_id": snapID,
+		"ops": []map[string]any{
+			{"op": "add_node", "node_id": "mq1", "type": "merge_queue", "name": "Merge Queue",
+				"settings": map[string]any{"review_report": "{input.report}", "chat_purge_hours": 12, "trial": true}},
+			{"op": "add_node", "node_id": "cf1", "type": "pr_conflict", "name": "Conflict 48h",
+				"settings": map[string]any{"conflict_after_hours": 48, "conflict_max_per_sweep": 5}},
+			{"op": "add_node", "node_id": "dm1", "type": "discord_dm", "name": "DM Author",
+				"settings": map[string]any{"message": "Rebase {pr}", "trial": true}},
+			{"op": "add_node", "node_id": "cl1", "type": "close_pr", "name": "Close Stale PR",
+				"settings": map[string]any{"comment": "Closing {pr}", "trial": true}},
+			{"op": "add_node", "node_id": "cond1", "type": "condition", "name": "Has Review",
+				"settings": map[string]any{"match": "all", "tag_rules": []map[string]any{{"tag": "run:trigger", "op": "equals", "value": "activity"}}}},
+			{"op": "add_link", "from": "cf1", "out": "out", "to": "dm1", "in": "in"},
+			{"op": "add_link", "from": "dm1", "out": "out", "to": "cl1", "in": "in"},
+		},
+	})
+	if isErr {
+		t.Fatalf("edit_workflow add canvas-first blocks failed: %s (%v)", raw, editRes)
+	}
+
+	// 3. Draft-scoped token MUST be refused when trying to disable trial on MergeQueue, DiscordDM, or ClosePR!
+	for _, nodeID := range []string{"mq1", "dm1", "cl1"} {
+		badErr, badRes, _ := mcpToolCall(t, e.srv, draftTok, "edit_workflow", map[string]any{
+			"workspace": "o/r", "kind": "pr", "snapshot_id": snapID,
+			"ops": []map[string]any{
+				{"op": "update_node", "node_id": nodeID, "settings": map[string]any{"trial": false}},
+			},
+		})
+		if !badErr {
+			t.Fatalf("draft token was allowed to disable trial on %s! res=%v", nodeID, badRes)
+		}
+	}
+}

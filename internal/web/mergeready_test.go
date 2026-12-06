@@ -48,6 +48,22 @@ func (g *recordingMergeGH) OpenPRConflicts(_ context.Context, _, _ string) ([]gi
 	return out, nil
 }
 
+func (g *recordingMergeGH) PullRequest(ctx context.Context, token, repo string, number int) (*github.PullRequest, error) {
+	g.mu.Lock()
+	for _, c := range g.conflicts {
+		if c.Number == number {
+			g.mu.Unlock()
+			return &github.PullRequest{
+				Number: c.Number, Title: c.Title, Body: c.Body, Author: c.Author,
+				State: "open", Draft: c.Draft, HeadSHA: c.HeadSHA, Base: c.BaseRef,
+				URL: fmt.Sprintf("https://github.com/%s/pull/%d", repo, c.Number),
+			}, nil
+		}
+	}
+	g.mu.Unlock()
+	return g.fakeGitHub.PullRequest(ctx, token, repo, number)
+}
+
 func (g *recordingMergeGH) ListPulls(_ context.Context, _, _ string, _ string, _ int) ([]github.Listed, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -1630,7 +1646,63 @@ func TestConflictHerderNudgeAndAutoCloseAndChatPurge(t *testing.T) {
 	}
 	pub, _, _ := ed25519.GenerateKey(nil)
 	_ = e.st.SetDiscordBot(ws, "good-token", hex.EncodeToString(pub), derek)
-	_ = e.st.SetDiscordMergeChannel(ws, "t1", "autobot", "", derek)
+
+	// Wire canvas-first PR Conflict (48h nudge -> Post + DiscordDM, 7d after nudge -> ClosePR + DiscordDM)
+	// and canvas-first Merge Queue (channel "t1", 24h chat purge) onto the live PR canvas.
+	raw := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+	conflictGraph := workflow.Graph{
+		Nodes: []workflow.Node{
+			{ID: "prconfnudge1", Type: workflow.PRConflict, Name: "Rebase Nudge", Settings: raw(workflow.EventSettings{
+				ConflictAfterHours: 48, ConflictMaxPerSweep: 5,
+			})},
+			{ID: "postnudge1", Type: workflow.Post, Name: "Post Rebase Nudge", Settings: raw(workflow.PostSettings{
+				GitHub: true, Trial: false,
+				Message: "Hi @{pr:author} — this PR has merge conflicts. If not rebased within 7 days, Autobot will automatically close it.",
+			})},
+			{ID: "dmnudge1", Type: workflow.DiscordDM, Name: "DM Rebase Nudge", Settings: raw(workflow.DiscordDMSettings{
+				Trial:   false,
+				Message: "Hi! Your PR {repo} #{pr:number} has merge conflicts and will be closed in 7 days unless rebased.",
+			})},
+			{ID: "prconfclose1", Type: workflow.PRConflict, Name: "Auto-Close Stale Conflict", Settings: raw(workflow.EventSettings{
+				ConflictAfterHours: 168, ConflictAfterTag: "prconfnudge1", ConflictMaxPerSweep: 5,
+			})},
+			{ID: "closepr1", Type: workflow.ClosePR, Name: "Close Conflicted PR", Settings: raw(workflow.ClosePRSettings{
+				Trial:   false,
+				Comment: "Hi @{pr:author} — closing this PR automatically after 7 days with unresolved merge conflicts.",
+			})},
+			{ID: "dmclose1", Type: workflow.DiscordDM, Name: "DM Auto-Close", Settings: raw(workflow.DiscordDMSettings{
+				Trial:   false,
+				Message: "Heads up: Autobot just closed {repo} #{pr:number} after 7 days with unresolved merge conflicts.",
+			})},
+			{ID: "mq1", Type: workflow.MergeQueue, Name: "Merge Queue", Settings: raw(workflow.MergeQueueSettings{
+				ReviewReport: "{input.report}", DiscordChannel: "t1", ChatPurgeHours: 24, Trial: false,
+			})},
+		},
+		Links: []workflow.Link{
+			{From: "prconfnudge1", Out: "out", To: "postnudge1", In: "in"},
+			{From: "prconfnudge1", Out: "out", To: "dmnudge1", In: "in"},
+			{From: "prconfclose1", Out: "out", To: "closepr1", In: "in"},
+			{From: "closepr1", Out: "out", To: "dmclose1", In: "in"},
+		},
+	}
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(raw(conflictGraph)), derek); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetWorkflowLive(ws.ID, workflow.PR, true, derek); err != nil {
+		t.Fatal(err)
+	}
+	waitRunsDone := func() {
+		t.Helper()
+		waitFor(t, "conflict workflow runs to finish", func() bool {
+			runs, _ := e.st.WorkflowRuns(ws.ID, 50)
+			for _, r := range runs {
+				if r.Status == "running" || r.Status == "queued" {
+					return false
+				}
+			}
+			return true
+		})
+	}
 
 	// Record PR #80 (conflicting non-draft), PR #81 (conflicting draft — must be ignored),
 	// and PR #82 (conflicting non-draft that resolves before 7 days).
@@ -1649,11 +1721,14 @@ func TestConflictHerderNudgeAndAutoCloseAndChatPurge(t *testing.T) {
 	gh.mu.Unlock()
 	wsMap := map[int64]*store.Workspace{ws.ID: ws}
 
-	// T+0: first observation records conflict_first_seen_at — zero comments, zero DMs, zero closes!
+	// T+0: first observation records conflict in settings (NOT opening bogus cases!) — zero comments, DMs, or closes!
 	fakeComments = nil
 	e.ui.herdConflictedPRs(t.Context(), wsMap)
 	if len(fakeComments) != 0 || len(gh.closedSnapshot()) != 0 {
 		t.Fatalf("T+0 must not comment or close: comments=%d closed=%v", len(fakeComments), gh.closedSnapshot())
+	}
+	if _, err := e.st.CaseByNumber(ws.ID, 80); err == nil {
+		t.Fatal("T+0 conflict scan must NOT open a bogus case file on unreviewed PR #80")
 	}
 
 	// T+25h: still under 48h — zero comments, zero DMs!
@@ -1663,10 +1738,11 @@ func TestConflictHerderNudgeAndAutoCloseAndChatPurge(t *testing.T) {
 		t.Fatalf("T+25h must not nudge yet: comments=%v", fakeComments)
 	}
 
-	// T+49h (>2 days): nudges #80 and #82 on GitHub (with 7-day warning) AND DMs jcartu on Discord (#81 draft skipped!).
+	// T+49h (>2 days): canvas PR Conflict block fires for #80 and #82 (skipping draft #81)!
 	now = now.Add(24 * time.Hour)
 	beforeNudge := len(md.snapshot())
 	e.ui.herdConflictedPRs(t.Context(), wsMap)
+	waitRunsDone()
 	if len(fakeComments) != 2 {
 		t.Fatalf("expected 2 GitHub rebase nudges (#80 & #82, skipping draft #81), got %d: %+v", len(fakeComments), fakeComments)
 	}
@@ -1691,20 +1767,20 @@ func TestConflictHerderNudgeAndAutoCloseAndChatPurge(t *testing.T) {
 	fakeComments = nil
 	now = now.Add(5 * 24 * time.Hour)
 	e.ui.herdConflictedPRs(t.Context(), wsMap)
+	waitRunsDone()
 	if len(fakeComments) != 0 || len(gh.closedSnapshot()) != 0 {
 		t.Fatalf("T+5d after nudge must not double-ping or close early: comments=%d closed=%v", len(fakeComments), gh.closedSnapshot())
 	}
-	// Verify #82's timers were cleared when it became MERGEABLE.
-	c82, _ := e.st.CaseByNumber(ws.ID, 82)
-	v82, _ := e.st.CaseValues(c82.UUID)
-	if v82["conflict_first_seen_sha"] != "" || v82["rebase_requested_sha"] != "" {
-		t.Fatalf("expected #82 timers cleared on MERGEABLE, got %+v", v82)
+	// Verify #82 was pruned from conflict_watch when it became MERGEABLE.
+	if w := e.ui.loadConflictWatch(ws.ID); w[82].SHA != "" {
+		t.Fatalf("expected #82 cleared from conflict_watch on MERGEABLE, got %+v", w[82])
 	}
 
-	// T+7d+1h after nudge: PR #80 is automatically closed via ClosePullRequest + closing GitHub comment + Discord DM!
+	// T+7d+1h after nudge: canvas PR Conflict (168h after prconfnudge1) fires ClosePR + DiscordDM on #80!
 	now = now.Add(2*24*time.Hour + time.Hour)
 	beforeClose := len(md.snapshot())
 	e.ui.herdConflictedPRs(t.Context(), wsMap)
+	waitRunsDone()
 	if closed := gh.closedSnapshot(); len(closed) != 1 || closed[0] != 80 {
 		t.Fatalf("expected PR #80 auto-closed after 7 days, got %v", closed)
 	}

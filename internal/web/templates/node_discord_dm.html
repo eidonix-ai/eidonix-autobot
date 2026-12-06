@@ -1,0 +1,15 @@
+{{define "content"}}
+<div class="modal-head"><h2>{{.Type.Label}}</h2><button class="close" type="button" data-close aria-label="Close">✕</button></div>
+{{with .Error}}<p class="error">{{.}}</p>{{end}}
+<form method="post" action="{{.Action}}" class="stack wide node-form step-form">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="version" value="">
+  <label>Name <input name="name" value="{{.Name}}" maxlength="60" required autocomplete="off"></label>
+  {{template "tagline" .}}
+  <p class="hint">Sends a Discord direct message to the pull request or issue author using their linked Discord handle via this workspace's attached Discord bot. Skips cleanly if the author has no linked Discord handle.</p>
+  <label>Message <textarea name="message" rows="6" class="code" spellcheck="false" required>{{.S.Message}}</textarea></label>
+  {{template "tags" .}}
+  <label class="check"><input type="checkbox" name="trial"{{if .S.Trial}} checked{{end}}> Trial run <span class="info" tabindex="0" data-tip="Records what would be sent in the case file without sending a Discord DM.">ⓘ</span></label>
+  <div class="row"><button>Save</button><button type="button" class="secondary" data-close>Cancel</button></div>
+</form>
+{{end}}

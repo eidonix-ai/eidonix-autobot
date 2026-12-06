@@ -220,7 +220,11 @@ func TestDraftThenActivityRunsValuePropAndFirstReview(t *testing.T) {
 		Nodes: []workflow.Node{
 			{ID: "act", Type: "pr_activity", Name: "PR Activity"},
 			{ID: "skipvp", Type: workflow.Condition, Name: "Skip Value on Re-review?", Settings: raw(workflow.ConditionSettings{
-				Match: "all", Tag: "run:has_value_prop", TagHas: "yes",
+				Match: "all",
+				TagRules: []workflow.TagRule{
+					{Tag: "value_proposition.report", Op: "is_set"},
+					{Tag: "final_review.report", Op: "is_set"},
+				},
 			})},
 			{ID: "vp", Type: workflow.Agent, Name: "Value Proposition", Settings: raw(workflow.AgentSettings{
 				Persona: "custom", OutputTo: "value_proposition", Model: workflow.ModelRef{Provider: p.ID, Model: "m"},
@@ -229,7 +233,10 @@ func TestDraftThenActivityRunsValuePropAndFirstReview(t *testing.T) {
 			{ID: "dec", Type: workflow.Decision, Name: "Decide Value", Settings: raw(dec)},
 			{ID: "jnc", Type: workflow.Junction, Name: "Proceed"},
 			{ID: "isre", Type: workflow.Condition, Name: "Is Re-review?", Settings: raw(workflow.ConditionSettings{
-				Match: "all", Tag: "case:tags", TagHas: "final_review.report",
+				Match: "all",
+				TagRules: []workflow.TagRule{
+					{Tag: "final_review.report", Op: "is_set"},
+				},
 			})},
 			{ID: "fin", Type: workflow.Agent, Name: "Final review", Settings: raw(workflow.AgentSettings{
 				Persona: "custom", OutputTo: "final_review", Model: workflow.ModelRef{Provider: p.ID, Model: "m"},
@@ -294,5 +301,72 @@ func TestDraftThenActivityRunsValuePropAndFirstReview(t *testing.T) {
 	}
 	if s2["isre"].Port != "yes" || s2["fin"].Status != "skipped" || s2["rerev"].Status != "done" {
 		t.Fatalf("run 2 should have routed to Re-review, got isre=%+v fin=%+v rerev=%+v", s2["isre"], s2["fin"], s2["rerev"])
+	}
+}
+
+// A lightweight PR Draft labeling chain with NoCaseEntry=true MUST pass tags in memory between
+// Classify and Apply Labels, and MUST NOT auto-open a case file in SQLite.
+func TestNoCaseEntryDraftLabelingDoesNotOpenCase(t *testing.T) {
+	e := newEnv(t)
+	derek := e.user("derek", true)
+	ws, _ := e.st.CreateWorkspace("o/r", derek, "", "")
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"answers":[{"id":"q0","probability":0.95,"value":true}]}`)
+	}))
+	defer llm.Close()
+	p, _ := e.st.CreateProvider(store.ProviderEdit{Name: "LLM", Kind: store.KindOpenAI, Endpoint: llm.URL + "/v1", Key: "k"}, derek)
+	e.st.SetProviderModels(p.ID, []string{"m"})
+	e.st.SetProviderRoutes(p.ID, true, false)
+	e.st.LendProvider(p, []int64{ws.ID}, derek)
+
+	raw := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+	g := workflow.Graph{
+		Nodes: []workflow.Node{
+			{ID: "drf", Type: "pr_draft", Name: "PR Draft"},
+			{ID: "cls", Type: workflow.Classify, Name: "Classify draft", Settings: raw(workflow.ClassifySettings{
+				Model:       workflow.ModelRef{Provider: p.ID, Model: "m"},
+				OutputTo:    "classify_draft",
+				Context:     "{pr:title}",
+				Questions:   "[Type]\nbug: Bug fix.",
+				Threshold:   0.5,
+				NoCaseEntry: true,
+			})},
+			{ID: "app", Type: workflow.ApplyLabels, Name: "Apply Draft Labels", Settings: raw(workflow.ApplyLabelsSettings{
+				Add:         "{classify_draft.selected}",
+				Trial:       true,
+				NoCaseEntry: true,
+			})},
+		},
+		Links: []workflow.Link{
+			{From: "drf", Out: "out", To: "cls", In: "in"},
+			{From: "cls", Out: "out", To: "app", In: "in"},
+		},
+	}
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(raw(g)), derek); err != nil {
+		t.Fatal(err)
+	}
+	b := e.signIn("derek")
+	code, loc, body := b.post("/w/o/r/workflows/pr/nodes/drf/run", url.Values{"csrf": {b.csrf()}, "item": {"7"}})
+	if code != http.StatusSeeOther {
+		t.Fatalf("start: %d\n%s", code, body)
+	}
+	id := int64(atoi(loc[strings.LastIndex(loc, "/")+1:]))
+	for i := 0; i < 100; i++ {
+		r, _ := e.st.WorkflowRun(id)
+		if r.Status != "running" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	steps, _ := e.st.WorkflowSteps(id)
+	if steps["cls"].Status != "done" || steps["app"].Status != "done" {
+		t.Fatalf("expected cls & app done, got cls=%+v app=%+v", steps["cls"], steps["app"])
+	}
+	if !strings.Contains(steps["app"].Output, "bug") {
+		t.Fatalf("expected Apply Labels to receive in-memory {classify_draft.selected}='bug', got %q", steps["app"].Output)
+	}
+	if c, err := e.st.CaseByNumber(ws.ID, 7); err == nil {
+		t.Fatalf("NoCaseEntry draft labeling unexpectedly opened case file %s!", c.UUID)
 	}
 }

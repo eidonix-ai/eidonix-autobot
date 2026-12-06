@@ -919,6 +919,31 @@ func (s *Server) keepRunPatch(rs *runState, nodeID, patch, baseCommit string) {
 	}
 }
 
+// nodeOpensCase reports whether a step is allowed to auto-open a brand-new case file when keeping
+// its output tag. Blocks with NoCaseEntry ("Write to the case file" unchecked) and pure routing
+// blocks (Condition, Junction, ModelOverride) keep tags in memory for the current run and persist
+// to case_values only if the item already has an open case file.
+func nodeOpensCase(n workflow.Node, kind string) bool {
+	switch n.Type {
+	case workflow.Agent:
+		a, err := workflow.AgentSettingsOf(n, kind)
+		return err == nil && a.WritesToCase()
+	case workflow.Decision:
+		d, err := workflow.DecisionSettingsOf(n, kind)
+		return err == nil && d.WritesToCase()
+	case workflow.Classify:
+		c, err := workflow.SettingsOf(n, workflow.DefaultClassify(kind))
+		return err == nil && c.WritesToCase()
+	case workflow.ApplyLabels:
+		al, err := workflow.SettingsOf(n, workflow.DefaultApplyLabels())
+		return err == nil && al.WritesToCase()
+	case workflow.Condition, workflow.Junction, workflow.ModelOverride:
+		return false
+	default:
+		return true
+	}
+}
+
 func (s *Server) keepTag(rs *runState, n workflow.Node, output string, parts map[string]string) {
 	name := rs.g.OutputNames(rs.run.Kind)[n.ID]
 	if name == "" || rs.stopped() {
@@ -935,6 +960,9 @@ func (s *Server) keepTag(rs *runState, n workflow.Node, output string, parts map
 	}
 	c, err := s.runCase(rs)
 	if errors.Is(err, store.ErrNotFound) {
+		if !nodeOpensCase(n, rs.run.Kind) {
+			return
+		}
 		if c, err = s.caseForRun(rs); err != nil {
 			log.Printf("workflow run %d: %v", rs.run.ID, err)
 			return
@@ -1262,6 +1290,33 @@ func (s *Server) runStep(rs *runState, n workflow.Node, sources []source, tags, 
 			return stepOutcome{err: err}
 		}
 		return s.openPRStep(ctx, rs, n, op, values)
+	case workflow.ClosePR:
+		cp, err := workflow.SettingsOf(n, workflow.DefaultClosePR())
+		if err == nil {
+			err = cp.Check()
+		}
+		if err != nil {
+			return stepOutcome{err: err}
+		}
+		return s.closePRStep(ctx, rs, n, cp, values)
+	case workflow.DiscordDM:
+		dm, err := workflow.SettingsOf(n, workflow.DefaultDiscordDM())
+		if err == nil {
+			err = dm.Check()
+		}
+		if err != nil {
+			return stepOutcome{err: err}
+		}
+		return s.discordDMStep(ctx, rs, n, dm, values)
+	case workflow.MergeQueue:
+		mq, err := workflow.SettingsOf(n, workflow.DefaultMergeQueue())
+		if err == nil {
+			err = mq.Check()
+		}
+		if err != nil {
+			return stepOutcome{err: err}
+		}
+		return s.mergeQueueStep(ctx, rs, n, mq, values)
 	case workflow.Classify:
 		c, err := workflow.SettingsOf(n, workflow.DefaultClassify(kind))
 		if err == nil {

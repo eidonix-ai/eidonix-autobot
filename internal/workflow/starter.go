@@ -359,9 +359,10 @@ Never suggest deleting a safety guard, compatibility shim, barrier, or explicit 
 				AllowMaintainer:  true,
 			})},
 			{ID: "prrerevcond1", Type: Condition, Name: "Is Re-review?", X: 2672, Y: -270, Settings: mustRaw(ConditionSettings{
-				Match:  "all",
-				Tag:    "case:tags",
-				TagHas: "final_review.report",
+				Match: "all",
+				TagRules: []TagRule{
+					{Tag: "final_review.report", Op: "is_set"},
+				},
 			})},
 			{ID: "prverifyadj1", Type: Agent, Name: "Final review", X: 2960, Y: -420, Settings: mustRaw(AgentSettings{
 				Persona:         "custom",
@@ -552,9 +553,11 @@ Head commit: {pr:head_sha}
 			})},
 			{ID: "prverifyjnc1", Type: Junction, Name: "Gather Final Review", X: 3300, Y: -280},
 			{ID: "prvalskip001", Type: Condition, Name: "Skip Value on Re-review?", X: -217, Y: -231, Settings: mustRaw(ConditionSettings{
-				Match:  "all",
-				Tag:    "run:has_value_prop",
-				TagHas: "yes",
+				Match: "all",
+				TagRules: []TagRule{
+					{Tag: "value_proposition.report", Op: "is_set"},
+					{Tag: "final_review.report", Op: "is_set"},
+				},
 			})},
 			{ID: "opt2clsin001", Type: Classify, Name: "Classify intake", X: 64, Y: -738, Settings: mustRaw(ClassifySettings{
 				OutputTo:  "classify_intake",
@@ -584,15 +587,26 @@ Head commit: {pr:head_sha}
 				SummonPhrase: summon,
 			})},
 			{ID: "opt2clsdrf01", Type: Classify, Name: "Classify draft", X: -1203, Y: 136, Settings: mustRaw(ClassifySettings{
-				OutputTo:  "classify_draft",
-				Context:   "Pull Request #{pr:number}: {pr:title}\nAuthor: {pr:author}\nCurrent labels: {pr:labels}\n\n## Description\n{pr:body}\n\n## Changed files\n{pr:files}",
-				Questions: starterTypeLabels,
-				Threshold: 0.65,
+				OutputTo:    "classify_draft",
+				Context:     "Pull Request #{pr:number}: {pr:title}\nAuthor: {pr:author}\nCurrent labels: {pr:labels}\n\n## Description\n{pr:body}\n\n## Changed files\n{pr:files}",
+				Questions:   starterTypeLabels,
+				Threshold:   0.65,
+				NoCaseEntry: true,
 			})},
 			{ID: "opt2appdrf01", Type: ApplyLabels, Name: "Apply Draft Labels", X: -823, Y: 136, Settings: mustRaw(ApplyLabelsSettings{
-				Add:    "{classify_draft.selected}",
-				Remove: "{classify_draft.remove}",
-				Trial:  true,
+				Add:         "{classify_draft.selected}",
+				Remove:      "{classify_draft.remove}",
+				Trial:       true,
+				NoCaseEntry: true,
+			})},
+			{ID: "prmergeq0001", Type: MergeQueue, Name: "Merge Queue", X: 3640, Y: -280, Settings: mustRaw(MergeQueueSettings{
+				ReviewReport:   "{input.report}",
+				ReviewSummary:  "{input.summary}",
+				ValueProp:      "{value_proposition.report}",
+				MergeRisk:      "{merge_risk}",
+				AuthorContext:  "{explore.summary}",
+				ChatPurgeHours: 24,
+				Trial:          true,
 			})},
 		},
 		Links: []Link{
@@ -636,6 +650,7 @@ Head commit: {pr:head_sha}
 			{From: "prverifyre01", Out: "out", To: "prverifyjnc1", In: "in"},
 			{From: "prfmtpostre1", Out: "out", To: "postrerev001", In: "in"},
 			{From: "prverifyjnc1", Out: "out", To: "opt2clslbl01", In: "in"},
+			{From: "prverifyjnc1", Out: "out", To: "prmergeq0001", In: "in"},
 			{From: "opt2clsin001", Out: "out", To: "opt2appin001", In: "in"},
 			{From: "opt2clslbl01", Out: "out", To: "opt2applbl01", In: "in"},
 			{From: "opt2prdrft01", Out: "out", To: "opt2clsdrf01", In: "in"},

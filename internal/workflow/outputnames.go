@@ -15,7 +15,7 @@ import (
 // post (GitHub Comment, Post to Discord) are endpoints: they keep nothing under a tag.
 func HasOutput(typ string) bool {
 	switch typ {
-	case Agent, Decision, Classify, CaseEntry, Condition, TestRun, Approval, OpenPR, ApplyLabels:
+	case Agent, Decision, Classify, CaseEntry, Condition, TestRun, Approval, OpenPR, ClosePR, DiscordDM, MergeQueue, ApplyLabels:
 		return true
 	}
 	return false
@@ -212,6 +212,12 @@ func defaultSettings(typ, kind string) any {
 		return DefaultApproval(kind)
 	case OpenPR:
 		return DefaultOpenPR(kind)
+	case ClosePR:
+		return DefaultClosePR()
+	case DiscordDM:
+		return DefaultDiscordDM()
+	case MergeQueue:
+		return DefaultMergeQueue()
 	}
 	return nil
 }
@@ -280,6 +286,31 @@ func (g Graph) CheckOutputRef(kind, id, tag string) error {
 	}
 	if from, ok := g.elsewhere(kind, id)[tag]; ok {
 		return fmt.Errorf("{%s} comes from %s, which does not run before this block", tag, from)
+	}
+	return g.scopeOf(kind, id).unknown(tag, "{"+tag+"}")
+}
+
+// CheckConditionTagRef validates a tag referenced by a Condition block. Unlike template expansion on
+// downstream steps, a Condition legitimately inspects tags persisted on the case file by earlier
+// runs of any block in the workflow (including downstream blocks such as value_proposition.report
+// or final_review.report), as well as any built-in tag.
+func (g Graph) CheckConditionTagRef(kind, id, tag string) error {
+	if isBuiltInTag(kind, tag) {
+		return nil
+	}
+	base, part, hasDot := strings.Cut(tag, ".")
+	names := g.OutputNames(kind)
+	for _, n := range g.Nodes {
+		if n.ID == id || names[n.ID] != base {
+			continue
+		}
+		if !hasDot {
+			return nil
+		}
+		if isPart(partsOf(n.Type), part) {
+			return nil
+		}
+		return fmt.Errorf("{%s}: %s has no .%s part", tag, DisplayName(n), part)
 	}
 	return g.scopeOf(kind, id).unknown(tag, "{"+tag+"}")
 }
