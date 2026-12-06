@@ -319,12 +319,19 @@ func backlogLocalMatch(nodeType string, ev workflow.EventSettings, c store.Backl
 func (s *Server) startBacklogWorkflow(ctx context.Context, ws *store.Workspace, kind string, g workflow.Graph, ev workflow.Node, it *item) (int64, error) {
 	rs := &runState{ws: ws, g: g, it: it, builtIn: it.values(ws), tags: map[string]string{}}
 	rs.builtIn["repo:opt_out"] = s.optOut(ws)
+	hasCase := false
+	if c, err := s.st.CaseByNumber(ws.ID, it.number); err == nil {
+		hasCase = true
+		if vals, err := s.st.CaseValues(c.UUID); err == nil {
+			rs.tags = vals
+		}
+	}
 	if c, err := s.st.Charter(ws.ID, 0); err == nil {
 		rs.builtIn["charter"] = c.Body
 	}
 	rs.builtIn["machines"] = s.machinesSummary(ws)
 	token, _ := s.token(ws)
-	_, lines := verdict(ev, it, false, s.optOut(ws), s.stopRule(ctx, ws, token, it))
+	_, lines := verdict(ev, it, hasCase, s.optOut(ws), s.stopRule(ctx, ws, token, it))
 	graph, _ := json.Marshal(g)
 	var ids []string
 	for _, n := range g.Nodes {

@@ -255,3 +255,59 @@ func TestBacklogPriorityOrderAndIntakeLabelEligibility(t *testing.T) {
 		}
 	}
 }
+
+func TestBacklogIncludesDraftLabelOnlyPRs(t *testing.T) {
+	e := newEnv(t)
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, num := range []int{201, 202, 203} {
+		if err := e.st.SaveItem(ws.ID, store.Item{
+			Number: num, Kind: workflow.PR, Title: "PR", State: "open", Author: "alice", Base: "main", Updated: now,
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// #201: draft-label-only case -> MUST remain eligible for PR Backlog!
+	c201, _, err := e.st.OpenCase(ws, 201, workflow.PR, "PR", "Opened by draft labeler")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = e.st.SetCaseValue(c201.UUID, "classify_draft", "enhancement", "opt2clsdrf01")
+	_ = e.st.SetCaseValue(c201.UUID, "classify_draft.report", "Selected: enhancement", "opt2clsdrf01")
+	_ = e.st.SetCaseValue(c201.UUID, "apply_draft_labels", "Added: enhancement", "opt2appdrf01")
+	_, _ = e.st.StartWorkflowRun(store.WorkflowRun{
+		WorkspaceID: ws.ID, Kind: workflow.PR, EventNode: "opt2prdrft01", Item: 201, Graph: "{}", Status: "done",
+	}, nil, nil)
+
+	// #202: reviewed case (has value_proposition.report) -> ineligible.
+	c202, _, err := e.st.OpenCase(ws, 202, workflow.PR, "PR", "Reviewed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = e.st.SetCaseValue(c202.UUID, "classify_draft", "enhancement", "opt2clsdrf01")
+	_ = e.st.SetCaseValue(c202.UUID, "value_proposition.report", "Strong fit", "k9k6c0o8s4zf")
+
+	// #203: manually opened case (no case_values) -> ineligible.
+	if _, _, err := e.st.OpenCase(ws, 203, workflow.PR, "PR", "Manual case"); err != nil {
+		t.Fatal(err)
+	}
+
+	cands, err := e.st.BacklogCandidates(ws.ID, workflow.PR, "xfxxbn22tlob", "newest", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cands) != 1 || cands[0].Number != 201 {
+		t.Fatalf("BacklogCandidates = %+v, want only PR #201", cands)
+	}
+	cnt, err := e.st.BacklogCount(ws.ID, workflow.PR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 1 {
+		t.Fatalf("BacklogCount = %d, want 1", cnt)
+	}
+}
