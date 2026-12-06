@@ -3,6 +3,7 @@ package store
 import (
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -162,13 +163,22 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 		lrows.Close()
 	}
 
-	// 3. Batch-load ONLY the opening 320 chars of verdict keys (never reading megabytes of scratchpads).
+	// 3. Batch-load ONLY the opening 320 chars of verdict keys (never reading megabytes of scratchpads)
+	// plus canonical Merge Queue freshness metadata (reviewed_sha, run_id, reviewed_at) so PRs whose
+	// Merge Queue step already published show as Fresh immediately even while optional downstream steps
+	// (like Approve Test Run or Test Engineer) are still waiting or running.
+	type mqFreshness struct {
+		sha        string
+		runID      int64
+		reviewedAt int64
+	}
+	mqFresh := map[int]mqFreshness{}
 	vrows, err := s.db.Query(`SELECT cv.case_uuid, cv.name, SUBSTR(cv.value, 1, 320)
 		FROM case_values cv
 		JOIN cases c ON c.uuid = cv.case_uuid AND c.dry_run_of = 0
 		JOIN items i ON i.workspace_id = c.workspace_id AND i.number = c.number
 		WHERE c.workspace_id IN (`+placeholders+`) AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0
-		  AND cv.name IN ('merge_queue:review_summary','merge_queue:review_report','re_review_summary','post_summary','re_review.summary','final_review.summary','re_review.report','final_review.report','re_review','final_review')`, args...)
+		  AND cv.name IN ('merge_queue:review_summary','merge_queue:review_report','merge_queue:reviewed_sha','merge_queue:run_id','merge_queue:reviewed_at','re_review_summary','post_summary','re_review.summary','final_review.summary','re_review.report','final_review.report','re_review','final_review')`, args...)
 	if err == nil {
 		verdictMap := map[int]map[string]string{}
 		for vrows.Next() {
@@ -188,16 +198,25 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 		for idx, vals := range verdictMap {
 			items[idx].ReviewSummary = firstNonEmpty(vals["merge_queue:review_summary"], vals["re_review_summary"], vals["post_summary"], vals["re_review.summary"], vals["final_review.summary"])
 			items[idx].ReviewReport = firstNonEmpty(vals["merge_queue:review_report"], vals["re_review.report"], vals["final_review.report"], vals["re_review"], vals["final_review"])
+			if sha := strings.TrimSpace(vals["merge_queue:reviewed_sha"]); sha != "" {
+				var f mqFreshness
+				f.sha = sha
+				f.runID, _ = strconv.ParseInt(strings.TrimSpace(vals["merge_queue:run_id"]), 10, 64)
+				f.reviewedAt, _ = strconv.ParseInt(strings.TrimSpace(vals["merge_queue:reviewed_at"]), 10, 64)
+				mqFresh[idx] = f
+			}
 		}
 	}
 
-	// 4. Batch-load latest completed non-dry PR workflow run head_sha (preferring runs that ran an agent step)
-	// so freshness (Fresh vs Stale) is known accurately in 1 query.
+	// 4. Batch-load latest completed non-dry PR workflow run head_sha (preferring runs that ran an agent step
+	// and excluding head_sha='' auxiliary runs like PR Follow-up / PR Conflict) so freshness is accurate.
+	maxDoneRun := map[int]int64{}
 	rrows, err := s.db.Query(`SELECT r.workspace_id, r.item, r.id, r.head_sha, r.finished_at,
 		EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = r.id AND s.agent_run != 0 AND s.status = 'done') AS has_agent
 		FROM workflow_runs r
 		JOIN items i ON i.workspace_id = r.workspace_id AND i.number = r.item
 		WHERE r.workspace_id IN (`+placeholders+`) AND r.kind = 'pr' AND r.dry_run = 0 AND r.status = 'done'
+		  AND r.head_sha != ''
 		  AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0
 		ORDER BY r.id DESC`, args...)
 	if err == nil {
@@ -213,6 +232,9 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 			idx, ok := byPR[prKey{wsID, num}]
 			if !ok {
 				continue
+			}
+			if runID > maxDoneRun[idx] {
+				maxDoneRun[idx] = runID
 			}
 			items[idx].RunCount++
 			if hasAgent && !hasAgentSeen[idx] {
@@ -231,6 +253,23 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 			}
 		}
 		rrows.Close()
+	}
+
+	// 4b. Reconcile canonical Merge Queue freshness metadata for runs whose Merge Queue step already
+	// published while downstream optional steps (e.g. Approve Test Run / Test Engineer) are still active.
+	for idx, f := range mqFresh {
+		if f.runID > items[idx].LatestRunID || items[idx].ReviewedSHA == "" {
+			items[idx].ReviewedSHA = f.sha
+			if f.runID > 0 {
+				items[idx].LatestRunID = f.runID
+				if f.runID > maxDoneRun[idx] {
+					items[idx].RunCount++
+				}
+			}
+			if f.reviewedAt > 0 {
+				items[idx].ReviewedAt = time.Unix(f.reviewedAt, 0)
+			}
+		}
 	}
 
 	return items, nil
@@ -299,6 +338,7 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 		WHERE case_uuid = ? AND name IN (
 			'merge_queue:author_context','merge_queue:review_report','merge_queue:review_summary',
 			'merge_queue:value_prop','merge_queue:merge_risk','merge_queue:model','merge_queue:test_report',
+			'merge_queue:reviewed_sha','merge_queue:run_id','merge_queue:reviewed_at',
 			'explore.summary','explore',
 			're_review.report','final_review.report','re_review','final_review',
 			're_review_summary','post_summary','re_review.summary','final_review.summary',
@@ -343,21 +383,38 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 
 	// 5. Latest completed non-dry PR workflow run (when not already populated by batch MergeReadyPRs).
 	if it.LatestRunID == 0 {
-		_ = s.db.QueryRow(`SELECT count(*) FROM workflow_runs
-			WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done'`,
-			it.WorkspaceID, it.Number).Scan(&it.RunCount)
+		var maxDoneID int64
+		_ = s.db.QueryRow(`SELECT count(*), coalesce(max(id), 0) FROM workflow_runs
+			WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done' AND head_sha != ''`,
+			it.WorkspaceID, it.Number).Scan(&it.RunCount, &maxDoneID)
 		var fin int64
 		_ = s.db.QueryRow(`SELECT id, head_sha, finished_at FROM workflow_runs
-			WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done'
+			WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done' AND head_sha != ''
 			AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = workflow_runs.id AND s.agent_run != 0 AND s.status = 'done')
 			ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.Number).Scan(&it.LatestRunID, &it.ReviewedSHA, &fin)
 		if it.LatestRunID == 0 {
 			_ = s.db.QueryRow(`SELECT id, head_sha, finished_at FROM workflow_runs
-				WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done'
+				WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done' AND head_sha != ''
 				ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.Number).Scan(&it.LatestRunID, &it.ReviewedSHA, &fin)
 		}
 		if fin != 0 {
 			it.ReviewedAt = time.Unix(fin, 0)
+		}
+		if mqSHA := strings.TrimSpace(vals["merge_queue:reviewed_sha"]); mqSHA != "" {
+			mqRunID, _ := strconv.ParseInt(strings.TrimSpace(vals["merge_queue:run_id"]), 10, 64)
+			mqRevAt, _ := strconv.ParseInt(strings.TrimSpace(vals["merge_queue:reviewed_at"]), 10, 64)
+			if mqRunID > it.LatestRunID || it.ReviewedSHA == "" {
+				it.ReviewedSHA = mqSHA
+				if mqRunID > 0 {
+					it.LatestRunID = mqRunID
+					if mqRunID > maxDoneID {
+						it.RunCount++
+					}
+				}
+				if mqRevAt > 0 {
+					it.ReviewedAt = time.Unix(mqRevAt, 0)
+				}
+			}
 		}
 	}
 

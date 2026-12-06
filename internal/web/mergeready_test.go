@@ -2223,4 +2223,129 @@ func TestMergeReadyAskFrontierFollowUpCanvasFlow(t *testing.T) {
 		!strings.Contains(bodyAfter, "Verified against selene for derek: Check interaction with selene prefix cache") {
 		t.Fatalf("expected rendered Frontier Follow-up drawer on /merge-ready; followups=%q", vals["merge_ready:followups"])
 	}
+	// Verify the completed PR Follow-up run (head_sha="") did NOT clobber ReviewedSHA or LatestRunID.
+	it95, err := e.st.MergeReadyPR(ws.ID, 95)
+	if err != nil {
+		t.Fatalf("MergeReadyPR(95): %v", err)
+	}
+	if it95.ReviewedSHA != "sha95" {
+		t.Fatalf("PR Follow-up run clobbered ReviewedSHA: got %q, want sha95", it95.ReviewedSHA)
+	}
+}
+
+// TestMergeReadyFreshWhileOptionalApprovalWaiting proves that once a PR run's Merge Queue block
+// publishes a fresh verdict for the current head_sha, /merge-ready and MergeReadyPR(s) immediately
+// treat the PR as Fresh (Ready to merge) even while optional downstream steps (such as Approve Test
+// Run waiting 24h or Test Engineer executing) keep workflow_runs.status = 'running'.
+func TestMergeReadyFreshWhileOptionalApprovalWaiting(t *testing.T) {
+	e := newEnv(t)
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Seed Round 1 (done) on sha1 with Request Changes.
+	c750, run1, _ := seedPRReview(t, e, ws, 750, struct {
+		title, author, association, headSHA, reviewedSHA string
+		draft                                            bool
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
+		finalModel, lensModel, superModel                string
+	}{
+		title:       "selene: compact metadata catalog",
+		author:      "dev",
+		association: "CONTRIBUTOR",
+		headSHA:     "eaa85f5d9162cad5503b13bb6e31a5bd27e89906",
+		reviewedSHA: "eaa85f5d9162cad5503b13bb6e31a5bd27e89906",
+		summary:     "### Recommendation: Request Changes\n\n- **Blockers:** 1\n",
+		risk:        "medium",
+		finalModel:  "gemini-4-neon",
+	})
+
+	// 2. Author pushes sha2; update indexed PR head_sha.
+	const sha2 = "2f057eeb12d40a5d78d3b09a819998ad1032c8bd"
+	if err := e.st.SavePull(ws.ID, 750, store.PullInfo{
+		State: "open", Base: "main", HeadRef: "feat", HeadSHA: sha2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Start Round 2 on sha2 that stays status='running' (simulating Approve Test Run waiting 24h
+	// or Test Engineer running) AFTER MergeQueue already published Ready To Merge.
+	run2, err := e.st.StartWorkflowRun(store.WorkflowRun{
+		WorkspaceID: ws.ID, Kind: workflow.PR, EventNode: "ev1", Item: 750, HeadSHA: sha2,
+		Graph: `{"nodes":[],"links":[]}`,
+	}, []string{"ev1", "mq1", "ap1"}, derek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run2Rec, err := e.st.WorkflowRun(run2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs := &runState{
+		ws:  ws,
+		run: run2Rec,
+		it:  &item{kind: workflow.PR, number: 750, title: "selene: compact metadata catalog", author: "dev"},
+	}
+	mqNode := workflow.Node{ID: "mq1", Type: workflow.MergeQueue, Name: "Merge Queue"}
+	mq := workflow.MergeQueueSettings{
+		ReviewReport:  "{input.report}",
+		ReviewSummary: "{input.summary}",
+		Trial:         true,
+	}
+	out := e.ui.mergeQueueStep(t.Context(), rs, mqNode, mq, map[string]string{
+		"input.report":  "### Recommendation: Ready To Merge\n\nAll blockers cleared on 2f057ee.",
+		"input.summary": "### Recommendation: Ready To Merge\n\nAll blockers cleared.",
+		"input.model":   "gemini-4-neon",
+	})
+	if out.err != nil {
+		t.Fatalf("mergeQueueStep: %v", out.err)
+	}
+
+	// Verify run2 is still 'running' (NOT 'done') and case_values recorded freshness metadata.
+	gotRun2, _ := e.st.WorkflowRun(run2)
+	if gotRun2.Status != "running" {
+		t.Fatalf("expected run2 to still be running, got %q", gotRun2.Status)
+	}
+	vals, _ := e.st.CaseValues(c750.UUID)
+	if vals["merge_queue:reviewed_sha"] != sha2 {
+		t.Fatalf("expected merge_queue:reviewed_sha=%q, got %q", sha2, vals["merge_queue:reviewed_sha"])
+	}
+
+	// 4. Both batch MergeReadyPRs AND single MergeReadyPR must report Fresh on sha2 with run2!
+	list, err := e.st.MergeReadyPRs([]int64{ws.ID})
+	if err != nil || len(list) != 1 {
+		t.Fatalf("MergeReadyPRs: len=%d err=%v", len(list), err)
+	}
+	if list[0].ReviewedSHA != sha2 || list[0].LatestRunID != run2 || list[0].RunCount != 2 {
+		t.Fatalf("batch MergeReadyPRs stale: reviewedSHA=%q (want %q) latestRun=%d (want %d, old=%d) runCount=%d (want 2)",
+			list[0].ReviewedSHA, sha2, list[0].LatestRunID, run2, run1, list[0].RunCount)
+	}
+	if prIsStale(list[0].HeadSHA, list[0].ReviewedSHA) {
+		t.Fatalf("PR #750 must NOT be stale once MergeQueue published for sha2")
+	}
+
+	single, err := e.st.MergeReadyPR(ws.ID, 750)
+	if err != nil {
+		t.Fatalf("MergeReadyPR(750): %v", err)
+	}
+	if single.ReviewedSHA != sha2 || single.LatestRunID != run2 || single.RunCount != 2 {
+		t.Fatalf("single MergeReadyPR stale: reviewedSHA=%q latestRun=%d runCount=%d",
+			single.ReviewedSHA, single.LatestRunID, single.RunCount)
+	}
+
+	// 5. GET /merge-ready renders #750 in Ready to merge (not buried in Stale / new commits).
+	c := e.signIn("derek")
+	code, html := c.get("/w/o/r/merge-ready")
+	if code != http.StatusOK {
+		t.Fatalf("GET /merge-ready: %d", code)
+	}
+	if !strings.Contains(html, "#750") || !strings.Contains(html, "Ready to merge") {
+		t.Fatalf("expected #750 in Ready to merge tab")
+	}
+	if strings.Contains(html, "Stale · new commits") {
+		t.Fatalf("PR #750 must NOT show Stale badge once MergeQueue published for current head_sha")
+	}
 }

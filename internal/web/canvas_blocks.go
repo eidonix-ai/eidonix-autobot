@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 
@@ -281,8 +282,10 @@ func firstCleanModel(raw string) string {
 }
 
 // mergeQueueStep writes canonical merge_queue:* case values from explicit canvas bindings so
-// /merge-ready and Discord cards never rely on hardcoded upstream block names, and flags the run
-// so drive() runs a single post-FinishWorkflowRun Discord merge-channel synchronization.
+// /merge-ready and Discord cards never rely on hardcoded upstream block names, persists freshness
+// metadata (reviewed_sha, run_id, reviewed_at) so PRs show as Fresh immediately even while optional
+// downstream steps (like Approve Test Run or Test Engineer) are still active, and synchronizes the
+// configured Discord merge-queue channel immediately.
 func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.Node, mq workflow.MergeQueueSettings, values map[string]string) stepOutcome {
 	if rs.stopped() {
 		return stepOutcome{err: rs.errStopped()}
@@ -308,14 +311,19 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 		configured bool
 		val        string
 	}
+	hasReviewReport := strings.TrimSpace(mq.ReviewReport) != ""
+	hasFreshCommit := hasReviewReport && strings.TrimSpace(rs.run.HeadSHA) != ""
 	bindings := []binding{
-		{"merge_queue:review_report", strings.TrimSpace(mq.ReviewReport) != "", reviewReport},
+		{"merge_queue:review_report", hasReviewReport, reviewReport},
 		{"merge_queue:review_summary", true, reviewSummary},
 		{"merge_queue:value_prop", strings.TrimSpace(mq.ValueProp) != "", render(mq.ValueProp)},
 		{"merge_queue:merge_risk", strings.TrimSpace(mq.MergeRisk) != "", render(mq.MergeRisk)},
 		{"merge_queue:author_context", strings.TrimSpace(mq.AuthorContext) != "", render(mq.AuthorContext)},
 		{"merge_queue:test_report", strings.TrimSpace(mq.TestReport) != "", render(mq.TestReport)},
 		{"merge_queue:model", true, firstCleanModel(values["input.model"])},
+		{"merge_queue:reviewed_sha", hasFreshCommit, strings.TrimSpace(rs.run.HeadSHA)},
+		{"merge_queue:run_id", hasFreshCommit && rs.run.ID > 0, strconv.FormatInt(rs.run.ID, 10)},
+		{"merge_queue:reviewed_at", hasFreshCommit, strconv.FormatInt(s.clockNow().UTC().Unix(), 10)},
 	}
 	if rs.run.DryRun {
 		return stepOutcome{port: "out", output: "Merge Queue updated (dry run: not persisted)", note: "dry run: no Discord sync"}
@@ -348,7 +356,7 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 				return stepOutcome{err: err}
 			}
 		}
-		if strings.TrimSpace(mq.ReviewReport) == "" {
+		if !hasReviewReport {
 			return stepOutcome{port: "out", output: "Appended Frontier Follow-up to Merge Ready", note: "follow-up appended to scorecard; existing review preserved"}
 		}
 	}
@@ -364,8 +372,11 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 		return stepOutcome{port: "out", output: "Published to Merge Ready (trial: Discord skipped)", note: "trial mode: web Merge Ready updated, Discord skipped"}
 	}
 	if strings.TrimSpace(mq.DiscordChannel) != "" && !s.facts(ctx, rs.ws).private {
-		rs.syncMergeReady.Store(true)
-		return stepOutcome{port: "out", output: "Published to Merge Ready + Discord channel " + mq.DiscordChannel, note: "web Merge Ready updated; Discord sync queued on run completion"}
+		nctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+		s.notifyMergeReady(nctx, rs)
+		rs.mergeQueueNotified.Store(true)
+		return stepOutcome{port: "out", output: "Published to Merge Ready + Discord channel " + mq.DiscordChannel, note: "web Merge Ready and Discord channel updated"}
 	}
 	return stepOutcome{port: "out", output: "Published to Merge Ready", note: "web Merge Ready updated"}
 }

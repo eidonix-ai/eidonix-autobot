@@ -287,8 +287,9 @@ type runState struct {
 	// ctx is the run's: a person's stop cancels it (see stop.go), and every step's context derives from it.
 	// It is nil for a state built by hand in a test.
 	ctx            context.Context
-	loopCount      map[string]int // jumps taken per Loop node id during this run
-	syncMergeReady atomic.Bool    // set by MergeQueue step; flushed once after FinishWorkflowRun
+	loopCount          map[string]int // jumps taken per Loop node id during this run
+	mergeQueueNotified atomic.Bool    // set once MergeQueue step published to Discord
+	syncMergeReady     atomic.Bool    // set if a downstream agent finishes after MergeQueue; flushed on FinishWorkflowRun
 }
 
 // context is the run's context.
@@ -746,6 +747,9 @@ func (s *Server) drive(rs *runState) {
 		}
 		save(st)
 		if st.Status == "done" {
+			if rs.mergeQueueNotified.Load() && nodes[f.id].Type == workflow.Agent {
+				rs.syncMergeReady.Store(true)
+			}
 			if f.o.patch != "" {
 				rs.builtIn["run:patch"] = f.o.patch
 				if f.o.baseCommit != "" {
