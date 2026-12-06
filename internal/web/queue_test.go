@@ -539,3 +539,71 @@ func TestBypassQueue(t *testing.T) {
 		e.waitStatus(id, "done")
 	}
 }
+
+func TestQueuedRunAdoptsLatestLiveCanvasAndMCPStopRun(t *testing.T) {
+	e := newGateEnv(t, 1)
+	derek, err := e.st.UserByUsername("derek")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mark the initial PR workflow live and enqueue r1 (running) + r2 (queued) + r3 (queued).
+	if err := e.st.SetWorkflowLive(e.ws.ID, workflow.PR, true, derek); err != nil {
+		t.Fatal(err)
+	}
+	r1 := e.startItem("ev1", false)
+	e.gate.waitEntered(t, 1)
+	r2 := e.startItem("ev1", false)
+	r3 := e.startItem("ev1", false)
+	if got := e.statuses(r1, r2, r3); got != "running queued queued" {
+		t.Fatalf("initial statuses: %s", got)
+	}
+
+	// While r2 is waiting in the queue, update the live canvas (replace agent "ag" with "ag2").
+	wf, err := e.st.Workflow(e.ws.ID, workflow.PR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedGraph := strings.ReplaceAll(wf.Graph, `"ag"`, `"ag2"`)
+	if updatedGraph == wf.Graph {
+		t.Fatalf("expected initial queue graph to contain node ag")
+	}
+	if _, err := e.st.SaveWorkflow(e.ws.ID, workflow.PR, wf.Version, updatedGraph, derek); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify MCP stop_run enforces live scope and stops queued r3 cleanly.
+	_, draftTok, err := e.st.CreateAPIToken(derek, "draft", store.TokenScopeDraft, e.ws.ID, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, liveTok, err := e.st.CreateAPIToken(derek, "live", store.TokenScopeLive, e.ws.ID, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isErr, _, _ := mcpToolCall(t, e.srv, draftTok, "stop_run", map[string]any{"workspace": e.ws.Name, "run_id": r3}); !isErr {
+		t.Fatalf("draft token must be refused stop_run")
+	}
+	if isErr, res, raw := mcpToolCall(t, e.srv, liveTok, "stop_run", map[string]any{"workspace": e.ws.Name, "run_id": r3}); isErr || res["stopped"] != true {
+		t.Fatalf("live stop_run failed: err=%v res=%+v raw=%s", isErr, res, raw)
+	}
+	e.waitStatus(r3, "stopped")
+
+	// Release r1 -> r2 dequeues, adopts the updated live canvas (node ag2 instead of ag), and finishes!
+	e.gate.openAll()
+	e.waitStatus(r1, "done")
+	e.waitStatus(r2, "done")
+	run2, err := e.st.WorkflowRun(r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(run2.Graph, `"ag2"`) || strings.Contains(run2.Graph, `"ag"`) {
+		t.Fatalf("expected queued run r2 to adopt updated live graph with node ag2, got: %s", run2.Graph)
+	}
+	steps2, err := e.st.WorkflowSteps(r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if steps2["ag2"].Status != "done" {
+		t.Fatalf("expected updated node ag2 to execute on r2, got steps: %+v", steps2)
+	}
+}

@@ -199,6 +199,14 @@ func mcpToolDefinitions() []map[string]any {
 				"limit":     intProp("Max jobs to return (default 50, max 100)"),
 			}, "workspace"),
 		},
+		{
+			"name":        "stop_run",
+			"description": "Stop a queued or running workflow run in a workspace (requires a live-scoped token). Cancels active steps, open approvals, and open/claimed review jobs cleanly and releases the concurrency slot.",
+			"inputSchema": schema(map[string]any{
+				"workspace": strProp("Workspace name (owner/repo)"),
+				"run_id":    intProp("Workflow run ID to stop"),
+			}, "workspace", "run_id"),
+		},
 	}
 }
 
@@ -261,6 +269,8 @@ func (s *Server) callMCPTool(ctx context.Context, auth *mcpAuth, name string, ra
 		return s.mcpTestStep(ctx, auth, rawArgs)
 	case "start_dry_run":
 		return s.mcpStartDryRun(ctx, auth, rawArgs)
+	case "stop_run":
+		return s.mcpStopRun(auth, rawArgs)
 	default:
 		return nil, fmt.Errorf("unknown tool %q", name)
 	}
@@ -2244,4 +2254,47 @@ func (s *Server) promoteLibrarySnapshotCore(ws *store.Workspace, kind string, sn
 	}
 	s.backlog.clearWorkspace(ws.ID, kind)
 	return newVer, backup, nil
+}
+
+func (s *Server) mcpStopRun(auth *mcpAuth, rawArgs json.RawMessage) (any, error) {
+	if !auth.tok.CanLive() {
+		return nil, errors.New("stop_run requires a live-scoped MCP token")
+	}
+	var args struct {
+		Workspace string `json:"workspace"`
+		RunID     int64  `json:"run_id"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, fmt.Errorf("invalid arguments: %w", err)
+	}
+	ws, err := s.mcpWorkspace(auth, args.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	if args.RunID <= 0 {
+		return nil, errors.New("run_id is required")
+	}
+	run, err := s.st.WorkflowRun(args.RunID)
+	if err != nil {
+		return nil, err
+	}
+	if run.WorkspaceID != ws.ID {
+		return nil, errors.New("run does not belong to that workspace")
+	}
+	if run.Status != "running" && run.Status != "queued" {
+		return map[string]any{
+			"run_id":  run.ID,
+			"stopped": false,
+			"status":  run.Status,
+			"message": fmt.Sprintf("Run #%d is already %s.", run.ID, run.Status),
+		}, nil
+	}
+	by := auth.user.Name()
+	s.stopWorkflow(run.ID, by)
+	return map[string]any{
+		"run_id":  run.ID,
+		"stopped": true,
+		"status":  "stopped",
+		"by":      by,
+	}, nil
 }

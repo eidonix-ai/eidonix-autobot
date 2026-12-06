@@ -42,6 +42,7 @@ const usage = `Usage:
   autobot charter [-db FILE] get OWNER/REPO        print a workspace's current charter
   autobot charter [-db FILE] [-as USERNAME] set OWNER/REPO < FILE
                                                    save FILE as the next charter revision
+  autobot stop-run [-db FILE] [-by NAME] RUN_ID... mark queued/running workflow run(s) stopped
 
 The first visitor to the web interface creates the first admin account. useradd and passwd
 are for recovery; they read the password from the terminal, or from the first line of stdin.
@@ -69,6 +70,8 @@ func main() {
 		err = queueRun(os.Args[2:])
 	case "case":
 		err = caseCmd(os.Args[2:])
+	case "stop-run":
+		err = stopRunCmd(os.Args[2:])
 	case "help", "-h", "-help", "--help":
 		fmt.Print(usage)
 	default:
@@ -476,6 +479,37 @@ func charter(args []string) error {
 		fmt.Printf("%s charter unchanged (revision %d)\n", ws.Name, rev)
 	} else {
 		fmt.Printf("saved revision %d of the %s charter, recorded as %s\n", rev, ws.Name, author.Username)
+	}
+	return nil
+}
+
+func stopRunCmd(args []string) error {
+	fs := flag.NewFlagSet("stop-run", flag.ExitOnError)
+	db := dbFlag(fs)
+	by := fs.String("by", "admin", "actor recorded on stopped_by")
+	fs.Parse(args)
+	if fs.NArg() == 0 {
+		return errors.New("usage: autobot stop-run [-db FILE] [-by NAME] RUN_ID [RUN_ID...]")
+	}
+	st, err := store.Open(*db)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	for _, raw := range fs.Args() {
+		id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if err != nil || id <= 0 {
+			return fmt.Errorf("invalid run id %q", raw)
+		}
+		stopped, _, err := st.StopWorkflowRun(id, *by)
+		if err != nil {
+			return fmt.Errorf("run %d: %w", id, err)
+		}
+		if stopped {
+			fmt.Printf("stopped run %d\n", id)
+		} else {
+			fmt.Printf("run %d unchanged (already ended)\n", id)
+		}
 	}
 	return nil
 }

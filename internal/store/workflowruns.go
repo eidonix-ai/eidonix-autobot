@@ -71,6 +71,43 @@ func (s *Store) StartWorkflowRun(r WorkflowRun, nodes []string, by *User) (int64
 	return id, tx.Commit()
 }
 
+// RefreshQueuedRunGraph updates a run's graph and pending workflow_steps to the latest live canvas
+// right before it executes for the first time. Returns false without modifying anything if any step
+// has already started (non-pending) or the run is no longer queued/running.
+func (s *Store) RefreshQueuedRunGraph(id int64, graph string, nodes []string) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var status string
+	if err := tx.QueryRow(`SELECT status FROM workflow_runs WHERE id = ?`, id).Scan(&status); err != nil {
+		return false, err
+	}
+	if status != "queued" && status != "running" {
+		return false, nil
+	}
+	var started int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM workflow_steps WHERE run_id = ? AND status != 'pending'`, id).Scan(&started); err != nil {
+		return false, err
+	}
+	if started > 0 {
+		return false, nil
+	}
+	if _, err := tx.Exec(`UPDATE workflow_runs SET graph = ? WHERE id = ?`, graph, id); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`DELETE FROM workflow_steps WHERE run_id = ?`, id); err != nil {
+		return false, err
+	}
+	for _, n := range nodes {
+		if _, err := tx.Exec(`INSERT INTO workflow_steps (run_id, node_id, status) VALUES (?, ?, 'pending')`, id, n); err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit()
+}
+
 // SetWorkflowStep stores a step's state.
 func (s *Store) SetWorkflowStep(run int64, st WorkflowStep) error {
 	unix := func(t time.Time) int64 {

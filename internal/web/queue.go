@@ -231,6 +231,8 @@ fill:
 }
 
 // startQueued starts a run that has been given a slot, from the state it was queued in.
+// Fresh (non-dry-run, non-retry) queued runs automatically adopt the workspace's latest live canvas
+// if it changed while they waited in the queue (and still contains their trigger event node).
 func (s *Server) startQueued(id int64) {
 	defer survive(fmt.Sprintf("starting workflow run %d", id), func(string) {
 		s.st.FinishWorkflowRun(id, "failed")
@@ -238,6 +240,25 @@ func (s *Server) startQueued(id int64) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	if run, rerr := s.st.WorkflowRun(id); rerr == nil && !run.DryRun && run.RetryCount == 0 {
+		if ws, werr := s.st.WorkspaceByID(run.WorkspaceID); werr == nil {
+			if wf, g, lerr := s.loadWorkflow(ws, run.Kind); lerr == nil && wf != nil && wf.Live && wf.Graph != "" && wf.Graph != run.Graph {
+				hasEvent := false
+				nodeIDs := make([]string, 0, len(g.Nodes))
+				for _, n := range g.Nodes {
+					nodeIDs = append(nodeIDs, n.ID)
+					if n.ID == run.EventNode {
+						hasEvent = true
+					}
+				}
+				if hasEvent {
+					if updated, uerr := s.st.RefreshQueuedRunGraph(id, wf.Graph, nodeIDs); uerr == nil && updated {
+						log.Printf("workflow run %d: adopted latest live %s workflow v%d before start", id, run.Kind, wf.Version)
+					}
+				}
+			}
+		}
+	}
 	rs, err := s.runState(ctx, id)
 	if err != nil {
 		log.Printf("workflow run %d: could not start: %v", id, err)
