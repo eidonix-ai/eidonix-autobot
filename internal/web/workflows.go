@@ -186,6 +186,10 @@ func (s *Server) nodeTemplates(n workflow.Node, kind string) []string {
 		if a, err := workflow.SettingsOf(n, workflow.DefaultApproval(kind)); err == nil {
 			return []string{a.Question, a.Request}
 		}
+	case workflow.ExternalReview:
+		if er, err := workflow.SettingsOf(n, workflow.DefaultExternalReview(kind)); err == nil {
+			return []string{er.Instruction, er.Goal}
+		}
 	case workflow.TestRun:
 		if t, err := workflow.SettingsOf(n, workflow.DefaultTestRun()); err == nil {
 			return []string{t.Script}
@@ -724,6 +728,15 @@ func adaptCopiedNode(src workflow.Node, fromKind, toKind string) (workflow.Node,
 		a.Request = swap(a.Request)
 		out.Settings, err = json.Marshal(a)
 		return out, err
+	case workflow.ExternalReview:
+		er, err := workflow.SettingsOf(src, workflow.DefaultExternalReview(fromKind))
+		if err != nil {
+			return out, err
+		}
+		er.Instruction = swap(er.Instruction)
+		er.Goal = swap(er.Goal)
+		out.Settings, err = json.Marshal(er)
+		return out, err
 	case workflow.TestRun:
 		t, err := workflow.SettingsOf(src, workflow.DefaultTestRun())
 		if err != nil {
@@ -1088,6 +1101,8 @@ func (s *Server) nodeSettings(w http.ResponseWriter, r *http.Request) {
 		settings, err = workflow.SettingsOf(n, workflow.DefaultTestRun())
 	case workflow.Approval:
 		settings, err = workflow.SettingsOf(n, workflow.DefaultApproval(kind))
+	case workflow.ExternalReview:
+		settings, err = workflow.SettingsOf(n, workflow.DefaultExternalReview(kind))
 	case workflow.Loop:
 		settings, err = workflow.SettingsOf(n, workflow.DefaultLoop())
 	case workflow.OpenPR:
@@ -1180,6 +1195,8 @@ func (s *Server) nodeForm(w http.ResponseWriter, r *http.Request, status int, ws
 		page = "node_condition.html"
 	case workflow.ApprovalSettings:
 		page = "node_approval.html"
+	case workflow.ExternalReviewSettings:
+		page = "node_external_review.html"
 	case workflow.LoopSettings:
 		page = "node_loop.html"
 		type loopOpt struct {
@@ -1473,6 +1490,12 @@ func (s *Server) saveNodeSettings(w http.ResponseWriter, r *http.Request) {
 			err = g.CheckNodeTemplates(kind, n.ID, a.Question, a.Request)
 		}
 		settings = a
+	case workflow.ExternalReview:
+		er := workflow.ExternalReviewFromForm(f.Get)
+		if err = er.Check(); err == nil {
+			err = g.CheckNodeTemplates(kind, n.ID, er.Instruction, er.Goal)
+		}
+		settings = er
 	case workflow.Loop:
 		l := workflow.LoopFromForm(f.Get)
 		if err = l.Check(); err == nil {

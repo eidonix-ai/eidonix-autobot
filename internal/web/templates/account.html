@@ -24,17 +24,21 @@
 
 {{if .CreatedToken}}
 <div class="notice">
-  <p><strong>New token ({{.CreatedMeta.Name}} · {{.CreatedMeta.Scope}}):</strong></p>
+  <p><strong>New token ({{.CreatedMeta.Name}} · {{.CreatedMeta.Scope}}{{if .CreatedMeta.IsReviewer}} · @{{.CreatedMeta.ReviewerDiscord}} · {{.CreatedMeta.ReviewerModel}}{{end}}):</strong></p>
   <pre class="code">{{.CreatedToken}}</pre>
   <p class="hint">Copy this MCP client configuration (shown once):</p>
   <pre class="code">{{.CreatedSnippet}}</pre>
+  {{if .CreatedCronSnippet}}
+  <p class="hint">Ready-to-paste client cron prompt (e.g. for <code>agy /schedule</code>):</p>
+  <pre class="code">{{.CreatedCronSnippet}}</pre>
+  {{end}}
 </div>
 {{end}}
 
 {{if .Tokens}}
 <div class="scroll">
 <table class="list">
-<thead><tr><th>Name</th><th>Prefix</th><th>Scope</th><th>Workspace</th><th>Last used</th><th>Status</th><th></th></tr></thead>
+<thead><tr><th>Name</th><th>Prefix</th><th>Scope</th><th>Workspace</th><th>Reviewer / Model</th><th>Last used</th><th>Status</th><th></th></tr></thead>
 <tbody>
 {{range .Tokens}}
 <tr>
@@ -42,6 +46,7 @@
   <td><code>{{.Prefix}}…</code></td>
   <td>{{.Scope}}</td>
   <td>{{if .WorkspaceName}}{{.WorkspaceName}}{{else}}<span class="muted">all yours</span>{{end}}</td>
+  <td>{{if .IsReviewer}}<code>@{{.ReviewerDiscord}}</code> · <code>{{.ReviewerModel}}</code>{{else}}<span class="muted">—</span>{{end}}</td>
   <td>{{if not .LastUsedAt.IsZero}}{{tsShort .LastUsedAt}}{{else}}<span class="muted">never</span>{{end}}</td>
   <td>{{if not .RevokedAt.IsZero}}<span class="muted">revoked</span>{{else if not .Active}}<span class="muted">expired</span>{{else}}<span class="dot on"></span> active{{if not .ExpiresAt.IsZero}} <span class="muted">(until {{tsShort .ExpiresAt}})</span>{{end}}{{end}}</td>
   <td>{{if .Active}}<form method="post" action="/account/tokens/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="danger">Revoke</button></form>{{end}}</td>
@@ -54,6 +59,32 @@
 <p class="muted">No API tokens yet.</p>
 {{end}}
 
+<h3 id="reviewer-tokens" class="spaced">External Reviewer MCP Token</h3>
+<p class="hint">Issue a tightly sandboxed <code>reviewer</code> MCP token for a trusted contributor running their own local client (such as <code>agy</code> on a cron loop) under their own account. Reviewer tokens are locked to one workspace, one Discord handle, and one agreed model, and can ONLY call <code>list_review_jobs</code>, <code>claim_review_job</code>, <code>heartbeat_review_job</code>, <code>submit_review_job</code>, and <code>release_review_job</code>.</p>
+<form method="post" action="/account/tokens" class="stack spaced">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="scope" value="reviewer">
+  <label>Workspace
+    <select name="workspace_id" required>
+      {{range .Workspaces}}<option value="{{.ID}}">{{.Name}}</option>{{else}}<option value="">No accessible workspaces</option>{{end}}
+    </select>
+  </label>
+  <label>Reviewer Discord username <input name="reviewer_discord" value="{{.Form.Get "reviewer_discord"}}" placeholder="e.g. D-Rock" maxlength="64" required autocomplete="off"></label>
+  <label>Agreed model <input name="reviewer_model" value="{{.Form.Get "reviewer_model"}}" placeholder="e.g. gemini-4-neon, claude-opus-5.5, gpt-6.2-astra" maxlength="120" required autocomplete="off"></label>
+  <label>Token label (optional) <input name="name" value="{{.Form.Get "name"}}" placeholder="Auto-filled from Discord handle &amp; model if left blank" maxlength="80" autocomplete="off"></label>
+  <label>Expiration
+    <select name="ttl_days">
+      <option value="90" selected>90 days</option>
+      <option value="30">30 days</option>
+      <option value="7">7 days</option>
+      <option value="365">1 year</option>
+      <option value="0">Never</option>
+    </select>
+  </label>
+  <button>Generate reviewer token</button>
+</form>
+
+<h3 class="spaced">Workflow Engineering MCP Token</h3>
 <form method="post" action="/account/tokens" class="stack spaced">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <label>Token name <input name="name" value="{{.Form.Get "name"}}" placeholder="e.g. Antigravity workflow tuning" maxlength="80" required autocomplete="off"></label>

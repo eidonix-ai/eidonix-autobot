@@ -137,6 +137,9 @@ func (s *Store) StopWorkflowRun(id int64, by string) (bool, []Approval, error) {
 	if _, err := tx.Exec(`UPDATE approvals SET status = 'stopped', decided_by = ?, decided_on = 'Autobot', decided_at = ? WHERE run_id = ? AND status = 'pending'`, by, t, id); err != nil {
 		return false, nil, err
 	}
+	if _, err := tx.Exec(`UPDATE review_jobs SET status = 'cancelled', finished_at = ? WHERE run_id = ? AND status IN ('open', 'claimed')`, t, id); err != nil {
+		return false, nil, err
+	}
 	return true, closed, tx.Commit()
 }
 

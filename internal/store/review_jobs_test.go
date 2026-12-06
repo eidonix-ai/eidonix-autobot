@@ -1,0 +1,170 @@
+package store
+
+import (
+	"errors"
+	"testing"
+	"time"
+)
+
+func TestReviewerTokensAndReviewJobsLifecycle(t *testing.T) {
+	st := open(t)
+	admin, err := st.CreateUser("derek", "Derek", "password12345", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := st.CreateUser("bob", "Bob", "password12345", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outsider, err := st.CreateUser("eve", "Eve", "password12345", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ws, err := st.CreateWorkspace("o/r", admin, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetMembers(ws.ID, []int64{member.ID}, admin); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reviewer token requires workspace, Discord handle, and agreed model.
+	if _, _, err := st.CreateReviewerAPIToken(member, "", 0, "alice_dc", "claude-opus-5.5", 30); err == nil {
+		t.Fatalf("expected error when workspace_id=0 for reviewer token")
+	}
+	if _, _, err := st.CreateReviewerAPIToken(member, "", ws.ID, "", "claude-opus-5.5", 30); err == nil {
+		t.Fatalf("expected error when reviewer_discord is blank")
+	}
+	if _, _, err := st.CreateReviewerAPIToken(member, "", ws.ID, "alice_dc", "", 30); err == nil {
+		t.Fatalf("expected error when reviewer_model is blank")
+	}
+	// Non-member cannot issue a reviewer token for the workspace.
+	if _, _, err := st.CreateReviewerAPIToken(outsider, "", ws.ID, "eve_dc", "claude-opus-5.5", 30); err == nil {
+		t.Fatalf("outsider was allowed to issue reviewer token for workspace")
+	}
+	// Any logged-in member who can view the workspace CAN issue a reviewer token.
+	tokOpus, rawOpus, err := st.CreateReviewerAPIToken(member, "", ws.ID, "@alice_dc", "claude-opus-5.5", 30)
+	if err != nil {
+		t.Fatalf("member CreateReviewerAPIToken: %v", err)
+	}
+	if !tokOpus.IsReviewer() || tokOpus.ReviewerDiscord != "alice_dc" || tokOpus.ReviewerModel != "claude-opus-5.5" || tokOpus.WorkspaceID != ws.ID {
+		t.Fatalf("unexpected reviewer token metadata: %+v", tokOpus)
+	}
+	authed, _, err := st.AuthenticateAPIToken(rawOpus)
+	if err != nil || !authed.IsReviewer() || authed.ReviewerDiscord != "alice_dc" || authed.ReviewerModel != "claude-opus-5.5" {
+		t.Fatalf("AuthenticateAPIToken lost reviewer metadata: tok=%+v err=%v", authed, err)
+	}
+	tokSmall, _, err := st.CreateReviewerAPIToken(admin, "", ws.ID, "carol_dc", "deepseek-local", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Open a review job requiring a frontier model.
+	runID, err := st.StartWorkflowRun(WorkflowRun{
+		WorkspaceID: ws.ID, Kind: "pr", EventNode: "ev", Item: 42, HeadSHA: "abc123", Graph: `{}`,
+	}, []string{"ev", "ext1"}, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := st.OpenReviewJob(ReviewJob{
+		WorkspaceID:   ws.ID,
+		RunID:         runID,
+		NodeID:        "ext1",
+		NodeName:      "External Frontier Review",
+		ItemKind:      "pr",
+		ItemNumber:    42,
+		HeadSHA:       "abc123",
+		Title:         "Fix KV alignment",
+		Instruction:   "Review PR #42",
+		Goal:          "Verdict + blockers",
+		AllowedModels: "claude-opus-5.5, gemini-4-neon",
+		LeaseMinutes:  15,
+		ExpiresAt:     time.Now().Add(4 * time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-matching agreed model gets ErrNotFound on queue claim and error on explicit job claim.
+	if _, err := st.ClaimReviewJob(ws.ID, 0, tokSmall, 15); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for disallowed model, got %v", err)
+	}
+	if _, err := st.ClaimReviewJob(ws.ID, job.ID, tokSmall, 15); err == nil {
+		t.Fatalf("expected error claiming job with disallowed model")
+	}
+
+	// Matching reviewer token claims atomically.
+	claimed, err := st.ClaimReviewJob(ws.ID, 0, tokOpus, 15)
+	if err != nil {
+		t.Fatalf("ClaimReviewJob: %v", err)
+	}
+	if claimed.ID != job.ID || claimed.Status != "claimed" || claimed.ClaimedDiscord != "alice_dc" || claimed.ClaimedModel != "claude-opus-5.5" {
+		t.Fatalf("unexpected claimed job: %+v", claimed)
+	}
+
+	// Model spoof on submit must be rejected.
+	if _, err := st.SubmitReviewJob(job.ID, tokOpus, "ok", "looks good", "gpt-99"); err == nil {
+		t.Fatalf("expected model mismatch rejection on SubmitReviewJob")
+	}
+
+	// Release returns job to open; second claim + lease expiry auto-requeues.
+	rel, err := st.ReleaseReviewJob(job.ID, tokOpus)
+	if err != nil || rel.Status != "open" {
+		t.Fatalf("ReleaseReviewJob: job=%+v err=%v", rel, err)
+	}
+	if _, err := st.ClaimReviewJob(ws.ID, job.ID, tokOpus, 15); err != nil {
+		t.Fatalf("second ClaimReviewJob: %v", err)
+	}
+	// Simulate lease expiry in DB and verify ListReviewJobs / ClaimReviewJob re-opens it.
+	if _, err := st.db.Exec(`UPDATE review_jobs SET lease_expires = ? WHERE id = ?`, now()-10, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	openJobs, err := st.ListReviewJobs(ws.ID, "open", 10)
+	if err != nil || len(openJobs) != 1 || openJobs[0].ID != job.ID {
+		t.Fatalf("expected expired lease to return job to open; got %+v err=%v", openJobs, err)
+	}
+
+	// Re-claim, heartbeat, and submit cleanly.
+	if _, err := st.ClaimReviewJob(ws.ID, job.ID, tokOpus, 15); err != nil {
+		t.Fatal(err)
+	}
+	if hb, err := st.HeartbeatReviewJob(job.ID, tokOpus, 30); err != nil || hb.LeaseExpires.Before(time.Now().Add(20*time.Minute)) {
+		t.Fatalf("HeartbeatReviewJob failed: hb=%+v err=%v", hb, err)
+	}
+	done, err := st.SubmitReviewJob(job.ID, tokOpus, "", "### Recommendation: Ready To Merge\n\nAll good.", "claude-opus-5.5")
+	if err != nil {
+		t.Fatalf("SubmitReviewJob: %v", err)
+	}
+	if done.Status != "completed" || done.SubmittedDiscord != "alice_dc" || done.SubmittedModel != "claude-opus-5.5" || done.Summary == "" {
+		t.Fatalf("unexpected completed job: %+v", done)
+	}
+
+	// StopWorkflowRun cancels any open/claimed review jobs atomically.
+	run2, err := st.StartWorkflowRun(WorkflowRun{
+		WorkspaceID: ws.ID, Kind: "pr", EventNode: "ev", Item: 43, HeadSHA: "def456", Graph: `{}`,
+	}, []string{"ev", "ext1"}, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job2, err := st.OpenReviewJob(ReviewJob{
+		WorkspaceID: ws.ID, RunID: run2, NodeID: "ext1", ItemKind: "pr", ItemNumber: 43,
+		HeadSHA: "def456", Instruction: "Review #43", ExpiresAt: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimReviewJob(ws.ID, job2.ID, tokOpus, 15); err != nil {
+		t.Fatal(err)
+	}
+	if stopped, _, err := st.StopWorkflowRun(run2, "derek"); err != nil || !stopped {
+		t.Fatalf("StopWorkflowRun: stopped=%v err=%v", stopped, err)
+	}
+	got2, err := st.ReviewJobByID(job2.ID)
+	if err != nil || got2.Status != "cancelled" {
+		t.Fatalf("expected cancelled job after StopWorkflowRun, got %+v err=%v", got2, err)
+	}
+	if _, err := st.SubmitReviewJob(job2.ID, tokOpus, "ok", "late review", "claude-opus-5.5"); err == nil {
+		t.Fatalf("late SubmitReviewJob on cancelled job must fail")
+	}
+}

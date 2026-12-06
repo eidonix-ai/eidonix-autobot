@@ -561,6 +561,8 @@ func partsOf(typ string) []Tag {
 		return DecisionParts
 	case Classify:
 		return ClassifyParts
+	case ExternalReview:
+		return ExternalReviewParts
 	}
 	return nil
 }
@@ -1167,6 +1169,12 @@ func stepWhat(n Node, kind string, d ModelDefaults, models func(ModelRef) string
 			return ""
 		}
 		return fmt.Sprintf("Waits up to %d hours", s.Hours)
+	case ExternalReview:
+		s, err := SettingsOf(n, DefaultExternalReview(kind))
+		if err != nil {
+			return ""
+		}
+		return s.Summary()
 	case Condition:
 		s, err := SettingsOf(n, DefaultCondition())
 		if err != nil || s.rules() == 0 {

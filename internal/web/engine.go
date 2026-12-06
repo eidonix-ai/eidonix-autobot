@@ -626,7 +626,7 @@ func (s *Server) drive(rs *runState) {
 	holding, slotFree := s.holdsSlot(rs.run.ID), 0
 	isSlotFree := func(n workflow.Node) bool {
 		switch n.Type {
-		case workflow.Approval, workflow.TestRun, workflow.Post, workflow.ModelOverride, workflow.MergeQueue:
+		case workflow.Approval, workflow.ExternalReview, workflow.TestRun, workflow.Post, workflow.ModelOverride, workflow.MergeQueue:
 			return true
 		case workflow.Agent:
 			if a, err := workflow.AgentSettingsOf(n, rs.run.Kind); err == nil && len(a.Machines) > 0 {
@@ -635,9 +635,9 @@ func (s *Server) drive(rs *runState) {
 		}
 		return false
 	}
-	// A resumed run picks up its steps that were waiting for a person.
+	// A resumed run picks up its steps that were waiting for a person or an external reviewer.
 	for _, n := range rs.g.Nodes {
-		if steps[n.ID].Status == "waiting" && n.Type == workflow.Approval {
+		if steps[n.ID].Status == "waiting" && (n.Type == workflow.Approval || n.Type == workflow.ExternalReview) {
 			running++
 			slotFree++
 			go func(n workflow.Node) {
@@ -646,7 +646,11 @@ func (s *Server) drive(rs *runState) {
 				defer survive(fmt.Sprintf("workflow run %d step %s", rs.run.ID, n.ID), nil)
 				ctx, cancel := context.WithTimeout(rs.context(), 15*24*time.Hour)
 				defer cancel()
-				o = s.awaitApproval(ctx, rs, n)
+				if n.Type == workflow.ExternalReview {
+					o = s.awaitExternalReview(ctx, rs, n)
+				} else {
+					o = s.awaitApproval(ctx, rs, n)
+				}
 			}(n)
 		}
 	}
@@ -908,6 +912,23 @@ func (s *Server) stepParts(rs *runState, src source) map[string]string {
 			return parts
 		}
 	}
+	if src.node.Type == workflow.ExternalReview {
+		if job, err := s.st.ReviewJobFor(rs.run.ID, src.node.ID); err == nil && job.Status == "completed" {
+			summary := strings.TrimSpace(job.Summary)
+			report := strings.TrimSpace(job.Report)
+			if summary == "" {
+				summary = report
+			}
+			return map[string]string{
+				"":            report,
+				".summary":    summary,
+				".report":     report,
+				".scratchpad": "",
+				".model":      job.SubmittedModel,
+				".reviewer":   job.SubmittedDiscord,
+			}
+		}
+	}
 	out := src.step.Output
 	return map[string]string{"": out, ".summary": out, ".report": out, ".scratchpad": "", ".model": ""}
 }
@@ -961,6 +982,9 @@ func nodeOpensCase(n workflow.Node, kind string) bool {
 	case workflow.ApplyLabels:
 		al, err := workflow.SettingsOf(n, workflow.DefaultApplyLabels())
 		return err == nil && al.WritesToCase()
+	case workflow.ExternalReview:
+		er, err := workflow.SettingsOf(n, workflow.DefaultExternalReview(kind))
+		return err == nil && !er.NoCaseEntry
 	case workflow.Condition, workflow.Junction, workflow.ModelOverride, workflow.ClosePR:
 		return false
 	default:
@@ -1058,6 +1082,23 @@ func (s *Server) writeResult(rs *runState, n workflow.Node, o stepOutcome) {
 		if rep := o.tags[".report"]; rep != "" {
 			text += "\n\n" + rep
 		}
+	case workflow.ExternalReview:
+		er, err := workflow.SettingsOf(n, workflow.DefaultExternalReview(kind))
+		if err != nil || er.NoCaseEntry || o.port != "completed" {
+			return
+		}
+		summary := strings.TrimSpace(o.tags[".summary"])
+		if summary == "" {
+			summary = strings.TrimSpace(o.tags[".report"])
+		}
+		meta := ""
+		if r := strings.TrimSpace(o.tags[".reviewer"]); r != "" {
+			meta = " · @" + r
+		}
+		if m := strings.TrimSpace(o.tags[".model"]); m != "" {
+			meta += " · " + m
+		}
+		text = "## " + name + meta + "\n\n" + summary
 	case workflow.ApplyLabels:
 		al, err := workflow.SettingsOf(n, workflow.DefaultApplyLabels())
 		if err != nil || !al.WritesToCase() || o.port == "" {
@@ -1163,8 +1204,8 @@ func (s *Server) runStep(rs *runState, n workflow.Node, sources []source, tags, 
 	s.fillLinks(s.runLinks(rs), nodeTmpls, values)
 	limit := 4 * time.Hour
 	switch n.Type {
-	case workflow.Approval:
-		limit = 15 * 24 * time.Hour // a person may take up to two weeks
+	case workflow.Approval, workflow.ExternalReview:
+		limit = 15 * 24 * time.Hour // waiting for a person or external reviewer
 	case workflow.Agent:
 		if a, err := workflow.AgentSettingsOf(n, kind); err == nil {
 			limit = agentStepTimeout(a.MaxMinutes)
@@ -1296,6 +1337,15 @@ func (s *Server) runStep(rs *runState, n workflow.Node, sources []source, tags, 
 			return stepOutcome{err: err}
 		}
 		return s.approvalStep(ctx, rs, n, a, strings.TrimSpace(workflow.Render(a.Request, values)), strings.TrimSpace(workflow.Render(a.Question, values)))
+	case workflow.ExternalReview:
+		er, err := workflow.SettingsOf(n, workflow.DefaultExternalReview(kind))
+		if err == nil {
+			err = er.Check()
+		}
+		if err != nil {
+			return stepOutcome{err: err}
+		}
+		return s.externalReviewStep(ctx, rs, n, er, strings.TrimSpace(workflow.Render(er.Instruction, values)), strings.TrimSpace(workflow.Render(er.Goal, values)))
 	case workflow.Loop:
 		l, err := workflow.SettingsOf(n, workflow.DefaultLoop())
 		if err == nil {

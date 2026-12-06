@@ -96,6 +96,13 @@ func Retag(n Node, kind, old, new string) (Node, bool) {
 		}
 		fix(&s.Question, &s.Request)
 		settings = s
+	case ExternalReview:
+		s, err := SettingsOf(n, DefaultExternalReview(kind))
+		if err != nil {
+			return n, false
+		}
+		fix(&s.Instruction, &s.Goal)
+		settings = s
 	case TestRun:
 		s, err := SettingsOf(n, DefaultTestRun())
 		if err != nil {

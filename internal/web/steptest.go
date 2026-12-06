@@ -80,6 +80,12 @@ func (srv *Server) stepTemplates(n workflow.Node, kind string, defs workflow.Mod
 			err = s.CheckRun()
 		}
 		return s, []string{s.Question, s.Request}, err
+	case workflow.ExternalReview:
+		s, err := workflow.SettingsOf(n, workflow.DefaultExternalReview(kind))
+		if err == nil {
+			err = s.Check()
+		}
+		return s, []string{s.Instruction, s.Goal}, err
 	case workflow.MergeQueue:
 		s, err := workflow.SettingsOf(n, workflow.DefaultMergeQueue())
 		if err == nil {

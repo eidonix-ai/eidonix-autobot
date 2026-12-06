@@ -249,8 +249,50 @@ CREATE TABLE discord_bot_loans (
 CREATE INDEX discord_bots_owner ON discord_bots (owner_id, name);
 `
 
+// schemaExternalReviews adds reviewer-scoped MCP token metadata (Discord handle + agreed model)
+// and the review_jobs queue backing External Review canvas blocks so trusted reviewers can pull,
+// claim, and submit reviews from their own local agent client via MCP.
+const schemaExternalReviews = `
+ALTER TABLE api_tokens ADD COLUMN reviewer_discord TEXT NOT NULL DEFAULT '';
+ALTER TABLE api_tokens ADD COLUMN reviewer_model   TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS review_jobs (
+	id              INTEGER PRIMARY KEY AUTOINCREMENT,
+	workspace_id    INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+	run_id          INTEGER NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+	node_id         TEXT    NOT NULL,
+	node_name       TEXT    NOT NULL DEFAULT '',
+	item_kind       TEXT    NOT NULL DEFAULT 'pr',
+	item_number     INTEGER NOT NULL DEFAULT 0,
+	head_sha        TEXT    NOT NULL DEFAULT '',
+	title           TEXT    NOT NULL DEFAULT '',
+	instruction     TEXT    NOT NULL DEFAULT '',
+	goal            TEXT    NOT NULL DEFAULT '',
+	allowed_models  TEXT    NOT NULL DEFAULT '',
+	status          TEXT    NOT NULL DEFAULT 'open',
+	lease_minutes   INTEGER NOT NULL DEFAULT 20,
+	claimed_by      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+	claimed_token   INTEGER REFERENCES api_tokens(id) ON DELETE SET NULL,
+	claimed_discord TEXT    NOT NULL DEFAULT '',
+	claimed_model   TEXT    NOT NULL DEFAULT '',
+	claimed_at      INTEGER NOT NULL DEFAULT 0,
+	lease_expires   INTEGER NOT NULL DEFAULT 0,
+	submitted_by    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+	submitted_discord TEXT  NOT NULL DEFAULT '',
+	submitted_model TEXT    NOT NULL DEFAULT '',
+	summary         TEXT    NOT NULL DEFAULT '',
+	report          TEXT    NOT NULL DEFAULT '',
+	created_at      INTEGER NOT NULL,
+	expires_at      INTEGER NOT NULL,
+	finished_at     INTEGER NOT NULL DEFAULT 0,
+	UNIQUE(run_id, node_id)
+);
+CREATE INDEX IF NOT EXISTS review_jobs_ws_status ON review_jobs (workspace_id, status, created_at);
+CREATE INDEX IF NOT EXISTS review_jobs_run ON review_jobs (run_id);
+`
+
 // migrations[i] takes the schema from version i to i+1. Append only; never edit a released entry.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens, schemaMergeReadyIndexes, schemaPerfIndexes, schemaDiscordBots, schemaPRQueueState, schemaPRQueuePostTestRisk}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens, schemaMergeReadyIndexes, schemaPerfIndexes, schemaDiscordBots, schemaPRQueueState, schemaPRQueuePostTestRisk, schemaExternalReviews}
 
 const schemaV1 = `
 CREATE TABLE users (

@@ -3,13 +3,16 @@ package web
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/eidonix-ai/autobot/internal/github"
 	"github.com/eidonix-ai/autobot/internal/store"
 	"github.com/eidonix-ai/autobot/internal/workflow"
 )
@@ -629,5 +632,194 @@ func TestMCPCanvasFirstBlocksAndTrialGuard(t *testing.T) {
 	})
 	if prevErr || prevRes["test_recommendation"] != "Test KV eviction (~5m on spark-1)" {
 		t.Fatalf("test_step mqrec1 preview mismatch: err=%v res=%v raw=%s", prevErr, prevRes, prevRaw)
+	}
+}
+
+func TestExternalReviewMCPWorkerEndToEnd(t *testing.T) {
+	e := newEnv(t)
+	derek := e.user("derek", true)
+	bob := e.user("bob", false)
+	_ = e.user("eve", false)
+
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetMembers(ws.ID, []int64{bob.ID}, derek); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.SaveCharter(ws.ID, 1, "Keep inference kernels fast and deterministic.", derek); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Any signed-in member who can view the workspace (non-admin bob) can generate a reviewer
+	//    MCP token bound to a Discord username and agreed model via /account/tokens.
+	cb := e.signIn("bob")
+	code, _, body := cb.post("/account/tokens", url.Values{
+		"csrf":             {cb.csrf()},
+		"scope":            {store.TokenScopeReviewer},
+		"workspace_id":     {fmt.Sprint(ws.ID)},
+		"reviewer_discord": {"@alice_dc"},
+		"reviewer_model":   {"claude-opus-5.5"},
+		"ttl_days":         {"30"},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("member creating reviewer token: status=%d body=%s", code, body)
+	}
+	for _, want := range []string{"@alice_dc", "claude-opus-5.5", "claim_review_job", "submit_review_job", "agy /schedule"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("account page after reviewer token creation missing %q", want)
+		}
+	}
+	// Non-member eve cannot issue a reviewer token for ws.
+	ce := e.signIn("eve")
+	eCode, _, _ := ce.post("/account/tokens", url.Values{
+		"csrf":             {ce.csrf()},
+		"scope":            {store.TokenScopeReviewer},
+		"workspace_id":     {fmt.Sprint(ws.ID)},
+		"reviewer_discord": {"eve_dc"},
+		"reviewer_model":   {"claude-opus-5.5"},
+	})
+	if eCode != http.StatusBadRequest {
+		t.Fatalf("non-member issuing reviewer token: want 400, got %d", eCode)
+	}
+
+	// Mint reviewer token directly for MCP assertions + a draft token to check cross-scope guards.
+	_, revTok, err := e.st.CreateReviewerAPIToken(bob, "", ws.ID, "alice_dc", "claude-opus-5.5", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, draftTok, err := e.st.CreateAPIToken(derek, "eng", store.TokenScopeDraft, ws.ID, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Strict MCP sandboxing: reviewer token ONLY sees the 5 worker tools and cannot call workflow tools.
+	_, listResp := mcpCall(t, e.srv, revTok, "tools/list", nil)
+	toolsSlice, _ := listResp.Result.(map[string]any)["tools"].([]any)
+	if len(toolsSlice) != 5 {
+		t.Fatalf("expected exactly 5 sandboxed tools for reviewer token, got %d: %+v", len(toolsSlice), toolsSlice)
+	}
+	wfErr, _, wfRaw := mcpToolCall(t, e.srv, revTok, "get_workflow", map[string]any{"workspace": "o/r"})
+	if !wfErr || !strings.Contains(wfRaw, "reviewer-scoped tokens may only call review-worker tools") {
+		t.Fatalf("reviewer token should be denied get_workflow: err=%v raw=%s", wfErr, wfRaw)
+	}
+	_, resResp := mcpCall(t, e.srv, revTok, "resources/read", map[string]any{"uri": mcpGuideURI})
+	if resResp.Error == nil {
+		t.Fatalf("reviewer token should be denied resources/read")
+	}
+	// Draft token cannot claim review jobs.
+	dClaimErr, _, _ := mcpToolCall(t, e.srv, draftTok, "claim_review_job", map[string]any{})
+	if !dClaimErr {
+		t.Fatalf("draft token must not be allowed to claim review jobs")
+	}
+
+	// 3. Configure PR canvas: PR Ready -> External Review -> Merge Queue, save live, and run on PR #77.
+	raw := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+	g := workflow.Graph{
+		Nodes: []workflow.Node{
+			{ID: "ev1", Type: "pr_ready", Name: "PR Ready", Settings: raw(workflow.DefaultEvent("pr_ready"))},
+			{ID: "ext1", Type: workflow.ExternalReview, Name: "Frontier External Review", Settings: raw(workflow.ExternalReviewSettings{
+				Instruction:   "Review PR #{pr:number}: {pr:title}",
+				Goal:          "Return Recommendation: Ready To Merge or Changes Requested.",
+				AllowedModels: "claude-opus-5.5, gemini-4-neon",
+				TimeoutHours:  4,
+				LeaseMinutes:  20,
+				OutputTo:      "final_review",
+			})},
+			{ID: "mq1", Type: workflow.MergeQueue, Name: "Merge Queue", Settings: raw(workflow.MergeQueueSettings{
+				ReviewReport:  "{input.report}",
+				ReviewSummary: "{input.summary}",
+				Trial:         false,
+			})},
+		},
+		Links: []workflow.Link{
+			{From: "ev1", Out: "out", To: "ext1", In: "in"},
+			{From: "ext1", Out: "completed", To: "mq1", In: "in"},
+		},
+	}
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(raw(g)), derek); err != nil {
+		t.Fatal(err)
+	}
+	const sha = "abcd1234abcd1234abcd1234abcd1234abcd1234"
+	now := time.Now().UTC()
+	_ = e.st.SaveItem(ws.ID, store.Item{
+		Number: 77, Kind: "pr", Title: "Optimize FP8 decode", Body: "Improves FP8 throughput by 12%.",
+		State: "open", Author: "contrib", HeadSHA: sha, Created: now, Updated: now,
+	}, nil)
+	_ = e.st.SavePull(ws.ID, 77, store.PullInfo{State: "open", Base: "main", HeadRef: "fp8", HeadSHA: sha})
+	_ = e.st.SaveFiles(ws.ID, 77, []store.ItemFile{{Path: "kernels/fp8.cu", Status: "modified", Additions: 25, Deletions: 4}})
+
+	e.ui.gh = &recordingMergeGH{conflicts: []github.OpenPRConflict{{
+		Number: 77, Title: "Optimize FP8 decode", Body: "Improves FP8 throughput by 12%.",
+		Author: "contrib", HeadSHA: sha, BaseRef: "main",
+	}}}
+	runID, err := e.st.StartWorkflowRun(store.WorkflowRun{
+		WorkspaceID: ws.ID, Kind: workflow.PR, EventNode: "ev1", Item: 77, HeadSHA: sha, Graph: string(raw(g)),
+	}, []string{"ev1", "ext1", "mq1"}, derek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, err := e.ui.runState(t.Context(), runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.ui.launch(rs)
+
+	// Wait until External Review opens the review job and pauses in waiting state.
+	waitFor(t, "external review job open", func() bool {
+		jobs, _ := e.st.ListReviewJobs(ws.ID, "open", 10)
+		return len(jobs) == 1 && jobs[0].ItemNumber == 77
+	})
+
+	// 4. Reviewer lists, claims (getting self-contained packet), heartbeats, and submits via MCP.
+	ljErr, ljRes, ljRaw := mcpToolCall(t, e.srv, revTok, "list_review_jobs", map[string]any{})
+	if ljErr || ljRes["count"].(float64) != 1 {
+		t.Fatalf("list_review_jobs: err=%v res=%v raw=%s", ljErr, ljRes, ljRaw)
+	}
+	clErr, clRes, clRaw := mcpToolCall(t, e.srv, revTok, "claim_review_job", map[string]any{})
+	if clErr || clRes["claimed"] != true {
+		t.Fatalf("claim_review_job: err=%v res=%v raw=%s", clErr, clRes, clRaw)
+	}
+	jobID := int64(clRes["job_id"].(float64))
+	if !strings.Contains(clRes["instruction"].(string), "Optimize FP8 decode") ||
+		!strings.Contains(clRes["charter"].(string), "fast and deterministic") ||
+		clRes["agreed_model"] != "claude-opus-5.5" ||
+		clRes["reviewer_discord"] != "alice_dc" {
+		t.Fatalf("unexpected claimed review packet: %+v", clRes)
+	}
+	hbErr, _, hbRaw := mcpToolCall(t, e.srv, revTok, "heartbeat_review_job", map[string]any{"job_id": jobID, "extend_minutes": 25})
+	if hbErr {
+		t.Fatalf("heartbeat_review_job: %s", hbRaw)
+	}
+	subErr, subRes, subRaw := mcpToolCall(t, e.srv, revTok, "submit_review_job", map[string]any{
+		"job_id":  jobID,
+		"summary": "### Recommendation: Ready To Merge\n\nClean FP8 kernel optimization.",
+		"report":  "### Recommendation: Ready To Merge\n\nVerified alignment and bounds in `kernels/fp8.cu`.\n\n- **Blockers:** 0 · **Should fix:** 0 · **Nits:** 0",
+		"model":   "claude-opus-5.5",
+	})
+	if subErr || subRes["submitted"] != true {
+		t.Fatalf("submit_review_job: err=%v res=%v raw=%s", subErr, subRes, subRaw)
+	}
+
+	// 5. Paused workflow resumes automatically and publishes to Merge Queue with agreed model attribution!
+	waitFor(t, "workflow run done after external review", func() bool {
+		r, err := e.st.WorkflowRun(runID)
+		return err == nil && r.Status == "done"
+	})
+	qs, err := e.st.GetPRQueueState(ws.ID, 77)
+	if err != nil {
+		t.Fatalf("GetPRQueueState: %v", err)
+	}
+	if qs.Model != "claude-opus-5.5" || !strings.Contains(qs.ReviewReport, "Verified alignment and bounds") {
+		t.Fatalf("expected pr_queue_state populated from external review; got %+v", qs)
+	}
+	c, err := e.st.CaseByNumber(ws.ID, 77)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals, _ := e.st.CaseValues(c.UUID)
+	if vals["frontier_external_review.reviewer"] != "alice_dc" || vals["frontier_external_review.model"] != "claude-opus-5.5" {
+		t.Fatalf("expected case tags frontier_external_review.reviewer & frontier_external_review.model; got %+v", vals)
 	}
 }

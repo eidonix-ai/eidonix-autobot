@@ -1,0 +1,23 @@
+{{define "content"}}
+<div class="modal-head"><h2>{{.Type.Label}}</h2><button class="close" type="button" data-close aria-label="Close">✕</button></div>
+{{with .Error}}<p class="error">{{.}}</p>{{end}}
+<form method="post" action="{{.Action}}" class="stack wide node-form step-form">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="version" value="">
+  <div class="row">
+    <label>Name <input name="name" value="{{.Name}}" maxlength="60" required autocomplete="off"></label>
+    <label>Timeout (hours) <input type="number" name="timeout_hours" min="1" max="168" value="{{.S.TimeoutHours}}"></label>
+    <label>Claim lease (min) <input type="number" name="lease_minutes" min="5" max="120" value="{{.S.LeaseMinutes}}"></label>
+  </div>
+  {{template "tagline" .}}
+  <label><span class="lbl">Allowed reviewer models <span class="info" tabindex="0" data-tip="Optional comma-separated list of agreed reviewer token models allowed to claim this job (e.g. gemini-4-neon, claude-opus-5.5, gpt-6.2-astra). Leave blank to allow any reviewer token for this workspace.">ⓘ</span></span>
+    <input name="allowed_models" value="{{.S.AllowedModels}}" maxlength="400" placeholder="Blank = any reviewer token (e.g. gemini-4-neon, claude-opus-5.5)" autocomplete="off"></label>
+  <label><span class="lbl">Goal <span class="info" tabindex="0" data-tip="Short description of the expected deliverable and verdict format sent to the external reviewer's agent.">ⓘ</span></span>
+    <input name="goal" value="{{.S.Goal}}" maxlength="1000" autocomplete="off"></label>
+  <label><span class="lbl">Review instructions <span class="info" tabindex="0" data-tip="Rendered prompt handed to the trusted reviewer's local agent on claim_review_job (alongside the PR diff, touched files, and workspace charter). Ports: completed (submitted) and timed_out (wire to an API fallback Agent if desired).">ⓘ</span></span>
+    <textarea name="instruction" rows="8" class="code" spellcheck="false" required>{{.S.Instruction}}</textarea></label>
+  <label class="check"><input type="checkbox" name="no_case_entry"{{if .S.NoCaseEntry}} checked{{end}}> Do not write to the case file (keep tags in memory for this run only)</label>
+  {{template "tags" .}}
+  <div class="row"><button>Save</button><button type="button" class="secondary" data-close>Cancel</button></div>
+</form>
+{{end}}

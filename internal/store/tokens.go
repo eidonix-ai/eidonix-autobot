@@ -14,29 +14,32 @@ import (
 
 // API token scopes for MCP and programmatic agent access.
 const (
-	TokenScopeRead  = "read"  // inspect workspaces, workflows, runs, transcripts, cases
-	TokenScopeDraft = "draft" // read + edit draft snapshots / non-live canvases + dry runs + charter
-	TokenScopeLive  = "live"  // draft + promote drafts to live / modify live workflows
+	TokenScopeRead     = "read"     // inspect workspaces, workflows, runs, transcripts, cases
+	TokenScopeDraft    = "draft"    // read + edit draft snapshots / non-live canvases + dry runs + charter
+	TokenScopeLive     = "live"     // draft + promote drafts to live / modify live workflows
+	TokenScopeReviewer = "reviewer" // strictly sandboxed to claiming & submitting external review jobs for one workspace
 )
 
 // ValidTokenScope reports whether scope is one of the supported API token scopes.
 func ValidTokenScope(scope string) bool {
-	return scope == TokenScopeRead || scope == TokenScopeDraft || scope == TokenScopeLive
+	return scope == TokenScopeRead || scope == TokenScopeDraft || scope == TokenScopeLive || scope == TokenScopeReviewer
 }
 
 // APIToken is a personal access token belonging to an Autobot user. Its raw secret is never stored.
 type APIToken struct {
-	ID            int64
-	UserID        int64
-	Name          string
-	Prefix        string
-	Scope         string
-	WorkspaceID   int64  // 0 means all workspaces the user may access
-	WorkspaceName string // filled when WorkspaceID > 0
-	CreatedAt     time.Time
-	ExpiresAt     time.Time // zero if no expiry
-	LastUsedAt    time.Time // zero if never used
-	RevokedAt     time.Time // zero if active
+	ID              int64
+	UserID          int64
+	Name            string
+	Prefix          string
+	Scope           string
+	WorkspaceID     int64  // 0 means all workspaces the user may access (disallowed for reviewer scope)
+	WorkspaceName   string // filled when WorkspaceID > 0
+	ReviewerDiscord string // Discord username bound to a reviewer-scoped token
+	ReviewerModel   string // agreed frontier model bound to a reviewer-scoped token
+	CreatedAt       time.Time
+	ExpiresAt       time.Time // zero if no expiry
+	LastUsedAt      time.Time // zero if never used
+	RevokedAt       time.Time // zero if active
 }
 
 // Active reports whether the token is neither revoked nor expired.
@@ -48,6 +51,11 @@ func (t APIToken) Active() bool {
 		return false
 	}
 	return true
+}
+
+// IsReviewer reports whether this token is a sandboxed external-reviewer worker token.
+func (t APIToken) IsReviewer() bool {
+	return t.Scope == TokenScopeReviewer
 }
 
 // CanDraft reports whether the token may edit drafts, update charters, and run dry runs.
@@ -62,6 +70,9 @@ func (t APIToken) CanLive() bool {
 
 // AllowsWorkspace reports whether the token may access workspaceID (given user auth already passed).
 func (t APIToken) AllowsWorkspace(workspaceID int64) bool {
+	if t.IsReviewer() {
+		return t.WorkspaceID > 0 && t.WorkspaceID == workspaceID
+	}
 	return t.WorkspaceID == 0 || t.WorkspaceID == workspaceID
 }
 
@@ -73,15 +84,48 @@ func hashAPIToken(raw string) string {
 // CreateAPIToken mints a new personal access token for user and returns the record plus the raw
 // token string (shown once to the user). ttlDays == 0 means no expiration.
 func (s *Store) CreateAPIToken(user *User, name, scope string, workspaceID int64, ttlDays int) (*APIToken, string, error) {
+	return s.createAPIToken(user, name, scope, workspaceID, "", "", ttlDays)
+}
+
+// CreateReviewerAPIToken mints a workspace-scoped external-reviewer MCP token bound to a trusted
+// reviewer's Discord username and agreed model. Any logged-in member who can view the workspace
+// may issue one.
+func (s *Store) CreateReviewerAPIToken(user *User, name string, workspaceID int64, reviewerDiscord, reviewerModel string, ttlDays int) (*APIToken, string, error) {
+	return s.createAPIToken(user, name, TokenScopeReviewer, workspaceID, reviewerDiscord, reviewerModel, ttlDays)
+}
+
+func (s *Store) createAPIToken(user *User, name, scope string, workspaceID int64, reviewerDiscord, reviewerModel string, ttlDays int) (*APIToken, string, error) {
 	if user == nil {
 		return nil, "", invalid("Sign in to create a token.")
+	}
+	if !ValidTokenScope(scope) {
+		return nil, "", invalid("Choose a valid scope: read, draft, live, or reviewer.")
+	}
+	reviewerDiscord = strings.TrimPrefix(strings.TrimSpace(reviewerDiscord), "@")
+	reviewerModel = strings.TrimSpace(reviewerModel)
+	if scope == TokenScopeReviewer {
+		if workspaceID <= 0 {
+			return nil, "", invalid("Reviewer tokens must be scoped to a specific workspace.")
+		}
+		if reviewerDiscord == "" || utf8.RuneCountInString(reviewerDiscord) > 64 || strings.ContainsFunc(reviewerDiscord, unicode.IsControl) {
+			return nil, "", invalid("Enter the reviewer's Discord username (up to 64 characters).")
+		}
+		if reviewerModel == "" || utf8.RuneCountInString(reviewerModel) > 120 || strings.ContainsFunc(reviewerModel, unicode.IsControl) {
+			return nil, "", invalid("Enter the agreed model name (up to 120 characters, e.g. gemini-4-neon or claude-opus-5.5).")
+		}
+		if strings.TrimSpace(name) == "" {
+			name = "Reviewer @" + reviewerDiscord + " (" + reviewerModel + ")"
+			if utf8.RuneCountInString(name) > 80 {
+				name = string([]rune(name)[:80])
+			}
+		}
+	} else {
+		reviewerDiscord = ""
+		reviewerModel = ""
 	}
 	name = strings.TrimSpace(name)
 	if name == "" || utf8.RuneCountInString(name) > 80 || strings.ContainsFunc(name, unicode.IsControl) {
 		return nil, "", invalid("Give the token a name of up to 80 characters, such as Claude Code.")
-	}
-	if !ValidTokenScope(scope) {
-		return nil, "", invalid("Choose a valid scope: read, draft, or live.")
 	}
 	if ttlDays < 0 || ttlDays > 365 {
 		return nil, "", invalid("Expiration must be between 0 (never) and 365 days.")
@@ -123,8 +167,8 @@ func (s *Store) CreateAPIToken(user *User, name, scope string, workspaceID int64
 	if ttlDays > 0 {
 		exp = ts + int64(ttlDays)*86400
 	}
-	res, err := s.db.Exec(`INSERT INTO api_tokens (user_id, name, prefix, token_hash, scope, workspace_id, created_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, user.ID, name, prefix, hashAPIToken(raw), scope, workspaceID, ts, exp)
+	res, err := s.db.Exec(`INSERT INTO api_tokens (user_id, name, prefix, token_hash, scope, workspace_id, reviewer_discord, reviewer_model, created_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, user.ID, name, prefix, hashAPIToken(raw), scope, workspaceID, reviewerDiscord, reviewerModel, ts, exp)
 	if err != nil {
 		return nil, "", err
 	}
@@ -143,7 +187,7 @@ func scanAPIToken(row scanner) (*APIToken, error) {
 	var t APIToken
 	var created, expires, lastUsed, revoked int64
 	var wsName sql.NullString
-	err := row.Scan(&t.ID, &t.UserID, &t.Name, &t.Prefix, &t.Scope, &t.WorkspaceID, &wsName, &created, &expires, &lastUsed, &revoked)
+	err := row.Scan(&t.ID, &t.UserID, &t.Name, &t.Prefix, &t.Scope, &t.WorkspaceID, &wsName, &t.ReviewerDiscord, &t.ReviewerModel, &created, &expires, &lastUsed, &revoked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -164,7 +208,7 @@ func scanAPIToken(row scanner) (*APIToken, error) {
 	return &t, nil
 }
 
-const apiTokenSelect = `SELECT t.id, t.user_id, t.name, t.prefix, t.scope, t.workspace_id, w.name, t.created_at, t.expires_at, t.last_used_at, t.revoked_at
+const apiTokenSelect = `SELECT t.id, t.user_id, t.name, t.prefix, t.scope, t.workspace_id, w.name, t.reviewer_discord, t.reviewer_model, t.created_at, t.expires_at, t.last_used_at, t.revoked_at
 	FROM api_tokens t LEFT JOIN workspaces w ON w.id = t.workspace_id`
 
 func (s *Store) apiTokenByID(id int64) (*APIToken, error) {

@@ -136,7 +136,7 @@ func mcpToolDefinitions() []map[string]any {
 						"properties": map[string]any{
 							"op":       strProp("Operation: update_node | add_node | delete_node | add_link | remove_link | set_defaults"),
 							"node_id":  strProp("Node ID (for update_node, delete_node, optional for add_node)"),
-							"type":     strProp("Node type for add_node (agent, decision, classify, condition, junction, model_override, post, apply_labels, case_entry, approval, ...)"),
+							"type":     strProp("Node type for add_node (agent, decision, classify, condition, junction, model_override, post, apply_labels, case_entry, approval, external_review, merge_queue, close_pr, ...)"),
 							"name":     strProp("Node display name"),
 							"x":        intProp("Optional X coordinate for add_node"),
 							"y":        intProp("Optional Y coordinate for add_node"),
@@ -190,12 +190,37 @@ func mcpToolDefinitions() []map[string]any {
 				"wait_seconds":  intProp("Optional seconds to wait (0..120) for the dry run to finish before returning"),
 			}, "workspace"),
 		},
+		{
+			"name":        "list_review_jobs",
+			"description": "List queued, claimed, or completed external review jobs for a workspace.",
+			"inputSchema": schema(map[string]any{
+				"workspace": strProp("Workspace name (owner/repo)"),
+				"status":    strProp("Status filter: open (default), active, claimed, completed, timed_out, cancelled, or all"),
+				"limit":     intProp("Max jobs to return (default 50, max 100)"),
+			}, "workspace"),
+		},
 	}
 }
 
 func (s *Server) callMCPTool(ctx context.Context, auth *mcpAuth, name string, rawArgs json.RawMessage) (any, error) {
 	if len(rawArgs) == 0 {
 		rawArgs = json.RawMessage(`{}`)
+	}
+	if auth.tok.IsReviewer() {
+		switch name {
+		case "list_review_jobs":
+			return s.mcpListReviewJobs(auth, rawArgs)
+		case "claim_review_job":
+			return s.mcpClaimReviewJob(ctx, auth, rawArgs)
+		case "heartbeat_review_job":
+			return s.mcpHeartbeatReviewJob(auth, rawArgs)
+		case "submit_review_job":
+			return s.mcpSubmitReviewJob(auth, rawArgs)
+		case "release_review_job":
+			return s.mcpReleaseReviewJob(auth, rawArgs)
+		default:
+			return nil, fmt.Errorf("reviewer-scoped tokens may only call review-worker tools (list_review_jobs, claim_review_job, heartbeat_review_job, submit_review_job, release_review_job); %q is not permitted", name)
+		}
 	}
 	switch name {
 	case "list_workspaces":
@@ -214,6 +239,10 @@ func (s *Server) callMCPTool(ctx context.Context, auth *mcpAuth, name string, ra
 		return s.mcpGetAgentRun(auth, rawArgs)
 	case "get_case":
 		return s.mcpGetCase(auth, rawArgs)
+	case "list_review_jobs":
+		return s.mcpListReviewJobs(auth, rawArgs)
+	case "claim_review_job", "heartbeat_review_job", "submit_review_job", "release_review_job":
+		return nil, errors.New("claiming and submitting external review jobs requires a reviewer-scoped MCP token bound to a Discord username and agreed model")
 	case "manage_drafts":
 		return s.mcpManageDrafts(auth, rawArgs)
 	case "edit_workflow":
@@ -1607,6 +1636,8 @@ func defaultSettingsForMCP(typ, kind string) any {
 		return workflow.DefaultCondition()
 	case workflow.Approval:
 		return workflow.DefaultApproval(kind)
+	case workflow.ExternalReview:
+		return workflow.DefaultExternalReview(kind)
 	case workflow.ModelOverride:
 		return workflow.DefaultModelOverride()
 	case workflow.TestRun:

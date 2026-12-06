@@ -155,6 +155,7 @@ var Types = []NodeType{
 	{Type: Condition, Label: "Condition"},
 	{Type: TestRun, Label: "Test Run", OnlyItems: true},
 	{Type: Approval, Label: "Human Approval", OnlyItems: true},
+	{Type: ExternalReview, Label: "External Review", OnlyItems: true},
 	{Type: Loop, Label: "Loop"},
 	{Type: OpenPR, Label: "Open PR", OnlyItems: true},
 	{Type: ClosePR, Kind: PR, Label: "Close PR", OnlyItems: true},
@@ -277,6 +278,8 @@ func Outputs(n Node) []string {
 		return []string{"passed", "failed"}
 	case Approval:
 		return []string{"approved", "denied", "timed_out"}
+	case ExternalReview:
+		return []string{"completed", "timed_out"}
 	case Loop:
 		return []string{"limit"}
 	}
@@ -372,6 +375,8 @@ func (g Graph) Check(kind string) error {
 			_, err = SettingsOf(n, DefaultTestRun())
 		case Approval:
 			_, err = SettingsOf(n, DefaultApproval(kind))
+		case ExternalReview:
+			_, err = SettingsOf(n, DefaultExternalReview(kind))
 		case Loop:
 			_, err = SettingsOf(n, DefaultLoop())
 		case OpenPR:
