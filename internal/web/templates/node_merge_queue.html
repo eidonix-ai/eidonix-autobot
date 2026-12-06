@@ -6,7 +6,7 @@
   <input type="hidden" name="version" value="">
   <label>Name <input name="name" value="{{.Name}}" maxlength="60" required autocomplete="off"></label>
   {{template "tagline" .}}
-  <p class="hint">Publishes this PR's structured review outputs to the <strong>Merge Ready</strong> dashboard (and optionally to a Discord channel via this workspace's attached Discord bot). Or leave <strong>Review report</strong> blank and set <strong>Follow-up answer</strong> to append an additive <em>Frontier Follow-up</em> drawer without overwriting the existing review.</p>
+  <p class="hint">Publishes this PR's structured review outputs to the <strong>Merge Ready</strong> dashboard (and optionally to a Discord channel via this workspace's attached Discord bot). Leave <strong>Review report</strong> blank to run in <em>additive mode</em>: set <strong>Test recommendation</strong> (from the PR review flow), <strong>Test report</strong> (from the Testing canvas), or <strong>Follow-up answer</strong> (from PR Follow-up) without overwriting the main review.</p>
   <label>Review report (for main review) <input name="review_report" value="{{.S.ReviewReport}}" class="code" spellcheck="false" placeholder="{input.report}"></label>
   <label>Review summary (optional) <input name="review_summary" value="{{.S.ReviewSummary}}" class="code" spellcheck="false" placeholder="{re_review_summary} or {post_summary}"></label>
   <label>Value proposition (optional) <input name="value_prop" value="{{.S.ValueProp}}" class="code" spellcheck="false" placeholder="{value_proposition.report}"></label>
@@ -14,7 +14,8 @@
     <label>Merge risk (optional) <input name="merge_risk" value="{{.S.MergeRisk}}" class="code" spellcheck="false" placeholder="{merge_risk}"></label>
     <label>Author context (optional) <input name="author_context" value="{{.S.AuthorContext}}" class="code" spellcheck="false" placeholder="{explore.summary}"></label>
   </div>
-  <label>Test report (optional) <input name="test_report" value="{{.S.TestReport}}" class="code" spellcheck="false" placeholder="{test_engineer.report}"></label>
+  <label>Test recommendation (optional — Experimental Testing summary drawer) <input name="test_recommendation" value="{{.S.TestRecommendation}}" class="code" spellcheck="false" placeholder="{test_recommendation.report}"></label>
+  <label>Test report (optional — completed Testing canvas report) <input name="test_report" value="{{.S.TestReport}}" class="code" spellcheck="false" placeholder="{test_engineer.report}"></label>
   <label>Follow-up answer (optional — appends a collapsible follow-up drawer) <input name="follow_up" value="{{.S.FollowUp}}" class="code" spellcheck="false" placeholder="{input.report}"></label>
   {{template "tags" .}}
   <fieldset>

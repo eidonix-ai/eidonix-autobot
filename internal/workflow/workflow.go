@@ -20,9 +20,14 @@ import (
 const (
 	PR      = "pr"
 	Issue   = "issue"
+	Testing = "testing" // dedicated hardware/regression testing workflow canvas for pull requests
 	Discord = "discord"
 	LFA     = "lfa" // Large Feature Addition tab, organized into user-defined pages ("lfa:<pageID>")
 )
+
+// IsPRKind reports whether kind operates on pull requests (either the main PR review canvas or the
+// dedicated Testing canvas).
+func IsPRKind(kind string) bool { return kind == PR || kind == Testing }
 
 // DiscordMention is the event node that triggers when someone @mentions the bot in Discord.
 const DiscordMention = "discord_mention"
@@ -37,6 +42,15 @@ const PRConflict = "pr_conflict"
 // PRFollowUp is the on-demand event node triggered when a maintainer submits a targeted question
 // via "Ask Frontier Follow-up" on the Merge Ready dashboard.
 const PRFollowUp = "pr_followup"
+
+// TestRequested and TestRecommended are the entry-point event blocks on the dedicated Testing
+// workflow canvas. TestRequested fires on demand when a maintainer clicks "Send to Testing" on
+// /merge-ready; TestRecommended fires automatically (when placed and linked on a live Testing
+// canvas) whenever a PR review's Merge Queue block publishes a non-empty test recommendation.
+const (
+	TestRequested   = "test_requested"
+	TestRecommended = "test_recommended"
+)
 
 // IsLFA reports whether kind is the LFA tab or one of its pages ("lfa:<pageID>").
 func IsLFA(kind string) bool { return kind == LFA || strings.HasPrefix(kind, LFA+":") }
@@ -75,13 +89,15 @@ const (
 func IsBacklogEvent(typ string) bool { return typ == PRBacklog || typ == IssueBacklog }
 
 // Kinds lists the workflow kinds in tab order.
-var Kinds = []string{PR, Issue, Discord, LFA}
+var Kinds = []string{PR, Issue, Testing, Discord, LFA}
 
 // KindLabel names a kind for a tab.
 func KindLabel(kind string) string {
 	switch BaseKind(kind) {
 	case PR:
 		return "Pull requests"
+	case Testing:
+		return "Testing"
 	case Discord:
 		return "Discord"
 	case LFA:
@@ -95,11 +111,22 @@ func KindLabel(kind string) string {
 type NodeType struct {
 	Type      string   `json:"type"`
 	Kind      string   `json:"kind"` // the workflow it belongs to; "" for steps, which go in any
+	AlsoKinds []string `json:"-"`    // additional workflow kinds where this node type is allowed
 	Label     string   `json:"label"`
 	Event     bool     `json:"event"`   // starts a chain: no input
-	OnlyItems bool     `json:"-"`       // PR and Issue workflows only (uses a GitHub item or case file)
+	OnlyItems bool     `json:"-"`       // PR/Issue/Testing workflows only (uses a GitHub item or case file)
 	Hidden    bool     `json:"-"`       // no longer offered when placing a block
 	Outputs   []string `json:"outputs"` // a new node's outputs, filled by TypesFor
+}
+
+func (t NodeType) allowedIn(base string) bool {
+	if t.OnlyItems && base == Discord {
+		return false
+	}
+	if t.Kind == "" || t.Kind == base {
+		return true
+	}
+	return has(t.AlsoKinds, base)
 }
 
 // Types are every node type, in menu order.
@@ -113,6 +140,8 @@ var Types = []NodeType{
 	{Type: PRFollowUp, Kind: PR, Label: "PR Follow-up", Event: true},
 	{Type: "issue_opened", Kind: Issue, Label: "Issue Opened", Event: true},
 	{Type: IssueBacklog, Kind: Issue, Label: "Issue Backlog", Event: true},
+	{Type: TestRequested, Kind: Testing, Label: "Test Requested", Event: true},
+	{Type: TestRecommended, Kind: Testing, Label: "Test Recommended", Event: true},
 	{Type: DiscordMention, Kind: Discord, Label: "Discord Mention", Event: true},
 	{Type: LFAKickOff, Kind: LFA, Label: "Kick Off", Event: true},
 	{Type: Agent, Label: "Agent"},
@@ -120,7 +149,7 @@ var Types = []NodeType{
 	{Type: Classify, Label: "Classify"},
 	{Type: CaseEntry, Label: "Case Entry", OnlyItems: true},
 	{Type: Post, Label: "Post"},
-	{Type: MergeQueue, Kind: PR, Label: "Merge Queue", OnlyItems: true},
+	{Type: MergeQueue, Kind: PR, AlsoKinds: []string{Testing}, Label: "Merge Queue", OnlyItems: true},
 	{Type: DiscordDM, Label: "Send Discord DM", OnlyItems: true},
 	{Type: ApplyLabels, Label: "Apply Labels", OnlyItems: true},
 	{Type: Condition, Label: "Condition"},
@@ -142,7 +171,7 @@ func TypesFor(kind string) []NodeType {
 	base := BaseKind(kind)
 	var out []NodeType
 	for _, t := range Types {
-		if (t.Kind == base || t.Kind == "") && !t.Hidden && !(t.OnlyItems && base == Discord) {
+		if t.allowedIn(base) && !t.Hidden {
 			t.Outputs = Outputs(Node{Type: t.Type})
 			out = append(out, t)
 		}
@@ -290,7 +319,7 @@ const MaxNodes = 100
 // up is allowed; it cannot run), and links without loops between ports the nodes have.
 func (g Graph) Check(kind string) error {
 	base := BaseKind(kind)
-	if base != PR && base != Issue && base != Discord && base != LFA {
+	if base != PR && base != Issue && base != Testing && base != Discord && base != LFA {
 		return fmt.Errorf("no workflow kind %q", kind)
 	}
 	if len(g.Nodes) > MaxNodes {
@@ -299,7 +328,7 @@ func (g Graph) Check(kind string) error {
 	byID := map[string]Node{}
 	for _, n := range g.Nodes {
 		t, ok := TypeOf(n.Type)
-		if !ok || (t.Kind != base && t.Kind != "") || (t.OnlyItems && base == Discord) {
+		if !ok || !t.allowedIn(base) {
 			return fmt.Errorf("a %s workflow has no node type %q", KindLabel(kind), n.Type)
 		}
 		if !idRE.MatchString(n.ID) {

@@ -144,8 +144,8 @@ func (s *Server) pollRound(ctx context.Context) {
 	byWS := map[int64][]store.LiveWorkflow{}
 	var order []int64
 	for _, w := range live {
-		if w.Kind == workflow.Discord || workflow.IsLFA(w.Kind) {
-			continue // Discord uses Gateway; LFA pages are manual Kick Off runs
+		if w.Kind == workflow.Discord || w.Kind == workflow.Testing || workflow.IsLFA(w.Kind) {
+			continue // Discord uses Gateway; Testing triggers on demand/recommendation; LFA pages are manual Kick Off runs
 		}
 		if _, ok := byWS[w.WorkspaceID]; !ok {
 			order = append(order, w.WorkspaceID)

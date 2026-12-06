@@ -579,7 +579,7 @@ func (s *Server) WarmMergeGates(ctx context.Context) {
 		}
 		var ready []store.MergeReadyItem
 		for _, it := range rawItems {
-			verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
+			verdict, _ := effectiveMergeVerdict(it)
 			if verdict == "ready" && !prIsStale(it.HeadSHA, it.ReviewedSHA) {
 				ready = append(ready, it)
 			}
@@ -686,12 +686,21 @@ type mergeCard struct {
 	GitHubGatePills     []gatePill
 	PurposePlain        string // 2-line plain-English purpose of the PR
 	AssessmentLine      string // e.g. "gemini-4-neon reviewed, ready to merge"
-	HasTests            bool
-	TestRunID           int64
-	TestRunURL          string
-	TestState           string
-	TestStateTone       string // "ok", "bad", "warn", "muted"
-	TestHTML            template.HTML
+	HasTests                bool
+	ShowExperimentalTesting bool
+	TestRecommended         bool
+	TestRecommendationHTML  template.HTML
+	TestOutcome             string // "passed", "failed", "running", "recommended", ""
+	TestAlreadyPassed       bool
+	TestFailed              bool
+	ActiveTestRunID         int64
+	ActiveTestRunURL        string
+	ActiveTestRunStatus     string
+	TestRunID               int64
+	TestRunURL              string
+	TestState               string
+	TestStateTone           string // "ok", "bad", "warn", "muted"
+	TestHTML                template.HTML
 	Findings            []findingStat
 	BlockersCount       int
 	BlockersHTML        template.HTML
@@ -1175,10 +1184,52 @@ func summarizeTouches(files []store.ItemFile) []string {
 	return order
 }
 
+// workspaceTestingHardware resolves enabled & online test hardware for a workspace's dedicated
+// Testing canvas (checking machine filters on any Agent/TestRun nodes in g; if none filter
+// specific machines, all enabled & online workspace machines qualify).
+func (s *Server) workspaceTestingHardware(ws *store.Workspace, g workflow.Graph) []string {
+	views, err := s.machineViews(ws)
+	if err != nil || len(views) == 0 {
+		return nil
+	}
+	allowedSet := map[int64]bool{}
+	hasFilter := false
+	for _, n := range g.Nodes {
+		switch n.Type {
+		case workflow.Agent:
+			if a, err := s.agentSettings(n, workflow.Testing); err == nil && len(a.Machines) > 0 {
+				hasFilter = true
+				for _, id := range a.Machines {
+					allowedSet[id] = true
+				}
+			}
+		case workflow.TestRun:
+			if ts, err := workflow.SettingsOf(n, workflow.DefaultTestRun()); err == nil && ts.Machine > 0 {
+				hasFilter = true
+				allowedSet[ts.Machine] = true
+			}
+		}
+	}
+	var online []string
+	for _, mv := range views {
+		if !mv.Enabled || !mv.Online || mv.Live.Problem != "" {
+			continue
+		}
+		if hasFilter && !allowedSet[mv.ID] {
+			continue
+		}
+		online = append(online, mv.Name)
+	}
+	return online
+}
+
 // workspaceTestNode returns the workflow's Test Engineer (or TestRun) node and its online
-// suitable hardware names if configured on ws. Returns "" for nodeID if no test step exists, or
-// empty machines slice if no suitable hardware is currently online & healthy.
+// suitable hardware names if configured on ws. Prefers a live dedicated Testing canvas
+// (TestRequested event block) first, falling back to legacy PR-canvas Test Engineer nodes.
 func (s *Server) workspaceTestNode(ws *store.Workspace) (nodeID string, g workflow.Graph, onlineMachines []string) {
+	if evID, tg := s.findTestingEventNode(ws, workflow.TestRequested); evID != "" {
+		return evID, tg, s.workspaceTestingHardware(ws, tg)
+	}
 	_, g, err := s.loadWorkflow(ws, workflow.PR)
 	if err != nil {
 		return "", workflow.Graph{}, nil
@@ -1504,8 +1555,60 @@ func prIsStale(headSHA, reviewedSHA string) bool {
 	return !strings.HasPrefix(headSHA, shortRev)
 }
 
+// shaMatches reports whether artifactSHA applies to headSHA (empty artifactSHA is treated as
+// matching for legacy pre-SHA-stamped records).
+func shaMatches(headSHA, artifactSHA string) bool {
+	if headSHA == "" || artifactSHA == "" {
+		return true
+	}
+	return !prIsStale(headSHA, artifactSHA)
+}
+
+// testOutcomeForItem computes the atomic testing state for it's current commit:
+//   - "failed": hardware test_runs failed/errored OR Test Engineer report explicitly reported FAIL on current SHA
+//   - "running": Testing canvas workflow run or test_runs row is currently queued/running
+//   - "passed": hardware test passed on current SHA
+//   - "recommended": durable optional TestRecommendation exists for current SHA (not yet executed)
+//   - "": no testing activity or recommendation for current SHA
+func testOutcomeForItem(it store.MergeReadyItem) string {
+	runState := strings.ToLower(strings.TrimSpace(it.TestRunState))
+	reportApplies := strings.TrimSpace(it.TestEngineerReport) != "" && shaMatches(it.HeadSHA, it.TestReportSHA)
+	reportOutcome := ""
+	if reportApplies {
+		reportOutcome = it.TestOutcome
+		if reportOutcome == "" {
+			reportOutcome = store.ParseTestReportOutcome(it.TestEngineerReport)
+		}
+	}
+	if runState == "failed" || runState == "error" || reportOutcome == "failed" {
+		return "failed"
+	}
+	if it.ActiveTestRunID > 0 || runState == "running" || runState == "queued" {
+		return "running"
+	}
+	if runState == "passed" || reportOutcome == "passed" || reportApplies {
+		return "passed"
+	}
+	if strings.TrimSpace(it.TestRecommendation) != "" && shaMatches(it.HeadSHA, it.TestRecommendationSHA) {
+		return "recommended"
+	}
+	return ""
+}
+
+// effectiveMergeVerdict combines the code review verdict with any durable test outcome on the
+// current commit so a PR with a failed test outcome can NEVER remain in Ready to merge — it is
+// automatically demoted to changes_requested (rework required to address test failures).
+func effectiveMergeVerdict(it store.MergeReadyItem) (verdict, label string) {
+	verdict, label = parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
+	if verdict == "ready" && testOutcomeForItem(it) == "failed" {
+		return "changes_requested", "Changes requested (test failed)"
+	}
+	return verdict, label
+}
+
 func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, superRef workflow.ModelRef, testInfo wsTestInfo) mergeCard {
-	verdict, vlabel := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
+	verdict, vlabel := effectiveMergeVerdict(it)
+	testOutcome := testOutcomeForItem(it)
 	stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
 	shortSHA := it.HeadSHA
 	if len(shortSHA) > 7 {
@@ -1564,34 +1667,54 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 	verdictPhrase := strings.ToLower(vlabel)
 	if stale {
 		verdictPhrase = "stale — new commits pushed since review"
+	} else if testOutcome == "failed" {
+		verdictPhrase = "rework required — hardware test failed on this commit"
+	} else if verdict == "ready" && testOutcome == "passed" {
+		verdictPhrase = "ready to merge (tests passed)"
+	} else if verdict == "ready" && testOutcome == "running" {
+		verdictPhrase = "ready to merge (optional tests running)"
+	} else if verdict == "ready" && testOutcome == "recommended" {
+		verdictPhrase = "ready to merge (optional testing recommended)"
 	}
 	assessment := vlabel
 	if leadModel != "" {
 		assessment = fmt.Sprintf("%s reviewed, %s", leadModel, verdictPhrase)
+	} else if verdictPhrase != "" {
+		assessment = verdictPhrase
 	}
 
-	hasTests := it.TestRunID > 0 || strings.TrimSpace(it.TestEngineerReport) != ""
+	reportApplies := strings.TrimSpace(it.TestEngineerReport) != "" && shaMatches(it.HeadSHA, it.TestReportSHA)
+	testRecMD := ""
+	if shaMatches(it.HeadSHA, it.TestRecommendationSHA) {
+		testRecMD = strings.TrimSpace(it.TestRecommendation)
+	}
+	hasTests := it.TestRunID > 0 || reportApplies
 	testState := ""
 	testTone := "muted"
 	testRunURL := ""
 	if it.TestRunID > 0 {
 		testRunURL = fmt.Sprintf("%s/test-runs/%d", ws.Path(), it.TestRunID)
-		switch strings.ToLower(it.TestRunState) {
-		case "passed":
-			testState, testTone = "Passed", "ok"
-		case "failed", "error":
-			testState, testTone = "Failed", "bad"
-		case "running", "queued":
-			testState, testTone = "Running", "warn"
-		default:
-			testState = it.TestRunState
-		}
-	} else if strings.TrimSpace(it.TestEngineerReport) != "" {
-		testState, testTone = "Tested", "ok"
 	}
-	testMD := strings.TrimSpace(it.TestEngineerReport)
+	switch testOutcome {
+	case "failed":
+		testState, testTone = "Failed · rework needed", "bad"
+	case "running":
+		testState, testTone = "Running", "warn"
+	case "passed":
+		testState, testTone = "Passed", "ok"
+	case "recommended":
+		testState, testTone = "Testing recommended (optional)", "warn"
+	}
+	testMD := ""
+	if reportApplies {
+		testMD = strings.TrimSpace(it.TestEngineerReport)
+	}
 	if testMD == "" && strings.TrimSpace(it.TestRunSummary) != "" {
 		testMD = strings.TrimSpace(it.TestRunSummary)
+	}
+	activeTestRunURL := ""
+	if it.ActiveTestRunID > 0 {
+		activeTestRunURL = fmt.Sprintf("%s/workflow-runs/%d", ws.Path(), it.ActiveTestRunID)
 	}
 
 	valURL := ""
@@ -1655,14 +1778,23 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		ModelChips:          modelChips,
 		CanSendToTest:       testInfo.canTest && it.LatestRunID > 0,
 		TestHardwareHint:    testInfo.hardwareHint,
-		PurposePlain:        plainPurpose(motivationMD, recMD),
-		AssessmentLine:      assessment,
-		HasTests:            hasTests,
-		TestRunID:           it.TestRunID,
-		TestRunURL:          testRunURL,
-		TestState:           testState,
-		TestStateTone:       testTone,
-		TestHTML:            s.renderMarkdownSafe(testMD),
+		PurposePlain:            plainPurpose(motivationMD, recMD),
+		AssessmentLine:          assessment,
+		HasTests:                hasTests,
+		ShowExperimentalTesting: hasTests || testRecMD != "" || it.ActiveTestRunID > 0,
+		TestRecommended:         testRecMD != "",
+		TestRecommendationHTML:  s.renderMarkdownSafe(testRecMD),
+		TestOutcome:             testOutcome,
+		TestAlreadyPassed:       testOutcome == "passed",
+		TestFailed:              testOutcome == "failed",
+		ActiveTestRunID:         it.ActiveTestRunID,
+		ActiveTestRunURL:        activeTestRunURL,
+		ActiveTestRunStatus:     it.ActiveTestRunStatus,
+		TestRunID:               it.TestRunID,
+		TestRunURL:              testRunURL,
+		TestState:               testState,
+		TestStateTone:           testTone,
+		TestHTML:                s.renderMarkdownSafe(testMD),
 		Findings:            findings,
 		BlockersCount:       blockersCnt,
 		BlockersHTML:        s.renderMarkdownSafe(blockersMD),
@@ -1877,7 +2009,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		if wsByID[it.WorkspaceID] == nil {
 			continue
 		}
-		verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
+		verdict, _ := effectiveMergeVerdict(it)
 		if verdict == "ready" && !prIsStale(it.HeadSHA, it.ReviewedSHA) {
 			readyCandidates = append(readyCandidates, it)
 		}
@@ -1937,7 +2069,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			continue
 		}
 		repoTotals[it.WorkspaceName]++
-		verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
+		verdict, _ := effectiveMergeVerdict(it)
 		stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
 		gateKey := fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)
 		prURL := fmt.Sprintf("https://github.com/%s/pull/%d", it.WorkspaceName, it.Number)
@@ -2548,9 +2680,27 @@ func (s *Server) sendPRToTesting(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Redirect(w, r, back+sep+"error="+url.QueryEscape(msg), http.StatusSeeOther)
 	}
+	// Prefer the dedicated Testing canvas (Test Requested event block) when live and linked;
+	// fall back to legacy mid-graph PR Test Engineer cloning only for unmigrated workspaces.
+	if evID, tg := s.findTestingEventNode(ws, workflow.TestRequested); evID != "" {
+		online := s.workspaceTestingHardware(ws, tg)
+		if len(online) == 0 {
+			redirectErr("No suitable testing hardware is currently online for this workspace.")
+			return
+		}
+		note := strings.TrimSpace(r.PostForm.Get("note"))
+		id, terr := s.startTestingWorkflow(r.Context(), ws, evID, num, note, me(r).Username, me(r))
+		if terr != nil {
+			redirectErr(terr.Error())
+			return
+		}
+		_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("sent pull request #%d to Testing workflow (run #%d)", num, id))
+		http.Redirect(w, r, fmt.Sprintf("%s/workflow-runs/%d", ws.Path(), id), http.StatusSeeOther)
+		return
+	}
 	testNodeID, curG, onlineMachines := s.workspaceTestNode(ws)
 	if testNodeID == "" {
-		redirectErr("No Test Engineer step is configured on this workspace's PR workflow.")
+		redirectErr("No Testing workflow (Test Requested) or Test Engineer step is configured for this workspace.")
 		return
 	}
 	if len(onlineMachines) == 0 {
@@ -2911,7 +3061,7 @@ func (s *Server) upsertMergeForumPost(ctx context.Context, ws *store.Workspace, 
 	if s.facts(ctx, ws).private {
 		return "skipped", nil
 	}
-	verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
+	verdict, _ := effectiveMergeVerdict(it)
 	stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
 	if verdict == "ready" && !stale && (gate == nil || gateMergeableUnknown(gate)) {
 		// Never guess 🟢 Green / 🟡 Yellow when GitHub's live CI/conflict gate could not be resolved yet.
@@ -3161,7 +3311,7 @@ func (s *Server) syncMergeTextChannelOrderedLocked(ctx context.Context, channelI
 		if ws == nil || s.facts(ctx, ws).private {
 			continue
 		}
-		verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
+		verdict, _ := effectiveMergeVerdict(it)
 		stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
 		gate := gatesByKey[fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)]
 		vals, _ := s.st.CaseValues(it.CaseUUID)
@@ -3436,7 +3586,7 @@ func (s *Server) syncMergeTextChannelOrderedLocked(ctx context.Context, channelI
 // notifyMergeReady opens (or updates in place) one Executive Scorecard in the workspace's configured
 // Action-Only Merge Queue channel whenever a live PR review completes as "Ready To Merge".
 func (s *Server) notifyMergeReady(ctx context.Context, rs *runState) {
-	if rs == nil || rs.run == nil || rs.run.DryRun || rs.run.Kind != workflow.PR || rs.run.Item <= 0 {
+	if rs == nil || rs.run == nil || rs.run.DryRun || !workflow.IsPRKind(rs.run.Kind) || rs.run.Item <= 0 {
 		return
 	}
 	forumID, _, _, _ := s.mergeQueueConfig(rs.ws.ID)
@@ -3447,7 +3597,7 @@ func (s *Server) notifyMergeReady(ctx context.Context, rs *runState) {
 	if err != nil {
 		return
 	}
-	verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
+	verdict, _ := effectiveMergeVerdict(*it)
 	var gate *github.PRGate
 	if verdict == "ready" && !prIsStale(it.HeadSHA, it.ReviewedSHA) {
 		gates := s.fetchPRGates(ctx, map[int64]*store.Workspace{rs.ws.ID: rs.ws}, []store.MergeReadyItem{*it}, 15*time.Second)
@@ -3463,7 +3613,7 @@ func (s *Server) notifyMergeReady(ctx context.Context, rs *runState) {
 		if rawItems, rerr := s.st.MergeReadyPRs(wsIDs); rerr == nil {
 			var ready []store.MergeReadyItem
 			for _, rit := range rawItems {
-				rv, _ := parseReviewVerdict(rit.ReviewSummary, rit.ReviewReport)
+				rv, _ := effectiveMergeVerdict(rit)
 				if rv == "ready" && !prIsStale(rit.HeadSHA, rit.ReviewedSHA) {
 					ready = append(ready, rit)
 				}
@@ -3629,7 +3779,7 @@ func (s *Server) syncMergeQueueForWorkspace(ctx context.Context, ws *store.Works
 
 	var readyCandidates []store.MergeReadyItem
 	for _, it := range rawItems {
-		verdict, _ := parseReviewVerdict(it.ReviewSummary, it.ReviewReport)
+		verdict, _ := effectiveMergeVerdict(it)
 		if verdict == "ready" && !prIsStale(it.HeadSHA, it.ReviewedSHA) {
 			readyCandidates = append(readyCandidates, it)
 		}

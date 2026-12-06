@@ -139,6 +139,8 @@ func (s *Server) runRows(ws *store.Workspace, runs []store.WorkflowRun) []runRow
 		}
 		if r.Kind == workflow.Issue {
 			row.Kind = "issue"
+		} else if r.Kind == workflow.Testing {
+			row.Kind = "testing"
 		} else if workflow.IsLFA(r.Kind) {
 			trig := parseLFATrigger(r.TriggerData)
 			row.Kind = cmp.Or(trig.PageTitle, "large feature")

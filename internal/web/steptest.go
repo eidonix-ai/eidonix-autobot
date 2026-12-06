@@ -228,6 +228,7 @@ func (s *Server) runTest(w http.ResponseWriter, r *http.Request) {
 		addSec("Value Proposition", st.ValueProp)
 		addSec("Merge Risk", st.MergeRisk)
 		addSec("Author Context", st.AuthorContext)
+		addSec("Test Recommendation", st.TestRecommendation)
 		addSec("Test Report", st.TestReport)
 		addSec("Frontier Follow-up", st.FollowUp)
 		where := "Would update Merge Ready"

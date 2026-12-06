@@ -291,21 +291,37 @@
         </td>
       </tr>
 
-      {{if .HasTests}}
+      {{if .ShowExperimentalTesting}}
       <tr>
-        <th scope="row">Test Results</th>
+        <th scope="row">Testing <span class="sc-exp-tag">Experimental</span></th>
         <td>
-          <div class="sc-drawer-stack">
-            <details class="sc-drawer-row">
-              <summary>
-                <span class="sc-stat {{.TestStateTone}}">{{.TestState}}</span>
-                Test results{{if gt .TestRunID 0}} (Run #{{.TestRunID}}){{end}}
-              </summary>
-              <div class="sc-drawer-body markdown">
-                {{if .TestRunURL}}<p><a href="{{.TestRunURL}}" target="_blank" rel="noopener noreferrer">Open full test run #{{.TestRunID}} ↗</a></p>{{end}}
-                {{if .TestHTML}}{{.TestHTML}}{{else}}<p class="muted">No detailed test summary recorded.</p>{{end}}
-              </div>
-            </details>
+          <div class="sc-status-grid">
+            <div class="sc-status-row">
+              {{if .TestState}}<span class="sc-stat {{.TestStateTone}}">{{.TestState}}</span>{{end}}
+              {{if .ActiveTestRunURL}}<a class="sc-meta-link" href="{{.ActiveTestRunURL}}" target="_blank" rel="noopener noreferrer">Testing Run #{{.ActiveTestRunID}} ({{.ActiveTestRunStatus}}) ↗</a>{{end}}
+              {{if .TestRunURL}}<a class="sc-meta-link" href="{{.TestRunURL}}" target="_blank" rel="noopener noreferrer">Hardware Run #{{.TestRunID}} ↗</a>{{end}}
+            </div>
+            {{if or .TestRecommendationHTML .HasTests}}
+            <div class="sc-drawer-stack">
+              {{if .TestRecommendationHTML}}
+              <details class="sc-drawer-row">
+                <summary>Test Recommendation (optional)</summary>
+                <div class="sc-drawer-body markdown">{{.TestRecommendationHTML}}</div>
+              </details>
+              {{end}}
+              {{if .HasTests}}
+              <details class="sc-drawer-row"{{if .TestFailed}} open{{end}}>
+                <summary>
+                  Test results{{if gt .TestRunID 0}} (Run #{{.TestRunID}}){{end}}
+                </summary>
+                <div class="sc-drawer-body markdown">
+                  {{if .TestRunURL}}<p><a href="{{.TestRunURL}}" target="_blank" rel="noopener noreferrer">Open full test run #{{.TestRunID}} ↗</a></p>{{end}}
+                  {{if .TestHTML}}{{.TestHTML}}{{else}}<p class="muted">No detailed test summary recorded.</p>{{end}}
+                </div>
+              </details>
+              {{end}}
+            </div>
+            {{end}}
           </div>
         </td>
       </tr>
@@ -381,11 +397,17 @@
         {{end}}
         {{end}}
 
-        {{if .CanSendToTest}}
-        <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/test" style="margin:0">
+        {{if .ActiveTestRunURL}}
+        <a class="button btn-subtle" href="{{.ActiveTestRunURL}}" target="_blank" rel="noopener noreferrer" title="Testing workflow run #{{.ActiveTestRunID}} is currently {{.ActiveTestRunStatus}}">Tests Running… ↗</a>
+        {{else if .CanSendToTest}}
+        <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/test" class="sc-inline-form">
           <input type="hidden" name="csrf" value="{{$.CSRF}}">
-          <input type="hidden" name="from" value="{{$.BasePath}}">
-          <button class="btn-teal" title="Dispatch to Test Engineer (online hardware: {{.TestHardwareHint}})">Send to Testing</button>
+          <input type="hidden" name="from" value="{{$.BasePath}}{{if ne $.Show "ready"}}?show={{$.Show}}{{end}}">
+          {{if .TestAlreadyPassed}}
+          <button class="btn-subtle" title="Tests already passed on {{.ShortSHA}} — click to re-run Testing workflow (online hardware: {{.TestHardwareHint}})">Re-run Testing</button>
+          {{else}}
+          <button class="btn-teal" title="{{if .TestRecommended}}Run recommended optional tests{{else}}Dispatch to Testing workflow{{end}} (online hardware: {{.TestHardwareHint}})">Send to Testing</button>
+          {{end}}
         </form>
         {{end}}
       </div>

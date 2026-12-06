@@ -20,7 +20,7 @@ import (
 // workflowKindFor reads the kind in the URL, verifying an LFA page belongs to ws.
 func (s *Server) workflowKindFor(w http.ResponseWriter, r *http.Request, ws *store.Workspace) (string, bool) {
 	k := r.PathValue("kind")
-	if k == workflow.PR || k == workflow.Issue || k == workflow.Discord {
+	if k == workflow.PR || k == workflow.Issue || k == workflow.Testing || k == workflow.Discord {
 		return k, true
 	}
 	if pid := workflow.LFAPageID(k); pid != "" {
@@ -479,7 +479,7 @@ func (s *Server) pasteNode(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "The canvas sent something unreadable; reload the page.")
 		return
 	}
-	validSrc := req.SourceKind == workflow.PR || req.SourceKind == workflow.Issue || req.SourceKind == workflow.Discord
+	validSrc := req.SourceKind == workflow.PR || req.SourceKind == workflow.Issue || req.SourceKind == workflow.Testing || req.SourceKind == workflow.Discord
 	if !validSrc {
 		if pid := workflow.LFAPageID(req.SourceKind); pid != "" {
 			if _, err := s.st.WorkflowPage(ws.ID, pid); err == nil {

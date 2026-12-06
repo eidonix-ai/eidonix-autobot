@@ -579,4 +579,55 @@ func TestMCPCanvasFirstBlocksAndTrialGuard(t *testing.T) {
 	if stMap["tag"] != nil && stMap["tag"] != "" {
 		t.Fatalf("expected legacy tag to be cleared when tag_rules updated; got %+v", stMap)
 	}
+
+	// 7. MCP parity for the dedicated Testing canvas (kind="testing"): test_requested, test_recommended,
+	// additive MergeQueue (test_report + test_recommendation), and trial guard enforcement.
+	_, tsRes, tsRaw := mcpToolCall(t, e.srv, draftTok, "manage_drafts", map[string]any{
+		"workspace": "o/r", "kind": "testing", "action": "create", "name": "draft-testing",
+	})
+	testSnapID, ok := tsRes["snapshot_id"].(float64)
+	if !ok || testSnapID <= 0 {
+		t.Fatalf("create testing draft failed: %s (%v)", tsRaw, tsRes)
+	}
+	tAddErr, tAddRes, tAddRaw := mcpToolCall(t, e.srv, draftTok, "edit_workflow", map[string]any{
+		"workspace": "o/r", "kind": "testing", "snapshot_id": testSnapID,
+		"ops": []map[string]any{
+			{"op": "add_node", "node_id": "treq1", "type": "test_requested", "name": "Test Requested"},
+			{"op": "add_node", "node_id": "trec1", "type": "test_recommended", "name": "Test Recommended"},
+			{"op": "add_node", "node_id": "mqtr1", "type": "merge_queue", "name": "Publish Test Report",
+				"settings": map[string]any{"review_report": "", "test_report": "{input.report}", "trial": true}},
+			{"op": "add_link", "from": "treq1", "out": "out", "to": "mqtr1", "in": "in"},
+		},
+	})
+	if tAddErr {
+		t.Fatalf("edit_workflow on kind=testing failed: %s (%v)", tAddRaw, tAddRes)
+	}
+	// Draft token must NOT be allowed to set trial=false on Testing canvas MergeQueue.
+	tBadErr, _, _ := mcpToolCall(t, e.srv, draftTok, "edit_workflow", map[string]any{
+		"workspace": "o/r", "kind": "testing", "snapshot_id": testSnapID,
+		"ops": []map[string]any{
+			{"op": "update_node", "node_id": "mqtr1", "settings": map[string]any{"trial": false}},
+		},
+	})
+	if !tBadErr {
+		t.Fatalf("draft token was allowed to disable trial on Testing canvas MergeQueue!")
+	}
+	// PR canvas additive MergeQueue with test_recommendation must validate and preview via test_step.
+	prRecErr, _, prRecRaw := mcpToolCall(t, e.srv, draftTok, "edit_workflow", map[string]any{
+		"workspace": "o/r", "kind": "pr", "snapshot_id": snapID,
+		"ops": []map[string]any{
+			{"op": "add_node", "node_id": "mqrec1", "type": "merge_queue", "name": "Publish Test Rec",
+				"settings": map[string]any{"review_report": "", "test_recommendation": "{input.report}", "trial": true}},
+		},
+	})
+	if prRecErr {
+		t.Fatalf("add additive test_recommendation MergeQueue failed: %s", prRecRaw)
+	}
+	prevErr, prevRes, prevRaw := mcpToolCall(t, e.srv, draftTok, "test_step", map[string]any{
+		"workspace": "o/r", "kind": "pr", "snapshot_id": snapID, "node_id": "mqrec1",
+		"tags": map[string]string{"input.report": "Test KV eviction (~5m on spark-1)"},
+	})
+	if prevErr || prevRes["test_recommendation"] != "Test KV eviction (~5m on spark-1)" {
+		t.Fatalf("test_step mqrec1 preview mismatch: err=%v res=%v raw=%s", prevErr, prevRes, prevRaw)
+	}
 }

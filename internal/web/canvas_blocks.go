@@ -216,6 +216,126 @@ func (s *Server) startPRFollowUpWorkflow(ctx context.Context, ws *store.Workspac
 	return id, nil
 }
 
+// findTestingEventNode returns the node ID and graph of a linked Testing canvas event block
+// (workflow.TestRequested or workflow.TestRecommended) on ws's live Testing workflow, or "" when
+// none is configured (canvas-first opt-in).
+func (s *Server) findTestingEventNode(ws *store.Workspace, eventType string) (string, workflow.Graph) {
+	if ws == nil {
+		return "", workflow.Graph{}
+	}
+	wf, err := s.st.Workflow(ws.ID, workflow.Testing)
+	if err != nil || wf == nil || !wf.Live || wf.Graph == "" {
+		return "", workflow.Graph{}
+	}
+	var g workflow.Graph
+	if json.Unmarshal([]byte(wf.Graph), &g) != nil {
+		return "", workflow.Graph{}
+	}
+	linked := map[string]bool{}
+	for _, l := range g.Links {
+		linked[l.From] = true
+	}
+	for _, n := range g.Nodes {
+		if n.Type == eventType && linked[n.ID] {
+			return n.ID, g
+		}
+	}
+	return "", g
+}
+
+// startTestingWorkflow starts a decoupled live workflow run on the workspace's dedicated Testing
+// canvas (kind="testing") for PR number. It loads the PR's durable case file and canonical
+// test recommendation into {test:recommendation}, passes optional steering note & requester via
+// {run:question} and {run:requested_by}, and never blocks or alters the PR's review run state.
+func (s *Server) startTestingWorkflow(ctx context.Context, ws *store.Workspace, eventNode string, number int, note, requestedBy string, by *store.User) (int64, error) {
+	_, g, err := s.loadWorkflow(ws, workflow.Testing)
+	if err != nil {
+		return 0, err
+	}
+	var ev *workflow.Node
+	for i := range g.Nodes {
+		if g.Nodes[i].ID == eventNode && (g.Nodes[i].Type == workflow.TestRequested || g.Nodes[i].Type == workflow.TestRecommended) {
+			ev = &g.Nodes[i]
+			break
+		}
+	}
+	if ev == nil {
+		return 0, errors.New("no linked Testing event block found on the Testing workflow canvas")
+	}
+	it, err := s.loadItem(ctx, ws, workflow.Testing, number)
+	if err != nil {
+		return 0, err
+	}
+	s.refreshIndexedItem(ctx, ws, it)
+	rs := &runState{ws: ws, g: g, it: it, builtIn: it.values(ws), tags: map[string]string{}, by: by}
+	rs.builtIn["repo:opt_out"] = s.optOut(ws)
+	rs.builtIn["run:question"] = note
+	rs.builtIn["run:requested_by"] = requestedBy
+	if c, cerr := s.st.CaseByNumber(ws.ID, number); cerr == nil {
+		if rs.tags, err = s.st.CaseValues(c.UUID); err != nil {
+			return 0, err
+		}
+		restoreRunPatch(rs)
+	}
+	if qs, qerr := s.st.GetPRQueueState(ws.ID, number); qerr == nil && qs != nil && strings.TrimSpace(qs.TestRecommendation) != "" {
+		rs.builtIn["test:recommendation"] = strings.TrimSpace(qs.TestRecommendation)
+	} else if rec := strings.TrimSpace(rs.tags["merge_queue:test_recommendation"]); rec != "" {
+		rs.builtIn["test:recommendation"] = rec
+	} else if rec := strings.TrimSpace(rs.tags["pre_test_report.report"]); rec != "" {
+		rs.builtIn["test:recommendation"] = rec
+	}
+	if c, cerr := s.st.Charter(ws.ID, 0); cerr == nil {
+		rs.builtIn["charter"] = c.Body
+	}
+	rs.builtIn["machines"] = s.machinesSummary(ws)
+	graphBytes, _ := json.Marshal(g)
+	ids := make([]string, 0, len(g.Nodes))
+	for _, n := range g.Nodes {
+		ids = append(ids, n.ID)
+	}
+	trigBytes, _ := json.Marshal(followUpTrigger{Question: note, RequestedBy: requestedBy})
+	headSHA := ""
+	if it.pr != nil {
+		headSHA = it.pr.HeadSHA
+	}
+	runNote := "Testing recommended by PR review"
+	if ev.Type == workflow.TestRequested {
+		runNote = fmt.Sprintf("Sent to Testing by %s", requestedBy)
+		if excerpt := strings.Join(strings.Fields(note), " "); excerpt != "" {
+			if len(excerpt) > 120 {
+				excerpt = excerpt[:117] + "…"
+			}
+			runNote += ": " + excerpt
+		}
+	}
+	r := store.WorkflowRun{
+		WorkspaceID: ws.ID,
+		Kind:        workflow.Testing,
+		EventNode:   eventNode,
+		Item:        number,
+		HeadSHA:     headSHA,
+		TriggerData: string(trigBytes),
+		Graph:       string(graphBytes),
+		Note:        runNote,
+	}
+	id, queued, err := s.admit(r, ids, by)
+	if err != nil {
+		return 0, err
+	}
+	if queued {
+		return id, nil
+	}
+	run, err := s.st.WorkflowRun(id)
+	if err != nil {
+		s.st.FinishWorkflowRun(id, "failed")
+		s.releaseSlot(id)
+		return 0, err
+	}
+	rs.run = run
+	s.launch(rs)
+	return id, nil
+}
+
 // graphHasLinkedMergeQueue reports whether g contains at least one main review MergeQueue node
 // (ReviewReport != "") with an incoming link.
 func graphHasLinkedMergeQueue(g workflow.Graph) bool {
@@ -281,11 +401,13 @@ func firstCleanModel(raw string) string {
 	return ""
 }
 
-// mergeQueueStep writes canonical merge_queue:* case values from explicit canvas bindings so
-// /merge-ready and Discord cards never rely on hardcoded upstream block names, persists freshness
-// metadata (reviewed_sha, run_id, reviewed_at) so PRs show as Fresh immediately even while optional
-// downstream steps (like Approve Test Run or Test Engineer) are still active, and synchronizes the
-// configured Discord merge-queue channel immediately.
+// mergeQueueStep writes canonical pr_queue_state + merge_queue:* case values from explicit canvas
+// bindings so /merge-ready and Discord cards never rely on hardcoded upstream block names or
+// workflow_runs.status guessing. Supports main review publishing as well as three non-destructive
+// additive modes (when ReviewReport is blank):
+//   - FollowUp: appends a collapsible Frontier Follow-up drawer (PR Follow-up)
+//   - TestRecommendation: attaches the durable risk-based test recommendation (Experimental · Testing)
+//   - TestReport: attaches a completed hardware/regression test report (Testing canvas)
 func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.Node, mq workflow.MergeQueueSettings, values map[string]string) stepOutcome {
 	if rs.stopped() {
 		return stepOutcome{err: rs.errStopped()}
@@ -303,28 +425,26 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 	if reviewSummary != "" && reviewSummary == reviewReport {
 		reviewSummary = ""
 	}
-	// Overwrite every configured binding (clearing stale values from prior rounds if empty),
-	// while leaving unconfigured optional bindings untouched (except review_summary which clears
-	// any stale full-report override when unset or identical to reviewReport).
-	type binding struct {
-		key        string
-		configured bool
-		val        string
-	}
 	hasReviewReport := strings.TrimSpace(mq.ReviewReport) != ""
-	hasFreshCommit := hasReviewReport && strings.TrimSpace(rs.run.HeadSHA) != ""
-	bindings := []binding{
-		{"merge_queue:review_report", hasReviewReport, reviewReport},
-		{"merge_queue:review_summary", true, reviewSummary},
-		{"merge_queue:value_prop", strings.TrimSpace(mq.ValueProp) != "", render(mq.ValueProp)},
-		{"merge_queue:merge_risk", strings.TrimSpace(mq.MergeRisk) != "", render(mq.MergeRisk)},
-		{"merge_queue:author_context", strings.TrimSpace(mq.AuthorContext) != "", render(mq.AuthorContext)},
-		{"merge_queue:test_report", strings.TrimSpace(mq.TestReport) != "", render(mq.TestReport)},
-		{"merge_queue:model", true, firstCleanModel(values["input.model"])},
-		{"merge_queue:reviewed_sha", hasFreshCommit, strings.TrimSpace(rs.run.HeadSHA)},
-		{"merge_queue:run_id", hasFreshCommit && rs.run.ID > 0, strconv.FormatInt(rs.run.ID, 10)},
-		{"merge_queue:reviewed_at", hasFreshCommit, strconv.FormatInt(s.clockNow().UTC().Unix(), 10)},
+	hasValueProp := strings.TrimSpace(mq.ValueProp) != ""
+	hasMergeRisk := strings.TrimSpace(mq.MergeRisk) != ""
+	hasAuthorContext := strings.TrimSpace(mq.AuthorContext) != ""
+	hasTestRec := strings.TrimSpace(mq.TestRecommendation) != ""
+	hasTestReport := strings.TrimSpace(mq.TestReport) != ""
+	hasFollowUp := strings.TrimSpace(mq.FollowUp) != ""
+
+	valueProp := render(mq.ValueProp)
+	mergeRisk := render(mq.MergeRisk)
+	authorContext := render(mq.AuthorContext)
+	testRec := render(mq.TestRecommendation)
+	testReport := render(mq.TestReport)
+	modelName := firstCleanModel(values["input.model"])
+	headSHA := strings.TrimSpace(rs.run.HeadSHA)
+	if headSHA == "" && rs.it != nil && rs.it.pr != nil {
+		headSHA = strings.TrimSpace(rs.it.pr.HeadSHA)
 	}
+	nowUTC := s.clockNow().UTC()
+
 	if rs.run.DryRun {
 		return stepOutcome{port: "out", output: "Merge Queue updated (dry run: not persisted)", note: "dry run: no Discord sync"}
 	}
@@ -335,8 +455,28 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 	if err != nil {
 		return stepOutcome{err: err}
 	}
-	// Additive Follow-up mode: append to merge_ready:followups without overwriting the main review.
-	if strings.TrimSpace(mq.FollowUp) != "" {
+
+	// Helper to fire an optional live Testing canvas TestRecommended trigger once a PR review
+	// publishes a non-empty test recommendation (never re-triggered from a Testing run itself).
+	maybeTriggerTestRecommended := func() {
+		if testRec == "" || rs.run.Kind == workflow.Testing || rs.run.Item <= 0 {
+			return
+		}
+		evID, _ := s.findTestingEventNode(rs.ws, workflow.TestRecommended)
+		if evID == "" {
+			return
+		}
+		go func(ws *store.Workspace, ev string, num int) {
+			tctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			if _, terr := s.startTestingWorkflow(tctx, ws, ev, num, "", "Autobot", nil); terr != nil {
+				log.Printf("testing trigger (%s #%d): %v", ws.Name, num, terr)
+			}
+		}(rs.ws, evID, rs.run.Item)
+	}
+
+	// 1. Additive Follow-up mode: append to merge_ready:followups without overwriting the main review.
+	if hasFollowUp {
 		ans := render(mq.FollowUp)
 		if ans != "" {
 			q := strings.TrimSpace(values["run:question"])
@@ -347,18 +487,93 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 				RunID:      rs.run.ID,
 				Question:   q,
 				AskedBy:    strings.TrimSpace(values["run:requested_by"]),
-				Model:      firstCleanModel(values["input.model"]),
+				Model:      modelName,
 				Status:     "done",
 				Answer:     ans,
-				FinishedAt: s.clockNow().UTC(),
+				FinishedAt: nowUTC,
 			}
 			if err := s.upsertFollowUp(c.UUID, n.ID, entry); err != nil {
 				return stepOutcome{err: err}
 			}
 		}
-		if !hasReviewReport {
+		if !hasReviewReport && !hasTestRec && !hasTestReport {
 			return stepOutcome{port: "out", output: "Appended Frontier Follow-up to Merge Ready", note: "follow-up appended to scorecard; existing review preserved"}
 		}
+	}
+
+	// 2. Additive Test Recommendation / Test Report mode (ReviewReport blank): update ONLY the
+	// testing projection columns without touching review verdict, reviewed_sha, or run_id.
+	if !hasReviewReport {
+		var notes []string
+		if hasTestRec {
+			if err := s.st.SetPRQueueTestRecommendation(rs.ws.ID, rs.run.Item, c.UUID, headSHA, testRec); err != nil {
+				return stepOutcome{err: err}
+			}
+			if err := s.st.SetCaseValue(c.UUID, "merge_queue:test_recommendation", testRec, n.ID); err != nil {
+				return stepOutcome{err: err}
+			}
+			notes = append(notes, "test recommendation updated")
+			maybeTriggerTestRecommended()
+		}
+		if hasTestReport {
+			if err := s.st.SetPRQueueTestReport(rs.ws.ID, rs.run.Item, c.UUID, headSHA, testReport); err != nil {
+				return stepOutcome{err: err}
+			}
+			if err := s.st.SetCaseValue(c.UUID, "merge_queue:test_report", testReport, n.ID); err != nil {
+				return stepOutcome{err: err}
+			}
+			notes = append(notes, "test report updated")
+			if !mq.Trial && !s.facts(ctx, rs.ws).private {
+				if ch, _, _, _ := s.mergeQueueConfig(rs.ws.ID); ch != "" || strings.TrimSpace(mq.DiscordChannel) != "" {
+					nctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+					defer cancel()
+					s.notifyMergeReady(nctx, rs)
+				}
+			}
+		}
+		return stepOutcome{port: "out", output: "Published to Merge Ready (" + strings.Join(notes, ", ") + ")", note: "existing review preserved"}
+	}
+
+	// 3. Main review mode: atomically upsert pr_queue_state + mirror case_values for tags/compat.
+	hasFreshCommit := headSHA != ""
+	if err := s.st.UpsertPRQueueReview(rs.ws.ID, rs.run.Item, store.PRQueueReviewUpdate{
+		CaseUUID:              c.UUID,
+		ReviewedSHA:           headSHA,
+		RunID:                 rs.run.ID,
+		ReviewedAt:            nowUTC,
+		ReviewSummary:         reviewSummary,
+		ReviewReport:          reviewReport,
+		HasValueProp:          hasValueProp,
+		ValueProp:             valueProp,
+		HasMergeRisk:          hasMergeRisk,
+		MergeRisk:             mergeRisk,
+		HasAuthorContext:      hasAuthorContext,
+		AuthorContext:         authorContext,
+		Model:                 modelName,
+		HasTestRecommendation: hasTestRec,
+		TestRecommendation:    testRec,
+		HasTestReport:         hasTestReport,
+		TestReport:            testReport,
+	}); err != nil {
+		return stepOutcome{err: err}
+	}
+	type binding struct {
+		key        string
+		configured bool
+		val        string
+	}
+	bindings := []binding{
+		{"merge_queue:review_report", true, reviewReport},
+		{"merge_queue:review_summary", true, reviewSummary},
+		{"merge_queue:value_prop", hasValueProp, valueProp},
+		{"merge_queue:merge_risk", hasMergeRisk, mergeRisk},
+		{"merge_queue:author_context", hasAuthorContext, authorContext},
+		{"merge_queue:test_recommendation", hasTestRec, testRec},
+		{"merge_queue:test_report", hasTestReport, testReport},
+		{"merge_queue:model", true, modelName},
+		{"merge_queue:reviewed_sha", hasFreshCommit, headSHA},
+		{"merge_queue:run_id", hasFreshCommit && rs.run.ID > 0, strconv.FormatInt(rs.run.ID, 10)},
+		{"merge_queue:reviewed_at", hasFreshCommit, strconv.FormatInt(nowUTC.Unix(), 10)},
 	}
 	for _, b := range bindings {
 		if !b.configured {
@@ -367,6 +582,9 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 		if err := s.st.SetCaseValue(c.UUID, b.key, b.val, n.ID); err != nil {
 			return stepOutcome{err: err}
 		}
+	}
+	if hasTestRec {
+		maybeTriggerTestRecommended()
 	}
 	if mq.Trial {
 		return stepOutcome{port: "out", output: "Published to Merge Ready (trial: Discord skipped)", note: "trial mode: web Merge Ready updated, Discord skipped"}

@@ -114,7 +114,7 @@ func (p *packet) byLinks(c cands) {
 // byNames: items whose text names a changed file or an identifier added or removed.
 func (p *packet) byNames(c cands) {
 	var terms []string
-	if p.kind == workflow.PR {
+	if workflow.IsPRKind(p.kind) {
 		terms = diffTerms(p.diff, p.files)
 	} else {
 		terms = textTerms(p.title + "\n" + p.body)

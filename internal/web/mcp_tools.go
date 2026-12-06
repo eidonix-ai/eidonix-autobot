@@ -287,7 +287,7 @@ func (s *Server) mcpListWorkspaces(auth *mcpAuth) (any, error) {
 			MaintenanceMode: s.st.MaintenanceMode(ws.ID),
 			MaxRuns:         s.st.MaxRuns(ws.ID),
 		}
-		for _, k := range []string{workflow.PR, workflow.Issue, workflow.Discord} {
+		for _, k := range []string{workflow.PR, workflow.Issue, workflow.Testing, workflow.Discord} {
 			if w, err := s.st.Workflow(ws.ID, k); err == nil {
 				item.Workflows = append(item.Workflows, wfInfo{Kind: k, Version: w.Version, Live: w.Live})
 			}
@@ -1937,17 +1937,18 @@ func (s *Server) execSingleStepTest(ctx context.Context, ws *store.Workspace, ki
 		return map[string]any{"type": "apply_labels_preview", "item": item, "trial": st.Trial, "add": toAdd, "remove": toRemove}, nil
 	case workflow.MergeQueueSettings:
 		return map[string]any{
-			"type":            "merge_queue_preview",
-			"item":            item,
-			"trial":           st.Trial,
-			"discord_channel": st.DiscordChannel,
-			"review_report":   workflow.Render(st.ReviewReport, values),
-			"review_summary":  workflow.Render(st.ReviewSummary, values),
-			"value_prop":      workflow.Render(st.ValueProp, values),
-			"merge_risk":      workflow.Render(st.MergeRisk, values),
-			"author_context":  workflow.Render(st.AuthorContext, values),
-			"test_report":     workflow.Render(st.TestReport, values),
-			"follow_up":       workflow.Render(st.FollowUp, values),
+			"type":                "merge_queue_preview",
+			"item":                item,
+			"trial":               st.Trial,
+			"discord_channel":     st.DiscordChannel,
+			"review_report":       workflow.Render(st.ReviewReport, values),
+			"review_summary":      workflow.Render(st.ReviewSummary, values),
+			"value_prop":          workflow.Render(st.ValueProp, values),
+			"merge_risk":          workflow.Render(st.MergeRisk, values),
+			"author_context":      workflow.Render(st.AuthorContext, values),
+			"test_recommendation": workflow.Render(st.TestRecommendation, values),
+			"test_report":         workflow.Render(st.TestReport, values),
+			"follow_up":           workflow.Render(st.FollowUp, values),
 		}, nil
 	case workflow.ClosePRSettings:
 		return map[string]any{
@@ -2103,8 +2104,8 @@ func (s *Server) mcpStartDryRun(ctx context.Context, auth *mcpAuth, raw json.Raw
 	if item <= 0 {
 		return nil, errors.New("provide either item (PR or issue number) or source_run_id")
 	}
-	if kind != workflow.PR && kind != workflow.Issue {
-		return nil, fmt.Errorf("start_dry_run supports pr and issue workflows (got %q)", kind)
+	if kind != workflow.PR && kind != workflow.Issue && kind != workflow.Testing {
+		return nil, fmt.Errorf("start_dry_run supports pr, issue, and testing workflows (got %q)", kind)
 	}
 	_, sn, g, err := s.mcpLoadGraph(ws, kind, args.SnapshotID)
 	if err != nil {
@@ -2123,6 +2124,8 @@ func (s *Server) mcpStartDryRun(ctx context.Context, auth *mcpAuth, raw json.Raw
 		wantType := "pr_ready"
 		if kind == workflow.Issue {
 			wantType = "issue_new"
+		} else if kind == workflow.Testing {
+			wantType = workflow.TestRequested
 		}
 		for _, n := range g.Nodes {
 			if n.Type == wantType {

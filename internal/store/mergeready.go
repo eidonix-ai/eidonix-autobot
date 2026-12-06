@@ -46,12 +46,66 @@ type MergeReadyItem struct {
 	RunCount            int // total completed non-dry PR workflow runs on this PR
 	ReviewedAt          time.Time
 	Models              []ReviewedModel
-	TestEngineerReport  string // case_values['test_engineer.report'] else test_engineer.summary
-	TestRunID           int64  // latest test_runs.id matching this PR's head_sha, if any
-	TestRunState        string // passed, failed, running, queued, error
-	TestRunSummary      string
-	RebaseRequestedSHA  string // head_sha on which Autobot already asked the author to rebase
-	FollowUpsRaw        string // JSON array in case_values['merge_ready:followups']
+	TestRecommendation    string // durable risk-based test recommendation summary (Experimental · Testing)
+	TestRecommendationSHA string // head_sha that TestRecommendation applies to
+	TestEngineerReport    string // canonical test_report (from Testing canvas) else test_engineer.report
+	TestReportSHA         string // head_sha that TestEngineerReport applies to
+	TestOutcome           string // canonical parsed outcome from TestReport ("passed", "failed", or "")
+	TestRunID             int64  // latest test_runs.id matching this PR's head_sha, if any
+	TestRunState          string // passed, failed, running, queued, error
+	TestRunSummary        string
+	ActiveTestRunID       int64  // active Testing workflow run (kind='testing', status queued/running), if any
+	ActiveTestRunStatus   string
+	RebaseRequestedSHA    string // head_sha on which Autobot already asked the author to rebase
+	FollowUpsRaw          string // JSON array in case_values['merge_ready:followups']
+}
+
+// applyPRQueueState reconciles the canonical pr_queue_state projection onto it. Shared by both
+// MergeReadyPRs (full=false, 320-char review snippets) and EnrichMergeReadyItem (full=true) so
+// batch and single-PR views never diverge on freshness, verdict, or testing state.
+func applyPRQueueState(it *MergeReadyItem, qs PRQueueState, maxDoneRunID int64, countPendingRun, full bool) {
+	if qs.ReviewSummary != "" {
+		it.ReviewSummary = qs.ReviewSummary
+	}
+	if qs.ReviewReport != "" {
+		it.ReviewReport = qs.ReviewReport
+	}
+	if qs.ReviewedSHA != "" && (qs.RunID > it.LatestRunID || it.ReviewedSHA == "") {
+		it.ReviewedSHA = qs.ReviewedSHA
+		if qs.RunID > 0 {
+			it.LatestRunID = qs.RunID
+			if countPendingRun && qs.RunID > maxDoneRunID {
+				it.RunCount++
+			}
+		}
+		if !qs.ReviewedAt.IsZero() {
+			it.ReviewedAt = qs.ReviewedAt
+		}
+	}
+	if qs.TestRecommendation != "" {
+		it.TestRecommendation = qs.TestRecommendation
+		it.TestRecommendationSHA = qs.TestRecommendationSHA
+	}
+	if qs.TestReport != "" {
+		it.TestEngineerReport = qs.TestReport
+		it.TestReportSHA = qs.TestReportSHA
+		it.TestOutcome = qs.TestOutcome
+	}
+	if !full {
+		return
+	}
+	if qs.ValueProp != "" {
+		it.ValueProp = qs.ValueProp
+	}
+	if qs.MergeRisk != "" {
+		it.MergeRisk = strings.TrimSpace(qs.MergeRisk)
+	}
+	if qs.AuthorContext != "" {
+		it.ExploreSummary = qs.AuthorContext
+	}
+	if qs.Model != "" {
+		it.FinalModel = qs.Model
+	}
 }
 
 // MarkItemMerged updates the local index row for a PR right after Autobot merges it on GitHub so
@@ -255,9 +309,64 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 		rrows.Close()
 	}
 
-	// 4b. Reconcile canonical Merge Queue freshness metadata for runs whose Merge Queue step already
-	// published while downstream optional steps (e.g. Approve Test Run / Test Engineer) are still active.
+	// 4b. Reconcile canonical pr_queue_state projection first (falling back to legacy case_values
+	// merge_queue:reviewed_sha for pre-migration rows).
+	qrows, err := s.db.Query(`SELECT q.workspace_id, q.number, q.reviewed_sha, q.run_id, q.reviewed_at,
+		SUBSTR(q.review_summary, 1, 320), SUBSTR(q.review_report, 1, 320),
+		SUBSTR(q.test_recommendation, 1, 320), q.test_recommendation_sha,
+		SUBSTR(q.test_report, 1, 320), q.test_report_sha, q.test_outcome
+		FROM pr_queue_state q
+		JOIN items i ON i.workspace_id = q.workspace_id AND i.number = q.number
+		WHERE q.workspace_id IN (`+placeholders+`) AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0`, args...)
+	hasQueueState := map[int]bool{}
+	if err == nil {
+		for qrows.Next() {
+			var qs PRQueueState
+			var revAt int64
+			if qrows.Scan(&qs.WorkspaceID, &qs.Number, &qs.ReviewedSHA, &qs.RunID, &revAt,
+				&qs.ReviewSummary, &qs.ReviewReport,
+				&qs.TestRecommendation, &qs.TestRecommendationSHA,
+				&qs.TestReport, &qs.TestReportSHA, &qs.TestOutcome) != nil {
+				continue
+			}
+			if revAt != 0 {
+				qs.ReviewedAt = time.Unix(revAt, 0)
+			}
+			if idx, ok := byPR[prKey{qs.WorkspaceID, qs.Number}]; ok {
+				hasQueueState[idx] = true
+				applyPRQueueState(&items[idx], qs, maxDoneRun[idx], true, false)
+			}
+		}
+		qrows.Close()
+	}
+	// 4c. Batch-load latest test_runs state matching each open PR's current head_sha so failed
+	// hardware tests immediately demote the PR out of Ready to merge in batch views too.
+	trows, err := s.db.Query(`SELECT t.workspace_id, i.number, t.id, t.state
+		FROM test_runs t
+		JOIN items i ON i.workspace_id = t.workspace_id AND i.head_sha = t.commit_sha
+		WHERE t.workspace_id IN (`+placeholders+`) AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0 AND i.head_sha != ''
+		ORDER BY t.id DESC`, args...)
+	if err == nil {
+		seenTest := map[int]bool{}
+		for trows.Next() {
+			var wsID, tid int64
+			var num int
+			var state string
+			if trows.Scan(&wsID, &num, &tid, &state) != nil {
+				continue
+			}
+			if idx, ok := byPR[prKey{wsID, num}]; ok && !seenTest[idx] {
+				seenTest[idx] = true
+				items[idx].TestRunID = tid
+				items[idx].TestRunState = state
+			}
+		}
+		trows.Close()
+	}
 	for idx, f := range mqFresh {
+		if hasQueueState[idx] {
+			continue
+		}
 		if f.runID > items[idx].LatestRunID || items[idx].ReviewedSHA == "" {
 			items[idx].ReviewedSHA = f.sha
 			if f.runID > 0 {
@@ -338,7 +447,7 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 		WHERE case_uuid = ? AND name IN (
 			'merge_queue:author_context','merge_queue:review_report','merge_queue:review_summary',
 			'merge_queue:value_prop','merge_queue:merge_risk','merge_queue:model','merge_queue:test_report',
-			'merge_queue:reviewed_sha','merge_queue:run_id','merge_queue:reviewed_at',
+			'merge_queue:test_recommendation','merge_queue:reviewed_sha','merge_queue:run_id','merge_queue:reviewed_at',
 			'explore.summary','explore',
 			're_review.report','final_review.report','re_review','final_review',
 			're_review_summary','post_summary','re_review.summary','final_review.summary',
@@ -364,26 +473,34 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 	it.MergeRisk = strings.TrimSpace(firstNonEmpty(vals["merge_queue:merge_risk"], vals["merge_risk"]))
 	it.MergeRiskConfidence = strings.TrimSpace(vals["merge_risk.confidence"])
 	it.FinalModel = firstNonEmpty(vals["merge_queue:model"], vals["re_review.model"], vals["final_review.model"])
+	it.TestRecommendation = strings.TrimSpace(vals["merge_queue:test_recommendation"])
 	it.TestEngineerReport = firstNonEmpty(vals["merge_queue:test_report"], vals["test_engineer.report"], vals["test_engineer.summary"], vals["test_engineer"])
 	it.RebaseRequestedSHA = strings.TrimSpace(vals["rebase_requested_sha"])
 	it.FollowUpsRaw = strings.TrimSpace(vals["merge_ready:followups"])
 
-	// 3. Matching test_runs row on head_sha (uses test_runs_ws_sha index).
+	// 3. Matching test_runs row on head_sha (uses test_runs_ws_sha index) plus any active Testing
+	// canvas workflow run (kind='testing', status queued/running) for this PR.
 	if it.HeadSHA != "" {
 		_ = s.db.QueryRow(`SELECT id, state, summary FROM test_runs
 			WHERE workspace_id = ? AND commit_sha = ?
 			ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.HeadSHA).
 			Scan(&it.TestRunID, &it.TestRunState, &it.TestRunSummary)
 	}
+	_ = s.db.QueryRow(`SELECT id, status FROM workflow_runs
+		WHERE workspace_id = ? AND kind = 'testing' AND item = ? AND dry_run = 0 AND status IN ('queued','running')
+		ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.Number).
+		Scan(&it.ActiveTestRunID, &it.ActiveTestRunStatus)
 
 	// 4. Published Value Proposition page UUID (uses published_case_tag index).
 	_ = s.db.QueryRow(`SELECT uuid FROM published
 		WHERE case_uuid = ? AND tag IN ('merge_queue:value_prop', 'value_proposition.report', 'value_proposition.summary', 'value_proposition')
 		ORDER BY created_at DESC LIMIT 1`, it.CaseUUID).Scan(&it.ValuePropPageUUID)
 
-	// 5. Latest completed non-dry PR workflow run (when not already populated by batch MergeReadyPRs).
-	if it.LatestRunID == 0 {
-		var maxDoneID int64
+	// 5. Latest completed non-dry PR workflow run (when not already populated by batch MergeReadyPRs)
+	// plus canonical pr_queue_state projection (always applied for full rich fields).
+	needRunStats := it.LatestRunID == 0
+	var maxDoneID int64
+	if needRunStats {
 		_ = s.db.QueryRow(`SELECT count(*), coalesce(max(id), 0) FROM workflow_runs
 			WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done' AND head_sha != ''`,
 			it.WorkspaceID, it.Number).Scan(&it.RunCount, &maxDoneID)
@@ -400,6 +517,10 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 		if fin != 0 {
 			it.ReviewedAt = time.Unix(fin, 0)
 		}
+	}
+	if qs, qerr := s.GetPRQueueState(it.WorkspaceID, it.Number); qerr == nil && qs != nil {
+		applyPRQueueState(it, *qs, maxDoneID, needRunStats, true)
+	} else if needRunStats {
 		if mqSHA := strings.TrimSpace(vals["merge_queue:reviewed_sha"]); mqSHA != "" {
 			mqRunID, _ := strconv.ParseInt(strings.TrimSpace(vals["merge_queue:run_id"]), 10, 64)
 			mqRevAt, _ := strconv.ParseInt(strings.TrimSpace(vals["merge_queue:reviewed_at"]), 10, 64)

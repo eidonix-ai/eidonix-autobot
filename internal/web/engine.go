@@ -58,7 +58,7 @@ func (s *Server) loadItem(ctx context.Context, ws *store.Workspace, kind string,
 		return nil, err
 	}
 	it := &item{kind: kind, number: number}
-	if kind == workflow.PR {
+	if workflow.IsPRKind(kind) {
 		pr, err := s.gh.PullRequest(ctx, token, ws.Name, number)
 		if err != nil {
 			return nil, err
@@ -101,7 +101,7 @@ func (s *Server) refreshIndexedItem(ctx context.Context, ws *store.Workspace, it
 	switch {
 	case err != nil || d.Slim:
 		stale = true
-	case it.kind == workflow.PR && it.pr != nil && it.pr.HeadSHA != "" && d.HeadSHA != it.pr.HeadSHA:
+	case workflow.IsPRKind(it.kind) && it.pr != nil && it.pr.HeadSHA != "" && d.HeadSHA != it.pr.HeadSHA:
 		stale = true
 	case len(it.comments) > len(d.Discussion):
 		stale = true
@@ -125,17 +125,21 @@ func (s *Server) localItem(ctx context.Context, ws *store.Workspace, kind string
 	if !index.Ready(s.st, ws.ID) {
 		return nil
 	}
+	wantKind := kind
+	if kind == workflow.Testing {
+		wantKind = workflow.PR
+	}
 	d, err := s.st.ItemIndex(ws.ID).Read(number)
-	if err != nil || d.Slim || d.Remote || d.Kind != kind {
+	if err != nil || d.Slim || d.Remote || d.Kind != wantKind {
 		return nil
 	}
 	path := "issues"
-	if kind == workflow.PR {
+	if workflow.IsPRKind(kind) {
 		path = "pull"
 	}
 	it := &item{kind: kind, number: number, title: d.Title, state: d.State, body: d.Body, author: d.Author,
 		url: fmt.Sprintf("https://github.com/%s/%s/%d", ws.Name, path, number), assoc: d.Association, labels: d.Labels}
-	if kind != workflow.PR {
+	if !workflow.IsPRKind(kind) {
 		return it
 	}
 	it.pr = &github.PullRequest{Number: number, URL: it.url, Title: d.Title, Body: d.Body, Author: d.Author, Draft: d.Draft, State: d.State,
@@ -168,7 +172,7 @@ func (s *Server) localItem(ctx context.Context, ws *store.Workspace, kind string
 func (it *item) values(ws *store.Workspace) map[string]string {
 	v := map[string]string{"repo": ws.Name}
 	n := strconv.Itoa(it.number)
-	if it.kind == workflow.PR {
+	if workflow.IsPRKind(it.kind) {
 		diff := it.diff
 		if diff == "" {
 			diff = github.Diff(it.files)
@@ -536,11 +540,24 @@ func (s *Server) drive(rs *runState) {
 			rs.builtIn["run:requested_by"] = ft.RequestedBy
 		}
 	}
+	if rs.builtIn["test:recommendation"] == "" {
+		if rec := strings.TrimSpace(rs.tags["merge_queue:test_recommendation"]); rec != "" {
+			rs.builtIn["test:recommendation"] = rec
+		} else if rec := strings.TrimSpace(rs.tags["pre_test_report.report"]); rec != "" {
+			rs.builtIn["test:recommendation"] = rec
+		} else if rec := strings.TrimSpace(rs.tags["pre_test_report"]); rec != "" {
+			rs.builtIn["test:recommendation"] = rec
+		}
+	}
 	if trig := runTriggerTag(rs.g, rs.run); trig != "" {
 		rs.builtIn["run:trigger"] = trig
 	}
-	if rs.run.Item != 0 && (rs.run.Kind == workflow.PR || rs.run.Kind == workflow.Issue) {
-		round := s.st.CompletedReviewCount(rs.ws.ID, rs.run.Kind, rs.run.Item) + 1
+	if rs.run.Item != 0 && (workflow.IsPRKind(rs.run.Kind) || rs.run.Kind == workflow.Issue) {
+		countKind := rs.run.Kind
+		if countKind == workflow.Testing {
+			countKind = workflow.PR
+		}
+		round := s.st.CompletedReviewCount(rs.ws.ID, countKind, rs.run.Item) + 1
 		rs.builtIn["run:round"] = strconv.Itoa(round)
 	}
 	nodes := map[string]workflow.Node{}

@@ -166,7 +166,7 @@ func (s *Server) viewLibrarySnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	diff := workflow.DiffGraphs(cur, snapGraph, kind)
 	dryRuns := s.snapshotDryRuns(ws.ID, sn.ID, 20)
-	canDryRun := kind == workflow.PR || kind == workflow.Issue
+	canDryRun := kind == workflow.PR || kind == workflow.Issue || kind == workflow.Testing
 	data := map[string]any{
 		"Title":     sn.Name + " · Review draft · " + ws.Name,
 		"WS":        ws,

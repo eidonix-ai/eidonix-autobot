@@ -174,7 +174,7 @@ func (p *packet) open(ctx context.Context) {
 			p.r, p.rWhy = nil, "the local copy of the code has no default branch: "+err.Error()
 		}
 	}
-	if p.kind == workflow.PR {
+	if workflow.IsPRKind(p.kind) {
 		if len(p.files) == 0 && p.d != nil {
 			for _, f := range p.d.Files {
 				p.files = append(p.files, github.ChangedFile{Path: f.Path, Status: f.Status, Additions: f.Additions, Deletions: f.Deletions})
@@ -194,7 +194,7 @@ func (p *packet) build(ctx context.Context) string {
 			out = append(out, "### "+heading+"\n"+capText(text, sectionLimit))
 		}
 	}
-	if p.kind == workflow.PR {
+	if workflow.IsPRKind(p.kind) {
 		add("The pull request", p.pullSection(ctx))
 		add("Areas changed", p.areasSection())
 		add("Recent activity in those areas", p.activitySection(ctx))
@@ -402,7 +402,7 @@ func (p *packet) activitySection(ctx context.Context) string {
 	if more := len(p.areas) - activityAreas; more > 0 {
 		fmt.Fprintf(&b, "…%d more area%s not shown\n", more, plural(more))
 	}
-	if p.kind == workflow.PR {
+	if workflow.IsPRKind(p.kind) {
 		b.WriteString("\n" + p.landedUnder(ctx))
 	}
 	return strings.TrimSpace(b.String())

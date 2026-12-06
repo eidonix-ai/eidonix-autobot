@@ -19,6 +19,7 @@ import (
 
 	"github.com/eidonix-ai/autobot/internal/discord"
 	"github.com/eidonix-ai/autobot/internal/github"
+	"github.com/eidonix-ai/autobot/internal/protocol"
 	"github.com/eidonix-ai/autobot/internal/store"
 	"github.com/eidonix-ai/autobot/internal/workflow"
 )
@@ -2347,5 +2348,187 @@ func TestMergeReadyFreshWhileOptionalApprovalWaiting(t *testing.T) {
 	}
 	if strings.Contains(html, "Stale · new commits") {
 		t.Fatalf("PR #750 must NOT show Stale badge once MergeQueue published for current head_sha")
+	}
+	if issues, ierr := e.st.CheckStateInvariants(ws.ID); ierr != nil || len(issues) != 0 {
+		t.Fatalf("CheckStateInvariants expected 0 issues, got err=%v issues=%+v", ierr, issues)
+	}
+}
+
+// TestTestingCanvasEndToEndAndFailedTestDemotesReady proves the decoupled PR -> Testing canvas
+// architecture and atomic pr_queue_state invariants end-to-end:
+//  1. PR review publishes Ready To Merge + optional additive Test Recommendation; PR stays in
+//     Ready to merge with the Experimental Testing drawer and collapsed Test Recommendation.
+//  2. Clicking "Send to Testing" dispatches cleanly to the dedicated Testing canvas (kind="testing")
+//     using the Test Requested trigger (no PR-canvas Test Engineer node needed), hydrating {test:recommendation}.
+//  3. A FAILING test report from the Testing canvas immediately demotes the PR out of Ready to merge
+//     into Changes Requested (rework needed) while preserving ReviewedSHA and RunCount.
+//  4. A PASSING test report restores Ready to merge and switches the CTA to subtle "Re-run Testing".
+//  5. Advancing head_sha and re-reviewing clears prior commit test state atomically, with 0 invariant issues.
+func TestTestingCanvasEndToEndAndFailedTestDemotesReady(t *testing.T) {
+	e := newEnv(t)
+	gh := &recordingMergeGH{}
+	e.ui.gh = gh
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := e.st.AddMachine(ws.ID, "spark-1", derek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.ui.live.set(m.ID, protocol.Status{})
+
+	raw := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+
+	// Configure a live dedicated Testing canvas: Test Requested -> CaseEntry (simulating Test Engineer
+	// reading {test:recommendation} and reporting Verdict: FAIL) -> Merge Queue (additive test_report).
+	tg := workflow.Graph{
+		Nodes: []workflow.Node{
+			{ID: "tr1", Type: workflow.TestRequested, Name: "Test Requested"},
+			{ID: "ce1", Type: workflow.CaseEntry, Name: "Test Engineer", Settings: raw(workflow.CaseEntrySettings{
+				Entry:    "## Hardware Test Results\n**Verdict:** FAIL — memory leak reproduced under {test:recommendation}",
+				Finalize: true,
+			})},
+			{ID: "mqtest", Type: workflow.MergeQueue, Name: "Publish Test Report", Settings: raw(workflow.MergeQueueSettings{
+				TestReport: "{input.report}",
+				Trial:      true,
+			})},
+		},
+		Links: []workflow.Link{
+			{From: "tr1", Out: "out", To: "ce1", In: "in"},
+			{From: "ce1", Out: "out", To: "mqtest", In: "in"},
+		},
+	}
+	if err := tg.Check(workflow.Testing); err != nil {
+		t.Fatalf("Testing graph Check: %v", err)
+	}
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.Testing, 0, string(raw(tg)), derek); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetWorkflowLive(ws.ID, workflow.Testing, true, derek); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Seed PR #810 reviewed Ready To Merge on sha1, then attach optional Test Recommendation additively.
+	const sha1 = "1111111111111111111111111111111111111111"
+	c810, run1, _ := seedPRReview(t, e, ws, 810, struct {
+		title, author, association, headSHA, reviewedSHA string
+		draft                                            bool
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
+		finalModel, lensModel, superModel                string
+	}{
+		title: "selene: zero-copy kv page reuse", author: "alice", association: "CONTRIBUTOR",
+		headSHA: sha1, reviewedSHA: sha1,
+		summary:    "### Recommendation: Ready To Merge\n\n- **Blockers:** 0 · **Should fix:** 0\n",
+		risk:       "medium",
+		finalModel: "gemini-4-neon",
+	})
+	if err := e.st.UpsertPRQueueReview(ws.ID, 810, store.PRQueueReviewUpdate{
+		CaseUUID:      c810.UUID,
+		ReviewedSHA:   sha1,
+		RunID:         run1,
+		ReviewedAt:    time.Now().UTC(),
+		ReviewSummary: "### Recommendation: Ready To Merge\n\n- **Blockers:** 0 · **Should fix:** 0\n",
+		ReviewReport:  "### Recommendation: Ready To Merge\n\nClean review.",
+		HasMergeRisk:  true,
+		MergeRisk:     "medium",
+		Model:         "gemini-4-neon",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recText := "- **What to cover:** KV page eviction under backpressure\n- **Est. time:** ~6 min\n- **Hardware:** spark-1\n- **Expected benefit:** Catch page leak risk"
+	if err := e.st.SetPRQueueTestRecommendation(ws.ID, 810, c810.UUID, sha1, recText); err != nil {
+		t.Fatal(err)
+	}
+	gh.conflicts = []github.OpenPRConflict{{Number: 810, Title: "selene: zero-copy kv page reuse", Author: "alice", HeadSHA: sha1, BaseRef: "main", Mergeable: "MERGEABLE"}}
+
+	// Verify #810 stays Ready to merge with Experimental Testing row, collapsed Test Recommendation, and Send to Testing CTA.
+	c := e.signIn("derek")
+	code, html := c.get("/w/o/r/merge-ready")
+	if code != http.StatusOK {
+		t.Fatalf("GET /merge-ready: %d", code)
+	}
+	for _, want := range []string{"#810", "Experimental", "Testing recommended (optional)", "Test Recommendation (optional)", "KV page eviction under backpressure", "Send to Testing"} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("GET /merge-ready missing %q", want)
+		}
+	}
+	if issues, ierr := e.st.CheckStateInvariants(ws.ID); ierr != nil || len(issues) != 0 {
+		t.Fatalf("CheckStateInvariants after review+rec: err=%v issues=%+v", ierr, issues)
+	}
+
+	// 2. Click "Send to Testing" -> fires decoupled Testing canvas run (kind="testing").
+	pcode, loc, _ := c.post("/w/o/r/merge-ready/810/test", url.Values{
+		"csrf": {c.csrf()},
+		"from": {"/w/o/r/merge-ready"},
+	})
+	if pcode != http.StatusSeeOther || !strings.Contains(loc, "/w/o/r/workflow-runs/") {
+		t.Fatalf("POST /merge-ready/810/test: code=%d loc=%q", pcode, loc)
+	}
+	waitFor(t, "testing workflow done", func() bool {
+		runs, _ := e.st.WorkflowRuns(ws.ID, 10)
+		for _, r := range runs {
+			if r.Kind == workflow.Testing && r.Item == 810 {
+				return r.Status == "done"
+			}
+		}
+		return false
+	})
+
+	// 3. Failed test outcome MUST demote #810 OUT of Ready to merge and INTO Changes Requested!
+	qs, err := e.st.GetPRQueueState(ws.ID, 810)
+	if err != nil {
+		t.Fatalf("GetPRQueueState: %v", err)
+	}
+	if qs.TestOutcome != "failed" || !strings.Contains(qs.TestReport, "KV page eviction under backpressure") {
+		t.Fatalf("expected failed test outcome hydrated with {test:recommendation}; outcome=%q report=%q", qs.TestOutcome, qs.TestReport)
+	}
+	if qs.ReviewedSHA != sha1 || qs.RunID != run1 {
+		t.Fatalf("Testing run must NOT alter PR review freshness: reviewedSHA=%q runID=%d", qs.ReviewedSHA, qs.RunID)
+	}
+	_, readyAfterFail := c.get("/w/o/r/merge-ready?show=ready")
+	if strings.Contains(readyAfterFail, "selene: zero-copy kv page reuse") {
+		t.Fatalf("PR #810 with FAILED test report MUST NOT remain in Ready to merge!")
+	}
+	_, changesAfterFail := c.get("/w/o/r/merge-ready?show=changes")
+	for _, want := range []string{"selene: zero-copy kv page reuse", "Failed · rework needed", "memory leak reproduced"} {
+		if !strings.Contains(changesAfterFail, want) {
+			t.Fatalf("show=changes missing %q after failed test", want)
+		}
+	}
+
+	// 4. Subsequent PASSING test report restores #810 to Ready to merge and switches CTA to "Re-run Testing".
+	if err := e.st.SetPRQueueTestReport(ws.ID, 810, c810.UUID, sha1, "## Hardware Test Results\n**Verdict:** PASS — zero leaks observed."); err != nil {
+		t.Fatal(err)
+	}
+	_, readyAfterPass := c.get("/w/o/r/merge-ready?show=ready")
+	for _, want := range []string{"selene: zero-copy kv page reuse", "Passed", "Re-run Testing"} {
+		if !strings.Contains(readyAfterPass, want) {
+			t.Fatalf("show=ready missing %q after passing test", want)
+		}
+	}
+
+	// 5. New commit sha2 + re-review atomically clears prior commit's test recommendation & report.
+	const sha2 = "2222222222222222222222222222222222222222"
+	_ = e.st.SavePull(ws.ID, 810, store.PullInfo{State: "open", Base: "main", HeadRef: "feat", HeadSHA: sha2})
+	if err := e.st.UpsertPRQueueReview(ws.ID, 810, store.PRQueueReviewUpdate{
+		CaseUUID:      c810.UUID,
+		ReviewedSHA:   sha2,
+		RunID:         run1 + 100,
+		ReviewedAt:    time.Now().UTC(),
+		ReviewSummary: "### Recommendation: Ready To Merge\n\nRe-reviewed clean.",
+		ReviewReport:  "### Recommendation: Ready To Merge\n\nRe-reviewed clean.",
+		Model:         "gemini-4-neon",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	qs2, _ := e.st.GetPRQueueState(ws.ID, 810)
+	if qs2.TestRecommendation != "" || qs2.TestReport != "" || qs2.TestOutcome != "" {
+		t.Fatalf("re-review on sha2 must clear stale sha1 test artifacts; got rec=%q rep=%q out=%q", qs2.TestRecommendation, qs2.TestReport, qs2.TestOutcome)
+	}
+	if issues, ierr := e.st.CheckStateInvariants(ws.ID); ierr != nil || len(issues) != 0 {
+		t.Fatalf("CheckStateInvariants final: err=%v issues=%+v", ierr, issues)
 	}
 }

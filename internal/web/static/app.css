@@ -275,7 +275,7 @@ nav.tabs a.on { color: var(--text); border-color: var(--line); background: var(-
 /* A block whose templates use a tag the rules do not allow: a red border and the reason, in red. */
 .wf-canvas .drawflow .drawflow-node.wf-problem { border-color: var(--error); border-width: 2px; }
 .wf-canvas .wf-problem .wf-sub { color: var(--error); font-weight: 600; }
-.wf-pr_ready, .wf-pr_draft, .wf-pr_activity, .wf-pr_backlog, .wf-pr_conflict, .wf-pr_followup, .wf-issue_opened, .wf-issue_backlog, .wf-discord_mention, .wf-lfa_kickoff { border-left: 4px solid #2ea043 !important; }
+.wf-pr_ready, .wf-pr_draft, .wf-pr_activity, .wf-pr_backlog, .wf-pr_conflict, .wf-pr_followup, .wf-test_requested, .wf-test_recommended, .wf-issue_opened, .wf-issue_backlog, .wf-discord_mention, .wf-lfa_kickoff { border-left: 4px solid #2ea043 !important; }
 .wf-pr_super_review, .wf-model_override { border-left: 4px solid #8957e5 !important; }
 .wf-merge_queue { border-left: 4px solid #1f6feb !important; }
 .wf-close_pr { border-left: 4px solid #d29922 !important; }
@@ -583,9 +583,13 @@ button.btn-purple, a.button.btn-purple { background: #7c3aed; color: #ffffff; bo
 button.btn-purple:hover, a.button.btn-purple:hover { background: #8b5cf6; color: #ffffff; }
 button.btn-teal, a.button.btn-teal { background: #0d9488; color: #ffffff; border: 0; }
 button.btn-teal:hover, a.button.btn-teal:hover { background: #14b8a6; color: #ffffff; }
+button.btn-subtle, a.button.btn-subtle { background: var(--code-bg); color: var(--fg); border: 1px solid var(--line); }
+button.btn-subtle:hover, a.button.btn-subtle:hover { border-color: var(--accent); color: var(--accent); }
 button.btn-amber, a.button.btn-amber { background: #b45309; color: #ffffff; border: 0; }
 button.btn-amber:hover, a.button.btn-amber:hover { background: #d97706; color: #ffffff; }
 button.btn-disabled { background: var(--code-bg); color: var(--muted); border: 1px solid var(--line); opacity: 0.65; cursor: not-allowed; }
+.sc-inline-form { margin: 0; }
+.sc-exp-tag { display: inline-block; margin-top: 0.25rem; padding: 0.08rem 0.4rem; border-radius: 4px; font-size: 0.66rem; font-weight: 600; letter-spacing: 0.03em; text-transform: uppercase; background: var(--code-bg); color: var(--muted); border: 1px solid var(--line); }
 ul.sc-filelist a { color: var(--text); text-decoration: none; }
 ul.sc-filelist a:hover { color: var(--accent); text-decoration: underline; }
 button.sc-rework-btn[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
