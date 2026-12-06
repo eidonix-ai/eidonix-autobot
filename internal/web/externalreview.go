@@ -229,3 +229,112 @@ func (s *Server) buildReviewJobPacket(ctx context.Context, ws *store.Workspace, 
 	}
 	return pkt
 }
+
+// ReviewerStatusView is the human-readable status and quota summary rendered on /merge-ready
+// and /account for each active reviewer-scoped MCP token.
+type ReviewerStatusView struct {
+	TokenID   int64
+	Discord   string
+	Model     string
+	Scope     string // workspace name or "all repos"
+	State     string // Ready, Reviewing, Exhausted, Cooldown, Offline, Never connected
+	Tone      string // ok, busy, warn, err, muted
+	QuotaText string // e.g. "99% (5h) · 100% (wk)" or "50% available"
+	ResetText string // e.g. "resets Dec 12, 10:10 AM ET"
+	Note      string
+	LastSeen  string
+}
+
+func formatReviewerStatus(t store.APIToken, now time.Time) ReviewerStatusView {
+	v := ReviewerStatusView{
+		TokenID: t.ID,
+		Discord: t.ReviewerDiscord,
+		Model:   t.ReviewerModel,
+		Scope:   t.WorkspaceName,
+		Note:    t.WorkerNote,
+	}
+	if v.Scope == "" {
+		v.Scope = "all repos"
+	}
+
+	// Build quota percentage summary if reported.
+	var qParts []string
+	if t.QuotaShortPct >= 0 {
+		qParts = append(qParts, fmt.Sprintf("%d%% (5h)", t.QuotaShortPct))
+	}
+	if t.QuotaWeeklyPct >= 0 {
+		qParts = append(qParts, fmt.Sprintf("%d%% (wk)", t.QuotaWeeklyPct))
+	}
+	if len(qParts) == 1 {
+		v.QuotaText = qParts[0] + " available"
+	} else if len(qParts) > 1 {
+		v.QuotaText = strings.Join(qParts, " · ")
+	}
+
+	// Pick the most relevant future reset timestamp to display.
+	var resetAt time.Time
+	switch {
+	case t.QuotaWeeklyPct >= 0 && t.QuotaWeeklyPct <= 5 && !t.QuotaWeeklyReset.IsZero() && t.QuotaWeeklyReset.After(now):
+		resetAt = t.QuotaWeeklyReset
+	case !t.QuotaShortReset.IsZero() && t.QuotaShortReset.After(now):
+		resetAt = t.QuotaShortReset
+	case !t.QuotaWeeklyReset.IsZero() && t.QuotaWeeklyReset.After(now):
+		resetAt = t.QuotaWeeklyReset
+	}
+	if !resetAt.IsZero() {
+		v.ResetText = "resets " + resetAt.In(eastern).Format("Jan 2, 3:04 PM ET")
+	}
+
+	if t.WorkerUpdatedAt.IsZero() {
+		if t.LastUsedAt.IsZero() {
+			v.State, v.Tone = "Not connected", "muted"
+		} else {
+			v.State, v.Tone = "Connected", "ok"
+			v.LastSeen = t.LastUsedAt.In(eastern).Format("Jan 2, 3:04 PM ET")
+		}
+		return v
+	}
+
+	v.LastSeen = t.WorkerUpdatedAt.In(eastern).Format("Jan 2, 3:04 PM ET")
+	stale := now.Sub(t.WorkerUpdatedAt) > 15*time.Minute
+
+	switch strings.ToLower(t.WorkerState) {
+	case "exhausted":
+		if !resetAt.IsZero() && resetAt.After(now) {
+			v.State, v.Tone = "Exhausted", "err"
+		} else if stale {
+			v.State, v.Tone = "Offline", "muted"
+		} else {
+			v.State, v.Tone = "Exhausted", "err"
+		}
+	case "cooldown":
+		if !resetAt.IsZero() && resetAt.After(now) {
+			v.State, v.Tone = "Cooldown", "warn"
+		} else if stale {
+			v.State, v.Tone = "Offline", "muted"
+		} else {
+			v.State, v.Tone = "Cooldown", "warn"
+		}
+	case "busy":
+		if now.Sub(t.WorkerUpdatedAt) > 35*time.Minute {
+			v.State, v.Tone = "Offline", "muted"
+		} else {
+			v.State, v.Tone = "Reviewing", "busy"
+		}
+	case "ready":
+		if stale {
+			v.State, v.Tone = "Offline", "muted"
+		} else if (t.QuotaShortPct >= 0 && t.QuotaShortPct <= 20) || (t.QuotaWeeklyPct >= 0 && t.QuotaWeeklyPct <= 20) {
+			v.State, v.Tone = "Low quota", "warn"
+		} else {
+			v.State, v.Tone = "Ready", "ok"
+		}
+	default:
+		if stale {
+			v.State, v.Tone = "Offline", "muted"
+		} else {
+			v.State, v.Tone = "Ready", "ok"
+		}
+	}
+	return v
+}

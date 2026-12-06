@@ -218,8 +218,10 @@ func (s *Server) callMCPTool(ctx context.Context, auth *mcpAuth, name string, ra
 			return s.mcpSubmitReviewJob(auth, rawArgs)
 		case "release_review_job":
 			return s.mcpReleaseReviewJob(auth, rawArgs)
+		case "report_worker_status":
+			return s.mcpReportWorkerStatus(auth, rawArgs)
 		default:
-			return nil, fmt.Errorf("reviewer-scoped tokens may only call review-worker tools (list_review_jobs, claim_review_job, heartbeat_review_job, submit_review_job, release_review_job); %q is not permitted", name)
+			return nil, fmt.Errorf("reviewer-scoped tokens may only call review-worker tools (list_review_jobs, claim_review_job, heartbeat_review_job, submit_review_job, release_review_job, report_worker_status); %q is not permitted", name)
 		}
 	}
 	switch name {
@@ -241,8 +243,8 @@ func (s *Server) callMCPTool(ctx context.Context, auth *mcpAuth, name string, ra
 		return s.mcpGetCase(auth, rawArgs)
 	case "list_review_jobs":
 		return s.mcpListReviewJobs(auth, rawArgs)
-	case "claim_review_job", "heartbeat_review_job", "submit_review_job", "release_review_job":
-		return nil, errors.New("claiming and submitting external review jobs requires a reviewer-scoped MCP token bound to a Discord username and agreed model")
+	case "claim_review_job", "heartbeat_review_job", "submit_review_job", "release_review_job", "report_worker_status":
+		return nil, errors.New("claiming, submitting, and reporting external review worker status requires a reviewer-scoped MCP token bound to a Discord username and agreed model")
 	case "manage_drafts":
 		return s.mcpManageDrafts(auth, rawArgs)
 	case "edit_workflow":

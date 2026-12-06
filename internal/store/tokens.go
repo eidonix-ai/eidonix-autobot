@@ -27,19 +27,36 @@ func ValidTokenScope(scope string) bool {
 
 // APIToken is a personal access token belonging to an Autobot user. Its raw secret is never stored.
 type APIToken struct {
-	ID              int64
-	UserID          int64
-	Name            string
-	Prefix          string
-	Scope           string
-	WorkspaceID     int64  // 0 means all workspaces the user may access (disallowed for reviewer scope)
-	WorkspaceName   string // filled when WorkspaceID > 0
-	ReviewerDiscord string // Discord username bound to a reviewer-scoped token
-	ReviewerModel   string // agreed frontier model bound to a reviewer-scoped token
-	CreatedAt       time.Time
-	ExpiresAt       time.Time // zero if no expiry
-	LastUsedAt      time.Time // zero if never used
-	RevokedAt       time.Time // zero if active
+	ID               int64
+	UserID           int64
+	Name             string
+	Prefix           string
+	Scope            string
+	WorkspaceID      int64  // 0 means all workspaces the user may access
+	WorkspaceName    string // filled when WorkspaceID > 0
+	ReviewerDiscord  string // Discord username bound to a reviewer-scoped token
+	ReviewerModel    string // agreed frontier model bound to a reviewer-scoped token
+	WorkerState      string // ready, busy, exhausted, cooldown, or ""
+	QuotaShortPct    int    // 0..100 remaining in short/5h window, or -1 if unknown
+	QuotaShortReset  time.Time
+	QuotaWeeklyPct   int // 0..100 remaining in weekly window, or -1 if unknown
+	QuotaWeeklyReset time.Time
+	WorkerNote       string
+	WorkerUpdatedAt  time.Time
+	CreatedAt        time.Time
+	ExpiresAt        time.Time // zero if no expiry
+	LastUsedAt       time.Time // zero if never used
+	RevokedAt        time.Time // zero if active
+}
+
+// ReviewerStatusUpdate carries live quota and health telemetry from a reviewer worker.
+type ReviewerStatusUpdate struct {
+	State       string // ready, busy, exhausted, cooldown
+	ShortPct    *int   // nil = leave unchanged; -1 = clear/unknown; 0..100
+	ShortReset  *time.Time
+	WeeklyPct   *int // nil = leave unchanged; -1 = clear/unknown; 0..100
+	WeeklyReset *time.Time
+	Note        string
 }
 
 // Active reports whether the token is neither revoked nor expired.
@@ -179,9 +196,14 @@ func (s *Store) createAPIToken(user *User, name, scope string, workspaceID int64
 
 func scanAPIToken(row scanner) (*APIToken, error) {
 	var t APIToken
-	var created, expires, lastUsed, revoked int64
+	var created, expires, lastUsed, revoked, shortReset, weeklyReset, workerUpd int64
 	var wsName sql.NullString
-	err := row.Scan(&t.ID, &t.UserID, &t.Name, &t.Prefix, &t.Scope, &t.WorkspaceID, &wsName, &t.ReviewerDiscord, &t.ReviewerModel, &created, &expires, &lastUsed, &revoked)
+	err := row.Scan(
+		&t.ID, &t.UserID, &t.Name, &t.Prefix, &t.Scope, &t.WorkspaceID, &wsName,
+		&t.ReviewerDiscord, &t.ReviewerModel,
+		&t.WorkerState, &t.QuotaShortPct, &shortReset, &t.QuotaWeeklyPct, &weeklyReset, &t.WorkerNote, &workerUpd,
+		&created, &expires, &lastUsed, &revoked,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -190,6 +212,15 @@ func scanAPIToken(row scanner) (*APIToken, error) {
 	}
 	t.WorkspaceName = wsName.String
 	t.CreatedAt = time.Unix(created, 0)
+	if shortReset != 0 {
+		t.QuotaShortReset = time.Unix(shortReset, 0)
+	}
+	if weeklyReset != 0 {
+		t.QuotaWeeklyReset = time.Unix(weeklyReset, 0)
+	}
+	if workerUpd != 0 {
+		t.WorkerUpdatedAt = time.Unix(workerUpd, 0)
+	}
 	if expires != 0 {
 		t.ExpiresAt = time.Unix(expires, 0)
 	}
@@ -202,7 +233,10 @@ func scanAPIToken(row scanner) (*APIToken, error) {
 	return &t, nil
 }
 
-const apiTokenSelect = `SELECT t.id, t.user_id, t.name, t.prefix, t.scope, t.workspace_id, w.name, t.reviewer_discord, t.reviewer_model, t.created_at, t.expires_at, t.last_used_at, t.revoked_at
+const apiTokenSelect = `SELECT t.id, t.user_id, t.name, t.prefix, t.scope, t.workspace_id, w.name,
+	t.reviewer_discord, t.reviewer_model,
+	t.worker_state, t.quota_short_pct, t.quota_short_reset, t.quota_weekly_pct, t.quota_weekly_reset, t.worker_note, t.worker_updated_at,
+	t.created_at, t.expires_at, t.last_used_at, t.revoked_at
 	FROM api_tokens t LEFT JOIN workspaces w ON w.id = t.workspace_id`
 
 func (s *Store) apiTokenByID(id int64) (*APIToken, error) {
@@ -269,6 +303,104 @@ func (s *Store) AuthenticateAPIToken(raw string) (*APIToken, *User, error) {
 		tok.LastUsedAt = time.Unix(ts, 0)
 	}
 	return tok, u, nil
+}
+
+// UpdateReviewerStatus updates live health and quota telemetry reported by an external reviewer
+// worker using its reviewer-scoped MCP token.
+func (s *Store) UpdateReviewerStatus(tokenID int64, upd ReviewerStatusUpdate) (*APIToken, error) {
+	state := strings.ToLower(strings.TrimSpace(upd.State))
+	switch state {
+	case "ready", "busy", "exhausted", "cooldown":
+	default:
+		return nil, invalid("Choose a valid worker state: ready, busy, exhausted, or cooldown.")
+	}
+	cur, err := s.apiTokenByID(tokenID)
+	if err != nil {
+		return nil, err
+	}
+	if !cur.IsReviewer() || !cur.Active() {
+		return nil, invalid("Only active reviewer-scoped tokens may report worker status.")
+	}
+	shortPct := cur.QuotaShortPct
+	if upd.ShortPct != nil {
+		v := *upd.ShortPct
+		if v < -1 || v > 100 {
+			return nil, invalid("short_pct must be between 0 and 100 (or -1 for unknown).")
+		}
+		shortPct = v
+	}
+	var shortReset int64
+	if !cur.QuotaShortReset.IsZero() {
+		shortReset = cur.QuotaShortReset.Unix()
+	}
+	if upd.ShortReset != nil {
+		if upd.ShortReset.IsZero() {
+			shortReset = 0
+		} else {
+			shortReset = upd.ShortReset.Unix()
+		}
+	}
+	weeklyPct := cur.QuotaWeeklyPct
+	if upd.WeeklyPct != nil {
+		v := *upd.WeeklyPct
+		if v < -1 || v > 100 {
+			return nil, invalid("weekly_pct must be between 0 and 100 (or -1 for unknown).")
+		}
+		weeklyPct = v
+	}
+	var weeklyReset int64
+	if !cur.QuotaWeeklyReset.IsZero() {
+		weeklyReset = cur.QuotaWeeklyReset.Unix()
+	}
+	if upd.WeeklyReset != nil {
+		if upd.WeeklyReset.IsZero() {
+			weeklyReset = 0
+		} else {
+			weeklyReset = upd.WeeklyReset.Unix()
+		}
+	}
+	note := strings.TrimSpace(upd.Note)
+	if utf8.RuneCountInString(note) > 200 {
+		note = string([]rune(note)[:200])
+	}
+	ts := now()
+	if _, err := s.db.Exec(`UPDATE api_tokens
+		SET worker_state = ?, quota_short_pct = ?, quota_short_reset = ?,
+		    quota_weekly_pct = ?, quota_weekly_reset = ?, worker_note = ?, worker_updated_at = ?
+		WHERE id = ?`, state, shortPct, shortReset, weeklyPct, weeklyReset, note, ts, tokenID); err != nil {
+		return nil, err
+	}
+	return s.apiTokenByID(tokenID)
+}
+
+// ActiveReviewerTokens lists all active (non-revoked, non-expired, enabled-user) reviewer-scoped
+// tokens that can access at least one workspace in workspaceIDs (empty = all workspaces).
+func (s *Store) ActiveReviewerTokens(workspaceIDs []int64) ([]APIToken, error) {
+	ts := now()
+	rows, err := s.db.Query(apiTokenSelect+`
+		JOIN users u ON u.id = t.user_id
+		WHERE t.scope = 'reviewer' AND t.revoked_at = 0 AND (t.expires_at = 0 OR t.expires_at > ?) AND u.disabled = 0
+		ORDER BY t.worker_updated_at DESC, t.id ASC`, ts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	allow := map[int64]bool{}
+	for _, id := range workspaceIDs {
+		allow[id] = true
+	}
+	var out []APIToken
+	for rows.Next() {
+		t, err := scanAPIToken(rows)
+		if err != nil {
+			return nil, err
+		}
+		if len(allow) > 0 && t.WorkspaceID > 0 && !allow[t.WorkspaceID] {
+			continue
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
 }
 
 // AddEvent records a line in a workspace's audit history.

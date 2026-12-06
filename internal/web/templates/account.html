@@ -42,7 +42,7 @@
 {{if .Tokens}}
 <div class="scroll">
 <table class="list">
-<thead><tr><th>Name</th><th>Prefix</th><th>Scope</th><th>Workspace</th><th>Reviewer / Model</th><th>Last used</th><th>Status</th><th></th></tr></thead>
+<thead><tr><th>Name</th><th>Prefix</th><th>Scope</th><th>Workspace</th><th>Reviewer / Model</th><th>Quota / Worker</th><th>Last used</th><th>Status</th><th></th></tr></thead>
 <tbody>
 {{range .Tokens}}
 <tr>
@@ -51,6 +51,7 @@
   <td>{{.Scope}}</td>
   <td>{{if .WorkspaceName}}{{.WorkspaceName}}{{else}}<span class="muted">all yours</span>{{end}}</td>
   <td>{{if .IsReviewer}}<code>@{{.ReviewerDiscord}}</code> · <code>{{.ReviewerModel}}</code>{{else}}<span class="muted">—</span>{{end}}</td>
+  <td>{{if .IsReviewer}}{{with index $.ReviewerStatuses .ID}}<span class="rev-pill {{.Tone}}">{{.State}}</span>{{if .QuotaText}} <span class="muted">{{.QuotaText}}</span>{{end}}{{if .ResetText}} <span class="muted">· {{.ResetText}}</span>{{end}}{{if .Note}}<div class="muted">{{.Note}}</div>{{end}}{{end}}{{else}}<span class="muted">—</span>{{end}}</td>
   <td>{{if not .LastUsedAt.IsZero}}{{tsShort .LastUsedAt}}{{else}}<span class="muted">never</span>{{end}}</td>
   <td>{{if not .RevokedAt.IsZero}}<span class="muted">revoked</span>{{else if not .Active}}<span class="muted">expired</span>{{else}}<span class="dot on"></span> active{{if not .ExpiresAt.IsZero}} <span class="muted">(until {{tsShort .ExpiresAt}})</span>{{end}}{{end}}</td>
   <td>{{if .Active}}<form method="post" action="/account/tokens/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="danger">Revoke</button></form>{{end}}</td>

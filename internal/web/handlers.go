@@ -152,7 +152,14 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, status int,
 	if data == nil {
 		data = map[string]any{}
 	}
-	data["Title"], data["Workspaces"], data["Tokens"], data["MCPURL"] = "Your account", wss, tokens, s.mcpEndpointURL(r)
+	revStatuses := map[int64]ReviewerStatusView{}
+	nowT := s.clockNow()
+	for _, t := range tokens {
+		if t.IsReviewer() {
+			revStatuses[t.ID] = formatReviewerStatus(t, nowT)
+		}
+	}
+	data["Title"], data["Workspaces"], data["Tokens"], data["ReviewerStatuses"], data["MCPURL"] = "Your account", wss, tokens, revStatuses, s.mcpEndpointURL(r)
 	if r.URL.Query().Has("changed") {
 		data["Notice"] = "Your password has been changed. Your other sessions were signed out."
 	}

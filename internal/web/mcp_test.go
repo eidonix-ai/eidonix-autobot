@@ -694,11 +694,11 @@ func TestExternalReviewMCPWorkerEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Strict MCP sandboxing: reviewer token ONLY sees the 5 worker tools and cannot call workflow tools.
+	// 2. Strict MCP sandboxing: reviewer token ONLY sees the 6 worker tools and cannot call workflow tools.
 	_, listResp := mcpCall(t, e.srv, revTok, "tools/list", nil)
 	toolsSlice, _ := listResp.Result.(map[string]any)["tools"].([]any)
-	if len(toolsSlice) != 5 {
-		t.Fatalf("expected exactly 5 sandboxed tools for reviewer token, got %d: %+v", len(toolsSlice), toolsSlice)
+	if len(toolsSlice) != 6 {
+		t.Fatalf("expected exactly 6 sandboxed tools for reviewer token, got %d: %+v", len(toolsSlice), toolsSlice)
 	}
 	wfErr, _, wfRaw := mcpToolCall(t, e.srv, revTok, "get_workflow", map[string]any{"workspace": "o/r"})
 	if !wfErr || !strings.Contains(wfRaw, "reviewer-scoped tokens may only call review-worker tools") {
@@ -868,5 +868,53 @@ func TestExternalReviewMCPWorkerEndToEnd(t *testing.T) {
 	mcErr, mcRes, mcRaw := mcpToolCall(t, e.srv, multiTok, "claim_review_job", map[string]any{})
 	if mcErr || mcRes["claimed"] != true || int64(mcRes["job_id"].(float64)) != j2.ID || mcRes["workspace"] != "o/r2" {
 		t.Fatalf("multi-repo claim_review_job failed: err=%v res=%v raw=%s", mcErr, mcRes, mcRaw)
+	}
+
+	// 7. Reporting exhausted/cooldown atomically releases claimed jobs back to open, blocks further
+	//    claims until reset/ready, and surfaces live quota & reset time on /merge-ready and /account.
+	resetAt := time.Now().UTC().Add(3 * time.Hour).Truncate(time.Second)
+	exErr, exRes, exRaw := mcpToolCall(t, e.srv, multiTok, "report_worker_status", map[string]any{
+		"state":          "exhausted",
+		"short_pct":      0,
+		"short_reset_at": resetAt.Format(time.RFC3339),
+		"weekly_pct":     50,
+		"note":           "5-hour limit reached",
+	})
+	if exErr || exRes["released_jobs"].(float64) != 1 {
+		t.Fatalf("report_worker_status(exhausted) must release 1 claimed job: err=%v res=%v raw=%s", exErr, exRes, exRaw)
+	}
+	// Job j2 must be back in open state immediately.
+	j2After, err := e.st.ReviewJobByID(j2.ID)
+	if err != nil || j2After.Status != "open" {
+		t.Fatalf("expected j2 returned to open after exhausted status, got %+v err=%v", j2After, err)
+	}
+	// Exhausted token MUST be refused if it tries to claim work before reset.
+	blkErr, _, blkRaw := mcpToolCall(t, e.srv, multiTok, "claim_review_job", map[string]any{})
+	if !blkErr || !strings.Contains(blkRaw, "exhausted") {
+		t.Fatalf("exhausted token must be refused claim_review_job: err=%v raw=%s", blkErr, blkRaw)
+	}
+	// /merge-ready and /account must display Exhausted + quota + reset time.
+	_, mrHTML := cb.get("/merge-ready")
+	for _, want := range []string{"Frontier Reviewers", "Exhausted", "gemini-4-neon", "@multi_dc", "resets "} {
+		if !strings.Contains(mrHTML, want) {
+			t.Fatalf("GET /merge-ready missing reviewer status %q", want)
+		}
+	}
+	_, accHTML := cb.get("/account")
+	if !strings.Contains(accHTML, "Exhausted") || !strings.Contains(accHTML, "50% (wk)") {
+		t.Fatalf("GET /account missing exhausted quota status")
+	}
+	// Reporting ready clears the block so the worker can claim again.
+	rdErr, _, rdRaw := mcpToolCall(t, e.srv, multiTok, "report_worker_status", map[string]any{
+		"state":      "ready",
+		"short_pct":  50,
+		"weekly_pct": 80,
+	})
+	if rdErr {
+		t.Fatalf("report_worker_status(ready): %s", rdRaw)
+	}
+	reErr, reRes, reRaw := mcpToolCall(t, e.srv, multiTok, "claim_review_job", map[string]any{})
+	if reErr || reRes["claimed"] != true {
+		t.Fatalf("ready token should be able to claim again: err=%v res=%v raw=%s", reErr, reRes, reRaw)
 	}
 }

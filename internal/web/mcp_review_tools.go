@@ -61,10 +61,22 @@ func mcpReviewerToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "release_review_job",
-			"description": "Release a review job you currently hold back to the open queue so another reviewer can claim it.",
+			"description": "Release a review job you currently hold (or omit job_id to release all jobs currently held by this token) back to the open queue so another reviewer can claim it.",
 			"inputSchema": schema(map[string]any{
-				"job_id": intProp("Review job ID currently claimed by this token"),
-			}, "job_id"),
+				"job_id": intProp("Optional review job ID currently claimed by this token; omit to release all jobs held by this token"),
+			}),
+		},
+		{
+			"name":        "report_worker_status",
+			"description": "Report this reviewer worker's live availability, short/weekly quota percentages, and reset timestamps to Autobot's web UI. Reporting exhausted or cooldown automatically releases any jobs currently claimed by this token back to the open queue.",
+			"inputSchema": schema(map[string]any{
+				"state":           strProp("Current worker state: ready, busy, exhausted, or cooldown"),
+				"short_pct":       intProp("Optional remaining quota percentage (0..100, or -1 for unknown) in the short/5-hour window"),
+				"short_reset_at":  strProp("Optional RFC3339 timestamp when the short/5-hour window resets (e.g. 2026-12-07T00:18:24Z)"),
+				"weekly_pct":      intProp("Optional remaining quota percentage (0..100, or -1 for unknown) in the weekly window"),
+				"weekly_reset_at": strProp("Optional RFC3339 timestamp when the weekly window resets"),
+				"note":            strProp("Optional short status note shown in the Autobot web UI (up to 200 chars)"),
+			}, "state"),
 		},
 	}
 }
@@ -318,12 +330,19 @@ func (s *Server) mcpReleaseReviewJob(auth *mcpAuth, rawArgs json.RawMessage) (an
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, fmt.Errorf("invalid arguments: %w", err)
 	}
-	if args.JobID <= 0 {
-		return nil, errors.New("job_id is required")
-	}
 	wss, err := s.mcpReviewerWorkspaces(auth, "")
 	if err != nil {
 		return nil, err
+	}
+	if args.JobID <= 0 {
+		n, err := s.st.ReleaseReviewJobsForToken(auth.tok.ID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"released":       true,
+			"released_count": n,
+		}, nil
 	}
 	_, byID := workspaceIDsOf(wss)
 	existing, err := s.st.ReviewJobByID(args.JobID)
@@ -342,5 +361,68 @@ func (s *Server) mcpReleaseReviewJob(auth *mcpAuth, rawArgs json.RawMessage) (an
 		"job_id":    job.ID,
 		"workspace": job.WorkspaceName,
 		"status":    job.Status,
+	}, nil
+}
+
+func (s *Server) mcpReportWorkerStatus(auth *mcpAuth, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		State         string `json:"state"`
+		ShortPct      *int   `json:"short_pct"`
+		ShortResetAt  string `json:"short_reset_at"`
+		WeeklyPct     *int   `json:"weekly_pct"`
+		WeeklyResetAt string `json:"weekly_reset_at"`
+		Note          string `json:"note"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, fmt.Errorf("invalid arguments: %w", err)
+	}
+	upd := store.ReviewerStatusUpdate{
+		State:     args.State,
+		ShortPct:  args.ShortPct,
+		WeeklyPct: args.WeeklyPct,
+		Note:      args.Note,
+	}
+	parseTS := func(raw string) (*time.Time, error) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return nil, nil
+		}
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid RFC3339 timestamp %q", raw)
+		}
+		// Ignore Unix epoch sentinel (1970-01-01T00:00:00Z) used when a window is inactive.
+		if t.Unix() <= 0 {
+			zero := time.Time{}
+			return &zero, nil
+		}
+		return &t, nil
+	}
+	if ts, err := parseTS(args.ShortResetAt); err != nil {
+		return nil, err
+	} else if ts != nil {
+		upd.ShortReset = ts
+	}
+	if ts, err := parseTS(args.WeeklyResetAt); err != nil {
+		return nil, err
+	} else if ts != nil {
+		upd.WeeklyReset = ts
+	}
+	tok, err := s.st.UpdateReviewerStatus(auth.tok.ID, upd)
+	if err != nil {
+		return nil, err
+	}
+	var released int64
+	if tok.WorkerState == "exhausted" || tok.WorkerState == "cooldown" {
+		released, _ = s.st.ReleaseReviewJobsForToken(tok.ID)
+	}
+	return map[string]any{
+		"recorded":         true,
+		"state":            tok.WorkerState,
+		"reviewer_discord": tok.ReviewerDiscord,
+		"agreed_model":     tok.ReviewerModel,
+		"short_pct":        tok.QuotaShortPct,
+		"weekly_pct":       tok.QuotaWeeklyPct,
+		"released_jobs":    released,
 	}, nil
 }

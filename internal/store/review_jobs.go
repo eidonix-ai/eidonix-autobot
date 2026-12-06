@@ -214,12 +214,41 @@ func (s *Store) ClaimReviewJob(workspaceID, jobID int64, tok *APIToken, leaseMin
 	return s.ClaimReviewJobInWorkspaces([]int64{workspaceID}, jobID, tok, leaseMinutes)
 }
 
+// WorkerUnavailableReason returns a non-empty reason if tok is currently marked exhausted or
+// in cooldown and has not yet reached its reset window (preventing exhausted accounts from
+// claiming work).
+func (t APIToken) WorkerUnavailableReason(nowUnix int64) string {
+	st := strings.ToLower(strings.TrimSpace(t.WorkerState))
+	if st != "exhausted" && st != "cooldown" {
+		return ""
+	}
+	var resetAt int64
+	if !t.QuotaShortReset.IsZero() && t.QuotaShortReset.Unix() > nowUnix {
+		resetAt = t.QuotaShortReset.Unix()
+	}
+	if !t.QuotaWeeklyReset.IsZero() && t.QuotaWeeklyReset.Unix() > nowUnix && (t.QuotaWeeklyPct == 0 || t.QuotaWeeklyPct >= 0 && t.QuotaWeeklyPct <= 5 || resetAt == 0) {
+		if t.QuotaWeeklyReset.Unix() > resetAt {
+			resetAt = t.QuotaWeeklyReset.Unix()
+		}
+	}
+	if resetAt > nowUnix {
+		return "This reviewer account is currently " + st + " until " + time.Unix(resetAt, 0).UTC().Format(time.RFC3339) + "."
+	}
+	if !t.WorkerUpdatedAt.IsZero() && nowUnix-t.WorkerUpdatedAt.Unix() < 15*60 {
+		return "This reviewer account is currently marked " + st + "; update status to ready before claiming work."
+	}
+	return ""
+}
+
 // ClaimReviewJobInWorkspaces atomically claims either a specific jobID (when > 0) or the oldest
 // eligible open job across workspaceIDs for the given reviewer API token. Returns ErrNotFound when
 // no eligible job is available.
 func (s *Store) ClaimReviewJobInWorkspaces(workspaceIDs []int64, jobID int64, tok *APIToken, leaseMinutes int) (*ReviewJob, error) {
 	if tok == nil || !tok.IsReviewer() {
 		return nil, invalid("Claiming review jobs requires a reviewer-scoped MCP token.")
+	}
+	if reason := tok.WorkerUnavailableReason(now()); reason != "" {
+		return nil, invalid("%s", reason)
 	}
 	var allowed []int64
 	for _, id := range workspaceIDs {
@@ -383,6 +412,21 @@ func (s *Store) ReleaseReviewJob(jobID int64, tok *APIToken) (*ReviewJob, error)
 	return s.ReviewJobByID(jobID)
 }
 
+// ReleaseReviewJobsForToken atomically returns all currently claimed jobs held by tokenID back
+// to open (e.g. when a worker hits a quota limit or exits unexpectedly), returning the count
+// of released jobs.
+func (s *Store) ReleaseReviewJobsForToken(tokenID int64) (int64, error) {
+	res, err := s.db.Exec(`UPDATE review_jobs
+		SET status = 'open', claimed_by = NULL, claimed_token = NULL,
+		    claimed_discord = '', claimed_model = '', claimed_at = 0, lease_expires = 0
+		WHERE status = 'claimed' AND claimed_token = ?`, tokenID)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 // SubmitReviewJob completes a claimed review job with the reviewer's report and summary, recording
 // the token's canonical ReviewerDiscord and ReviewerModel.
 func (s *Store) SubmitReviewJob(jobID int64, tok *APIToken, summary, report, reportedModel string) (*ReviewJob, error) {
@@ -484,4 +528,47 @@ func (s *Store) CancelReviewJobsForRun(runID int64) error {
 // runID, or ErrNotFound when none completed in this run.
 func (s *Store) LatestCompletedReviewJobForRun(runID int64) (*ReviewJob, error) {
 	return scanReviewJob(s.db.QueryRow(reviewJobSelect+` WHERE j.run_id = ? AND j.status = 'completed' ORDER BY j.finished_at DESC, j.id DESC LIMIT 1`, runID))
+}
+
+// ReviewQueueSummary summarizes active external review queue counts across workspaceIDs.
+type ReviewQueueSummary struct {
+	Open    int
+	Claimed int
+}
+
+// ReviewQueueCounts returns open and claimed external review job counts across workspaceIDs
+// (after releasing any expired leases).
+func (s *Store) ReviewQueueCounts(workspaceIDs []int64) (ReviewQueueSummary, error) {
+	ts := now()
+	_ = s.releaseExpiredReviewLeases(s.db, ts)
+	var out ReviewQueueSummary
+	where := "status IN ('open','claimed') AND expires_at > ?"
+	args := []any{ts}
+	if len(workspaceIDs) > 0 {
+		ph := make([]string, len(workspaceIDs))
+		for i, id := range workspaceIDs {
+			ph[i] = "?"
+			args = append(args, id)
+		}
+		where += " AND workspace_id IN (" + strings.Join(ph, ",") + ")"
+	}
+	rows, err := s.db.Query(`SELECT status, COUNT(*) FROM review_jobs WHERE `+where+` GROUP BY status`, args...)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var st string
+		var c int
+		if err := rows.Scan(&st, &c); err != nil {
+			return out, err
+		}
+		switch st {
+		case "open":
+			out.Open = c
+		case "claimed":
+			out.Claimed = c
+		}
+	}
+	return out, rows.Err()
 }
