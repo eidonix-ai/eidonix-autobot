@@ -51,3 +51,11 @@ Autobot strictly separates **instance administration**, **user-owned shared reso
 - **Deploy safety on `triage`:** Never restart `autobot.service` while any `test_runs` row is `queued` or `running`. Check `SELECT COUNT(*) FROM test_runs WHERE state IN ('queued','running')` before deploying.
 - **Tests:** Every new block, condition operator, case-file rule, and MCP op must have targeted unit/end-to-end tests that fail when the invariant is broken (`go vet ./...` + `go test`).
 - **Secrets & hygiene:** Never commit secrets, tokens, internal IPs, or `.DS_Store`. Always restore `gh auth switch --user flare-autobot` after pushing with `yatesdr`.
+
+## 6. Model-Tier Harness & Prompting Guardrails (Frontier vs. Non-Frontier)
+
+See [docs/MODEL_HARNESS_NOTES.md](docs/MODEL_HARNESS_NOTES.md) (distilled from *Freehand: The Bitter Lesson Comes to Agent Harnesses*, arXiv:2612.02442) before editing agent preambles, prompts, tools, or the Test Engineer:
+
+- **Non-frontier / local models (`DeepSeek-V4.1-Flash`, `GLM-5.3-Flash`):** Structure is a **crutch** (empirical +5.1 pp gain for DeepSeek V4.1 Flash). Keep explicit single-purpose lenses, numbered protocols, curated read-only tools, and guided scratchpad/compaction reminders.
+- **Frontier reasoning models (`Gemini-4-Neon`, `Claude Opus 5.5`, `GPT-6-astra`):** Heavy presets become a **cage** (Freehand gains +2.5 to +7.6 pp at ~49% lower cost). Keep prompts concise and outcome-focused (no turn-by-turn rituals or naggy reminders), give model-controlled command timeouts (`timeout_sec`) and a per-turn resource **meter** (turns/context/elapsed time), and enforce safety in container/sandbox boundaries rather than bloated prompt rules.
+- **Test Engineer:** Pair frontier models with a clear decision objective (*minimum evidence to validate risk, stop immediately once answered*), a visible time/budget meter, and model-timed `bash` execution inside a hard-capped sandbox. Keep tighter structured checklists if running Test Engineer on a non-frontier model.
