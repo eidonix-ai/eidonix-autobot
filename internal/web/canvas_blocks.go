@@ -400,6 +400,11 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 	testRec := render(mq.TestRecommendation)
 	testReport := render(mq.TestReport)
 	modelName := firstCleanModel(values["input.model"])
+	if modelName == "" && !rs.run.DryRun {
+		if job, jerr := s.st.LatestCompletedReviewJobForRun(rs.run.ID); jerr == nil && job != nil {
+			modelName = firstCleanModel(job.SubmittedModel)
+		}
+	}
 	headSHA := strings.TrimSpace(rs.run.HeadSHA)
 	// For Testing runs (especially queued ones where PR head moved before execution), prefer the
 	// actual commit loaded and tested in rs.it.pr.HeadSHA over the enqueue-time rs.run.HeadSHA.

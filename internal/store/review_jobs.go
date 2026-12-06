@@ -479,3 +479,9 @@ func (s *Store) CancelReviewJobsForRun(runID int64) error {
 	_, err := s.db.Exec(`UPDATE review_jobs SET status = 'cancelled', finished_at = ? WHERE run_id = ? AND status IN ('open','claimed')`, now(), runID)
 	return err
 }
+
+// LatestCompletedReviewJobForRun returns the most recently completed external review job for
+// runID, or ErrNotFound when none completed in this run.
+func (s *Store) LatestCompletedReviewJobForRun(runID int64) (*ReviewJob, error) {
+	return scanReviewJob(s.db.QueryRow(reviewJobSelect+` WHERE j.run_id = ? AND j.status = 'completed' ORDER BY j.finished_at DESC, j.id DESC LIMIT 1`, runID))
+}

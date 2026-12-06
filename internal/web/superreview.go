@@ -247,6 +247,11 @@ func (s *Server) fillSuperReviewTags(rs *runState, n workflow.Node, msg string, 
 	}
 	values["run:super_review_url"] = ""
 	values["run:super_review_callout"] = ""
+	if rs != nil && rs.run != nil {
+		if job, err := s.st.LatestCompletedReviewJobForRun(rs.run.ID); err == nil && job != nil {
+			return
+		}
+	}
 	_, ev, targetNode, _, ok := s.findEscalationTarget(rs, n.ID)
 	if !ok {
 		return
@@ -347,6 +352,20 @@ func (s *Server) fillReviewCreditTag(rs *runState, n workflow.Node, msg string, 
 		cur, ok := byID[curID]
 		if !ok {
 			continue
+		}
+		if cur.Type == workflow.ExternalReview {
+			if job, jerr := s.st.ReviewJobFor(rs.run.ID, cur.ID); jerr == nil && job != nil && job.Status == "completed" && strings.TrimSpace(job.SubmittedModel) != "" {
+				model := strings.TrimSpace(job.SubmittedModel)
+				badge := fmt.Sprintf(
+					"![Frontier Review: %s](https://img.shields.io/badge/Frontier_Review-%s-16a34a?style=flat-square)",
+					model, shieldsEscape(model),
+				)
+				if disc := strings.TrimSpace(job.SubmittedDiscord); disc != "" {
+					badge += fmt.Sprintf(" <sub>via @%s</sub>", disc)
+				}
+				values["run:review_credit"] = badge
+				return
+			}
 		}
 		if cur.Type == workflow.Agent {
 			a, aerr := s.agentSettings(cur, rs.run.Kind)
