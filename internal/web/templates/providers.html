@@ -1,67 +1,251 @@
 {{define "content"}}
-<h1>Your providers</h1>
-<p class="muted">Inference you own and pay for. You choose which workspaces may use each one.</p>
-{{if .Providers}}
-<div class="scroll">
-<table class="list">
-<thead><tr><th>Name</th><th>Kind</th><th>Endpoint</th><th>Models</th><th>Max concurrent</th><th>API key</th></tr></thead>
-<tbody>
-{{range .Providers}}
-<tr>
-  <td><a href="/providers/{{.ID}}">{{.Name}}</a></td>
-  <td>{{if eq .Kind "anthropic"}}Anthropic{{else if eq .Kind "decisions"}}Decisions{{else if eq .Kind "systemone"}}System One{{else if eq .Kind "tavily"}}Tavily{{else if eq .Kind "brave"}}Brave Search{{else}}OpenAI-compatible{{end}}</td>
-  <td>{{if .IsTunnel}}{{with index $.TunnelWorkers .ID}}<span class="rev-pill ok">Tunnel online ({{.}})</span>{{else}}<span class="rev-pill warn">Tunnel offline</span>{{end}}{{else}}{{.Endpoint}}{{end}}</td>
-  <td>{{if or (eq .Kind "tavily") (eq .Kind "brave")}}web search{{else if .ModelCount}}{{.ModelCount}}{{else}}<span class="muted">none: cannot be used</span>{{end}}</td>
-  <td>{{if .MaxConcurrent}}{{.MaxConcurrent}}{{else}}<span class="muted">unlimited</span>{{end}}</td>
-  <td>{{if .HasKey}}set{{else}}<span class="muted">not set</span>{{end}}</td>
-</tr>
-{{end}}
-</tbody>
-</table>
+<div class="prov-header">
+  <div>
+    <h1>Providers &amp; Resource Routing</h1>
+    <p class="muted">See live inference load, which models and workspaces each provider serves, and where each repository's workflows are routed.</p>
+  </div>
+  <div class="prov-header-actions">
+    {{if .PendingDonations}}
+    <a href="/account#reviewer-requests" class="rev-pill warn">{{.PendingDonations}} pending donation{{if gt .PendingDonations 1}}s{{end}} &rarr;</a>
+    {{end}}
+    <a href="/account#contribute-invites" class="button secondary">Shareable Contribute Links</a>
+    <a href="/contribute" class="button secondary">Public Contribute Hub</a>
+  </div>
 </div>
-{{else}}
-<p class="muted">You have no providers yet. Add the first one below.</p>
-{{end}}
 
-{{if .Me.IsAdmin}}
-<section class="panel">
-<h2>Local network endpoints</h2>
-<form method="post" action="/providers/trusted" class="stack">
-  <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <label><span class="lbl">Hosts providers may use on Autobot's own network, one per line <span class="info" tabindex="0" data-tip="Any other provider address must be public. Only admins can change this list.">ⓘ</span></span>
-    <textarea name="hosts" rows="3" class="code" spellcheck="false" autocomplete="off" placeholder="llm.lan:8000">{{.Trusted}}</textarea></label>
-  <button>Save</button>
-</form>
+<div class="prov-kpis" aria-label="Live fleet overview">
+  <div class="panel prov-kpi">
+    <span class="muted">Configured Providers</span>
+    <strong>{{.TotalProviders}}</strong>
+  </div>
+  <div class="panel prov-kpi">
+    <span class="muted">Active In-Flight Calls</span>
+    <strong>{{.TotalInFlight}}</strong>
+  </div>
+  <div class="panel prov-kpi">
+    <span class="muted">Frontier MCP Reviewers</span>
+    <strong>{{.ActiveReviewers}}</strong>
+  </div>
+  <div class="panel prov-kpi">
+    <span class="muted">Workspaces Mapped</span>
+    <strong>{{len .WorkspaceRouting}}</strong>
+  </div>
+</div>
+
+{{if .WorkspaceRouting}}
+<section class="prov-section">
+  <div class="prov-sec-head">
+    <h2>Where Everything Is Connected</h2>
+    <span class="muted">Per-repository view of model pools, live canvas wiring, frontier MCP reviewers, and test hardware.</span>
+  </div>
+  <div class="prov-ws-grid">
+    {{range .WorkspaceRouting}}
+    <article class="panel prov-ws-card">
+      <div class="prov-ws-head">
+        <div>
+          <h3><a href="{{.WS.Path}}">{{.WS.Name}}</a></h3>
+        </div>
+        <div class="prov-ws-links">
+          <a href="{{.WS.Path}}/workflows">Canvas</a>
+          <a href="{{.WS.Path}}/settings">Settings</a>
+        </div>
+      </div>
+
+      <div class="prov-ws-group">
+        <h4>Model Pool (Lent Inference)</h4>
+        {{if .ModelGroups}}
+        <ul class="prov-pool-list">
+          {{range .ModelGroups}}
+          <li>
+            <div class="prov-pool-model">
+              <code>{{.Model}}</code>
+              <span class="muted">{{if .InFlight}}{{.InFlight}} active · {{end}}{{if .Unlimited}}no cap{{else}}cap {{.TotalCap}}{{end}}</span>
+            </div>
+            <div class="prov-chip-row">
+              {{range .Backends}}
+              {{if .CanView}}<a href="/providers/{{.ProviderID}}" class="prov-chip tone-{{.StatusTone}}">{{else}}<span class="prov-chip tone-{{.StatusTone}}">{{end}}
+                {{.ProviderName}}{{if .IsTunnel}}{{if .TunnelOnline}} (tunnel:{{.TunnelWorkers}}){{else}} (offline){{end}}{{end}}{{if .MaxConcurrent}} · {{.InFlight}}/{{.MaxConcurrent}}{{else if .InFlight}} · {{.InFlight}}{{end}}
+              {{if .CanView}}</a>{{else}}</span>{{end}}
+              {{end}}
+            </div>
+          </li>
+          {{end}}
+        </ul>
+        {{else}}
+        <p class="muted prov-empty">No inference models lent to this repository yet.</p>
+        {{end}}
+      </div>
+
+      {{if .CanvasSlots}}
+      <div class="prov-ws-group">
+        <h4>Live Canvas Routing</h4>
+        <div class="prov-chip-row">
+          {{range .CanvasSlots}}
+          <span class="prov-chip tone-{{.Tone}}"><strong>{{.Kind}} {{.Role}}:</strong> {{.Target}}</span>
+          {{end}}
+        </div>
+      </div>
+      {{end}}
+
+      <div class="prov-ws-foot">
+        <div>
+          <h4>Frontier Reviewers (MCP)</h4>
+          {{if .Reviewers}}
+          <div class="prov-chip-row">
+            {{range .Reviewers}}
+            <span class="prov-chip tone-{{.Tone}}">@{{.Discord}} · {{.Model}} · {{.State}}{{if .QuotaText}} ({{.QuotaText}}){{end}}</span>
+            {{end}}
+          </div>
+          {{else}}
+          <span class="muted prov-empty">None connected</span>
+          {{end}}
+        </div>
+
+        <div>
+          <h4>Test Hardware &amp; Search</h4>
+          <div class="prov-chip-row">
+            {{range .Machines}}
+            <span class="prov-chip tone-{{.Tone}}">{{.Name}} · {{.State}}</span>
+            {{end}}
+            {{range .SearchNames}}
+            <span class="prov-chip tone-info">Search: {{.}}</span>
+            {{end}}
+            {{if and (not .Machines) (not .SearchNames)}}
+            <span class="muted prov-empty">None attached</span>
+            {{end}}
+          </div>
+        </div>
+      </div>
+    </article>
+    {{end}}
+  </div>
 </section>
 {{end}}
+
+<section class="prov-section">
+  <div class="prov-sec-head">
+    <h2>Your Providers</h2>
+    <span class="muted">Click any provider to discover models, adjust concurrency caps, or change which workspaces it is lent to.</span>
+  </div>
+  {{if .Providers}}
+  <div class="panel prov-table-panel">
+  <div class="scroll">
+  <table class="list prov-table">
+  <thead><tr><th>Provider</th><th>Status</th><th>Permitted Models</th><th>Connected Workspaces</th><th>Max concurrent</th><th></th></tr></thead>
+  <tbody>
+  {{range .Providers}}
+  <tr>
+    <td>
+      <a href="/providers/{{.ID}}"><strong>{{.Name}}</strong></a>
+      <div class="prov-sub">{{.KindLabel}} · {{if .IsTunnel}}<code>Outbound tunnel</code>{{else}}<code>{{.Endpoint}}</code>{{end}}{{if .HasKey}} · key set{{end}}</div>
+    </td>
+    <td>
+      <span class="rev-pill {{.StatusTone}}">{{.StatusLabel}}</span>
+      {{if .LastErr}}<div class="prov-sub">{{.LastErr}}</div>{{end}}
+    </td>
+    <td>
+      {{if or (eq .Kind "tavily") (eq .Kind "brave")}}
+      <span class="prov-chip tone-info">web search</span>
+      {{else if .Models}}
+      <div class="prov-chip-row">{{range .Models}}<span class="prov-chip"><code>{{.}}</code></span>{{end}}</div>
+      {{else}}
+      <span class="muted">none enabled</span>
+      {{end}}
+    </td>
+    <td>
+      {{if .Workspaces}}
+      <div class="prov-chip-row">{{range .Workspaces}}<a href="{{.Path}}" class="prov-chip">{{.Name}}</a>{{end}}</div>
+      {{else}}
+      <span class="muted">not lent anywhere</span>
+      {{end}}
+    </td>
+    {{if .MaxConcurrent}}<td>{{.MaxConcurrent}}</td>{{else}}<td><span class="muted">unlimited</span></td>{{end}}
+    <td><a href="/providers/{{.ID}}" class="button secondary prov-btn-sm">Manage</a></td>
+  </tr>
+  {{end}}
+  </tbody>
+  </table>
+  </div>
+  </div>
+  {{else}}
+  <p class="muted">You have no providers yet. Add one below.</p>
+  {{end}}
+</section>
 
 {{if .Others}}
-<section class="panel">
-<h2>Other users' providers</h2>
-<div class="scroll"><table class="list">
-<thead><tr><th>Owner</th><th>Name</th><th>Endpoint</th><th>Models</th></tr></thead>
-<tbody>{{range .Others}}<tr><td>{{.Owner}}</td><td><a href="/providers/{{.ID}}">{{.Name}}</a></td><td>{{.Endpoint}}</td>
-<td>{{if .ModelCount}}{{.ModelCount}}{{else}}<span class="muted">none</span>{{end}}</td></tr>{{end}}</tbody>
-</table></div>
-<p class="hint">As an admin you can see these, but only their owners can change or lend them.</p>
+<section class="prov-section">
+  <div class="prov-sec-head">
+    <h2>Other Users' Providers</h2>
+    <span class="muted">Read-only admin view — only the owner can edit or lend these.</span>
+  </div>
+  <div class="panel prov-table-panel">
+  <div class="scroll">
+  <table class="list prov-table">
+  <thead><tr><th>Owner</th><th>Provider</th><th>Status</th><th>Permitted Models</th><th>Connected Workspaces</th><th>Max concurrent</th></tr></thead>
+  <tbody>
+  {{range .Others}}
+  <tr>
+    <td>{{.Owner}}</td>
+    <td>
+      <a href="/providers/{{.ID}}"><strong>{{.Name}}</strong></a>
+      <div class="prov-sub">{{.KindLabel}} · {{if .IsTunnel}}<code>Outbound tunnel</code>{{else}}<code>{{.Endpoint}}</code>{{end}}</div>
+    </td>
+    <td><span class="rev-pill {{.StatusTone}}">{{.StatusLabel}}</span></td>
+    <td>
+      {{if or (eq .Kind "tavily") (eq .Kind "brave")}}
+      <span class="prov-chip tone-info">web search</span>
+      {{else if .Models}}
+      <div class="prov-chip-row">{{range .Models}}<span class="prov-chip"><code>{{.}}</code></span>{{end}}</div>
+      {{else}}
+      <span class="muted">none</span>
+      {{end}}
+    </td>
+    <td>
+      {{if .Workspaces}}
+      <div class="prov-chip-row">{{range .Workspaces}}<a href="{{.Path}}" class="prov-chip">{{.Name}}</a>{{end}}</div>
+      {{else}}
+      <span class="muted">not lent</span>
+      {{end}}
+    </td>
+    {{if .MaxConcurrent}}<td>{{.MaxConcurrent}}</td>{{else}}<td><span class="muted">unlimited</span></td>{{end}}
+  </tr>
+  {{end}}
+  </tbody>
+  </table>
+  </div>
+  </div>
 </section>
 {{end}}
 
+<div class="prov-manage-grid">
+  <section class="panel">
+    <h2>Add a Provider</h2>
+    <form method="post" action="/providers" class="stack">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <label>Provider
+        <select name="preset">
+          {{range .Presets}}<option value="{{.Key}}"{{if eq (or ($.Form.Get "preset") "openrouter") .Key}} selected{{end}}>{{.Label}}</option>{{end}}
+        </select>
+      </label>
+      <label>Name <input name="name" value="{{.Form.Get "name"}}" placeholder="Leave blank to use the provider's own name" autocomplete="off"></label>
+      <label>API key <input type="password" name="api_key" autocomplete="off" placeholder="Optional for some local endpoints"></label>
+      <label>Endpoint, for Custom only <input name="endpoint" value="{{.Form.Get "endpoint"}}" placeholder="https://llm.example.com/v1" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+      <label>Max concurrent requests <input type="number" name="max_concurrent" min="0" max="100" value="{{if .Form.Has "max_concurrent"}}{{.Form.Get "max_concurrent"}}{{else}}0{{end}}" placeholder="0 = unlimited"></label>
+      <button>Add provider</button>
+    </form>
+    <p class="hint spaced">After adding it, permit the models it may use and choose the workspaces to lend it to. Models are opt-in and keys are encrypted at rest.</p>
+  </section>
 
-<section class="panel">
-<h2>Add a provider</h2>
-<form method="post" action="/providers" class="stack">
-  <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <label>Provider
-    <select name="preset">
-      {{range .Presets}}<option value="{{.Key}}"{{if eq (or ($.Form.Get "preset") "openrouter") .Key}} selected{{end}}>{{.Label}}</option>{{end}}
-    </select>
-  </label>
-  <label>Name <input name="name" value="{{.Form.Get "name"}}" placeholder="Leave blank to use the provider's own name" autocomplete="off"></label>
-  <label>API key <input type="password" name="api_key" autocomplete="off" placeholder="Optional for some local endpoints"></label>
-  <label>Endpoint, for Custom only <input name="endpoint" value="{{.Form.Get "endpoint"}}" placeholder="https://llm.example.com/v1" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
-  <button>Add provider</button>
-</form>
-<p class="hint">After adding it, permit the models it may use and choose the workspaces to lend it to. Models are opt-in: a provider with none permitted, or lent nowhere, is not used. The key is encrypted and never shown again, not even to admins.</p>
-</section>
+  {{if .Me.IsAdmin}}
+  <section class="panel">
+    <h2>Local Network Endpoints</h2>
+    <form method="post" action="/providers/trusted" class="stack">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <label><span class="lbl">Hosts providers may use on Autobot's own network, one per line <span class="info" tabindex="0" data-tip="Any other provider address must be public. Only admins can change this list.">ⓘ</span></span>
+        <textarea name="hosts" rows="4" class="code" spellcheck="false" autocomplete="off" placeholder="llm.lan:8000">{{.Trusted}}</textarea></label>
+      <button>Save trusted hosts</button>
+    </form>
+  </section>
+  {{end}}
+</div>
 {{end}}

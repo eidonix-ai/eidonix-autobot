@@ -17,6 +17,7 @@ import (
 	"github.com/eidonix-ai/autobot/internal/providers"
 	"github.com/eidonix-ai/autobot/internal/search"
 	"github.com/eidonix-ai/autobot/internal/store"
+	"github.com/eidonix-ai/autobot/internal/workflow"
 )
 
 // hostRE is a host a provider may be trusted at on the local network: a name or an address, with
@@ -86,25 +87,304 @@ func (s *Server) providerList(w http.ResponseWriter, r *http.Request) {
 	s.providersPage(w, r, http.StatusOK, nil)
 }
 
+type providerRowView struct {
+	*store.Provider
+	Models        []string
+	Workspaces    []store.Workspace
+	InFlight      int
+	CoolingDown   bool
+	CoolUntil     string
+	LastErr       string
+	TunnelWorkers int
+	StatusLabel   string
+	StatusTone    string // ok, busy, warn, err, muted
+	KindLabel     string
+}
+
+type modelPoolGroup struct {
+	Model     string
+	Backends  []modelBackendView
+	TotalCap  int // 0 if any backend is unlimited
+	Unlimited bool
+	InFlight  int
+}
+
+type modelBackendView struct {
+	ProviderID    int64
+	ProviderName  string
+	CanView       bool
+	IsTunnel      bool
+	TunnelOnline  bool
+	TunnelWorkers int
+	InFlight      int
+	MaxConcurrent int
+	CoolingDown   bool
+	StatusTone    string
+}
+
+type wsCanvasSlotView struct {
+	Kind       string // PR, Issue, Testing, Discord
+	Role       string // Agent, Super, Decision, External Review
+	Target     string // e.g. "Eidonix · deepseek-4.1-flash-1017" or "3 External Review blocks (MCP)"
+	Tone       string // ok, info, warn
+}
+
+type wsMachinePill struct {
+	Name  string
+	State string // Ready, Busy, Offline
+	Tone  string // ok, busy, muted
+}
+
+type workspaceRoutingView struct {
+	WS             store.Workspace
+	ModelGroups    []modelPoolGroup
+	CanvasSlots    []wsCanvasSlotView
+	Reviewers      []ReviewerStatusView
+	SearchNames    []string
+	Machines       []wsMachinePill
+	ExternalBlocks int
+}
+
+func providerKindLabel(kind string) string {
+	switch kind {
+	case store.KindAnthropic:
+		return "Anthropic"
+	case store.KindDecisions:
+		return "Decisions"
+	case store.KindSystemOne:
+		return "System One"
+	case store.KindTavily:
+		return "Tavily Search"
+	case store.KindBrave:
+		return "Brave Search"
+	default:
+		return "OpenAI-compatible"
+	}
+}
+
+func (s *Server) buildProviderRowView(p *store.Provider, modelsByProv map[int64][]string, loansByProv map[int64][]store.Workspace) providerRowView {
+	snap := s.pool.snapshot(p.ID)
+	tw := 0
+	if p.IsTunnel {
+		tw = s.infTunnel.OnlineWorkers(p.ID)
+	}
+	v := providerRowView{
+		Provider:      p,
+		Models:        modelsByProv[p.ID],
+		Workspaces:    loansByProv[p.ID],
+		InFlight:      snap.InFlight,
+		CoolingDown:   !snap.CoolUntil.IsZero(),
+		LastErr:       snap.LastErr,
+		TunnelWorkers: tw,
+		KindLabel:     providerKindLabel(p.Kind),
+	}
+	switch {
+	case p.IsTunnel && tw == 0:
+		v.StatusLabel, v.StatusTone = "Tunnel offline", "warn"
+	case v.CoolingDown:
+		v.StatusLabel, v.StatusTone = "Cooling down", "err"
+	case !store.SearchKind(p.Kind) && len(v.Models) == 0:
+		v.StatusLabel, v.StatusTone = "No models enabled", "muted"
+	case len(v.Workspaces) == 0:
+		v.StatusLabel, v.StatusTone = "Not lent", "muted"
+	case p.IsTunnel && v.InFlight > 0:
+		v.StatusLabel = fmt.Sprintf("Tunnel (%d) · %d active", tw, v.InFlight)
+		v.StatusTone = "busy"
+	case p.IsTunnel:
+		v.StatusLabel = fmt.Sprintf("Tunnel online (%d)", tw)
+		v.StatusTone = "ok"
+	case v.InFlight > 0 && p.MaxConcurrent > 0:
+		v.StatusLabel = fmt.Sprintf("Active %d/%d", v.InFlight, p.MaxConcurrent)
+		v.StatusTone = "busy"
+	case v.InFlight > 0:
+		v.StatusLabel = fmt.Sprintf("Active (%d)", v.InFlight)
+		v.StatusTone = "busy"
+	default:
+		v.StatusLabel, v.StatusTone = "Ready", "ok"
+	}
+	return v
+}
+
+func (s *Server) buildWorkspaceRouting(u *store.User, allProvs map[int64]*store.Provider) ([]workspaceRoutingView, int) {
+	wss, err := s.st.Workspaces(u)
+	if err != nil {
+		return nil, 0
+	}
+	wsIDs := make([]int64, 0, len(wss))
+	for _, w := range wss {
+		wsIDs = append(wsIDs, w.ID)
+	}
+	revTokens, _ := s.st.ActiveReviewerTokens(wsIDs)
+	claimCounts, _ := s.st.ActiveClaimCountsByToken()
+	nowT := s.clockNow()
+
+	out := make([]workspaceRoutingView, 0, len(wss))
+	for _, ws := range wss {
+		rv := workspaceRoutingView{WS: ws}
+
+		// 1. Model pool (grouped by model ID so pool redundancy & load are crystal clear).
+		avail, _ := s.st.AvailableModels(ws.ID)
+		byModel := map[string]*modelPoolGroup{}
+		var modelOrder []string
+		for _, m := range avail {
+			grp := byModel[m.Model]
+			if grp == nil {
+				grp = &modelPoolGroup{Model: m.Model}
+				byModel[m.Model] = grp
+				modelOrder = append(modelOrder, m.Model)
+			}
+			snap := s.pool.snapshot(m.ProviderID)
+			p := allProvs[m.ProviderID]
+			isTun := p != nil && p.IsTunnel
+			tw := 0
+			if isTun {
+				tw = s.infTunnel.OnlineWorkers(m.ProviderID)
+			}
+			tone := "ok"
+			switch {
+			case isTun && tw == 0:
+				tone = "warn"
+			case !snap.CoolUntil.IsZero():
+				tone = "err"
+			case snap.InFlight > 0:
+				tone = "busy"
+			}
+			grp.Backends = append(grp.Backends, modelBackendView{
+				ProviderID:    m.ProviderID,
+				ProviderName:  m.ProviderName,
+				CanView:       u.IsAdmin || m.OwnerID == u.ID,
+				IsTunnel:      isTun,
+				TunnelOnline:  tw > 0,
+				TunnelWorkers: tw,
+				InFlight:      snap.InFlight,
+				MaxConcurrent: m.MaxConcurrent,
+				CoolingDown:   !snap.CoolUntil.IsZero(),
+				StatusTone:    tone,
+			})
+			grp.InFlight += snap.InFlight
+			if m.MaxConcurrent <= 0 {
+				grp.Unlimited = true
+			} else {
+				grp.TotalCap += m.MaxConcurrent
+			}
+		}
+		sort.Strings(modelOrder)
+		for _, m := range modelOrder {
+			rv.ModelGroups = append(rv.ModelGroups, *byModel[m])
+		}
+
+		// 2. Live canvas wiring summary (shows where defaults/external reviews actually point!).
+		refLabel := func(ref workflow.ModelRef) string {
+			if !ref.Set() {
+				return ""
+			}
+			if ref.Provider == 0 {
+				return "Pool · " + ref.Model
+			}
+			if p := allProvs[ref.Provider]; p != nil {
+				return p.Name + " · " + ref.Model
+			}
+			return ref.Model
+		}
+		for _, k := range []struct{ key, label string }{
+			{workflow.PR, "PR"},
+			{workflow.Issue, "Issue"},
+			{workflow.Testing, "Testing"},
+			{workflow.Discord, "Discord"},
+		} {
+			wf, g, err := s.loadWorkflow(&ws, k.key)
+			if err != nil || wf == nil || !wf.Live {
+				continue
+			}
+			extCount := 0
+			for _, n := range g.Nodes {
+				if n.Type == workflow.ExternalReview {
+					extCount++
+				}
+			}
+			rv.ExternalBlocks += extCount
+			if extCount > 0 {
+				rv.CanvasSlots = append(rv.CanvasSlots, wsCanvasSlotView{
+					Kind: k.label, Role: "Frontier", Target: fmt.Sprintf("%d External Review block(s) (MCP)", extCount), Tone: "ok",
+				})
+			}
+			if lbl := refLabel(g.Defaults.Agent); lbl != "" {
+				rv.CanvasSlots = append(rv.CanvasSlots, wsCanvasSlotView{
+					Kind: k.label, Role: "Default Agent", Target: lbl, Tone: "info",
+				})
+			}
+			if lbl := refLabel(g.Defaults.Super); lbl != "" {
+				tone := "info"
+				if p := allProvs[g.Defaults.Super.Provider]; p != nil && p.HasKey && !p.IsTunnel && strings.Contains(strings.ToLower(p.Endpoint), "googleapis.com") {
+					tone = "warn" // highlight direct API key fallback clearly!
+				}
+				rv.CanvasSlots = append(rv.CanvasSlots, wsCanvasSlotView{
+					Kind: k.label, Role: "Super / Fallback", Target: lbl, Tone: tone,
+				})
+			}
+		}
+
+		// 3. Frontier MCP reviewers serving this workspace.
+		for _, t := range revTokens {
+			if t.AllowsWorkspace(ws.ID) {
+				rv.Reviewers = append(rv.Reviewers, formatReviewerStatus(t, claimCounts[t.ID], nowT))
+			}
+		}
+
+		// 4. Web search providers.
+		if sp, serr := s.st.SearchProviders(ws.ID); serr == nil {
+			for _, p := range sp {
+				rv.SearchNames = append(rv.SearchNames, p.ProviderName)
+			}
+		}
+
+		// 5. Donated test hardware machines.
+		if machs, merr := s.st.Machines(ws.ID); merr == nil {
+			for _, m := range machs {
+				mv, verr := s.machineView(&ws, m)
+				if verr != nil {
+					continue
+				}
+				state, tone := "Offline", "muted"
+				switch {
+				case mv.Ready():
+					state, tone = "Ready", "ok"
+				case mv.Run != nil:
+					state, tone = "Busy", "busy"
+				case !m.Enabled:
+					state, tone = "Paused", "warn"
+				}
+				rv.Machines = append(rv.Machines, wsMachinePill{Name: m.Name, State: state, Tone: tone})
+			}
+		}
+
+		out = append(out, rv)
+	}
+	return out, len(revTokens)
+}
+
 func (s *Server) providersPage(w http.ResponseWriter, r *http.Request, status int, data map[string]any) {
 	list, err := s.st.Providers(me(r).ID)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
+	allList, err := s.st.Providers(0)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	allByID := map[int64]*store.Provider{}
 	var others []*store.Provider
-	if me(r).IsAdmin { // an admin sees everyone's, read-only
-		all, err := s.st.Providers(0)
-		if err != nil {
-			s.fail(w, err)
-			return
-		}
-		for _, p := range all {
-			if p.OwnerID != me(r).ID {
-				others = append(others, p)
-			}
+	for _, p := range allList {
+		allByID[p.ID] = p
+		if me(r).IsAdmin && p.OwnerID != me(r).ID {
+			others = append(others, p)
 		}
 	}
+	modelsByProv, _ := s.st.AllProviderModelsMap()
+	loansByProv, _ := s.st.AllProviderLoansMap()
+
 	if data == nil {
 		data = map[string]any{}
 	}
@@ -114,18 +394,43 @@ func (s *Server) providersPage(w http.ResponseWriter, r *http.Request, status in
 	if r.URL.Query().Has("trusted") {
 		data["Notice"] = "Saved."
 	}
-	tunnelWorkers := map[int64]int{}
+
+	myViews := make([]providerRowView, 0, len(list))
+	totalInFlight := 0
 	for _, p := range list {
-		if p.IsTunnel {
-			tunnelWorkers[p.ID] = s.infTunnel.OnlineWorkers(p.ID)
-		}
+		v := s.buildProviderRowView(p, modelsByProv, loansByProv)
+		totalInFlight += v.InFlight
+		myViews = append(myViews, v)
 	}
+	otherViews := make([]providerRowView, 0, len(others))
 	for _, p := range others {
-		if p.IsTunnel {
-			tunnelWorkers[p.ID] = s.infTunnel.OnlineWorkers(p.ID)
-		}
+		v := s.buildProviderRowView(p, modelsByProv, loansByProv)
+		totalInFlight += v.InFlight
+		otherViews = append(otherViews, v)
 	}
-	data["Title"], data["Providers"], data["Others"], data["Presets"], data["TunnelWorkers"] = "Providers", list, others, presets, tunnelWorkers
+
+	routing, activeReviewers := s.buildWorkspaceRouting(me(r), allByID)
+
+	// Pending community donations count for a quick jump link to /account.
+	wss, _ := s.st.Workspaces(me(r))
+	wsIDs := make([]int64, 0, len(wss))
+	for _, ws := range wss {
+		wsIDs = append(wsIDs, ws.ID)
+	}
+	pRev, _ := s.st.PendingReviewerRequests(wsIDs, me(r).IsAdmin)
+	pInf, _ := s.st.PendingInferenceRequests(wsIDs, me(r).IsAdmin)
+	pHW, _ := s.st.PendingHardwareRequests(wsIDs, me(r).IsAdmin)
+
+	data["Title"] = "Providers & Routing"
+	data["Wide"] = true
+	data["Providers"] = myViews
+	data["Others"] = otherViews
+	data["Presets"] = presets
+	data["WorkspaceRouting"] = routing
+	data["TotalProviders"] = len(myViews) + len(otherViews)
+	data["TotalInFlight"] = totalInFlight
+	data["ActiveReviewers"] = activeReviewers
+	data["PendingDonations"] = len(pRev) + len(pInf) + len(pHW)
 	if me(r).IsAdmin {
 		hosts, err := s.st.TrustedHosts()
 		if err != nil {

@@ -606,3 +606,43 @@ func (s *Store) LendProvider(p *Provider, workspaceIDs []int64, actor *User) err
 	}
 	return tx.Commit()
 }
+
+// AllProviderModelsMap returns provider_id -> sorted permitted model IDs in a single read query.
+func (s *Store) AllProviderModelsMap() (map[int64][]string, error) {
+	rows, err := s.ro().Query(`SELECT provider_id, model_id FROM provider_models ORDER BY provider_id, model_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64][]string{}
+	for rows.Next() {
+		var pid int64
+		var m string
+		if err := rows.Scan(&pid, &m); err != nil {
+			return nil, err
+		}
+		out[pid] = append(out[pid], m)
+	}
+	return out, rows.Err()
+}
+
+// AllProviderLoansMap returns provider_id -> workspaces it is lent to in a single read query.
+func (s *Store) AllProviderLoansMap() (map[int64][]Workspace, error) {
+	rows, err := s.ro().Query(`SELECT l.provider_id, w.id, w.name, w.created_at
+		FROM provider_loans l JOIN workspaces w ON w.id = l.workspace_id
+		ORDER BY l.provider_id, w.name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64][]Workspace{}
+	for rows.Next() {
+		var pid, wid, created int64
+		var name string
+		if err := rows.Scan(&pid, &wid, &name, &created); err != nil {
+			return nil, err
+		}
+		out[pid] = append(out[pid], Workspace{ID: wid, Name: name, CreatedAt: time.Unix(created, 0)})
+	}
+	return out, rows.Err()
+}
