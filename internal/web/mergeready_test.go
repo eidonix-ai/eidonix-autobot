@@ -1567,3 +1567,83 @@ func TestTestingCanvasEndToEndAndFailedTestDemotesReady(t *testing.T) {
 		t.Fatalf("CheckStateInvariants final: err=%v issues=%+v", ierr, issues)
 	}
 }
+
+func TestCountSectionItemsAndBuildMergeCardFallback(t *testing.T) {
+	if got := countSectionItems("None."); got != 0 {
+		t.Fatalf("expected 0 for None., got %d", got)
+	}
+	if got := countSectionItems("No blockers found."); got != 0 {
+		t.Fatalf("expected 0 for No blockers found., got %d", got)
+	}
+	report := `### Recommendation: Ready To Merge
+
+## Merge Risk
+**Level:** Low
+- Fast-path performance preserved.
+
+## Blockers
+None.
+
+## Should Fix
+None.
+
+## Subtract / Simplify
+1. **Delete dead param:**
+   - nested detail line should not double count
+2. **Deduplicate helper:** second item
+3. **Reuse existing parser:** third item
+4. **Trim boilerplate:** fourth item
+
+## Nits
+- **Nit 1:** first bullet
+- **Nit 2:** second bullet
+- **Nit 3:** third bullet
+- **Nit 4:** fourth bullet
+`
+	e := newEnv(t)
+	ws := &store.Workspace{ID: 1, Name: "org/repo"}
+	card := e.ui.buildMergeCard(ws, store.MergeReadyItem{
+		WorkspaceID:   1,
+		WorkspaceName: "org/repo",
+		Number:        642,
+		HeadSHA:       "209de9df",
+		ReviewedSHA:   "209de9df",
+		MergeRisk:     "medium_high",
+		ReviewSummary: "Ready to merge; clean refactor with optional simplifications.",
+		ReviewReport:  report,
+	}, workflow.ModelRef{}, wsTestInfo{})
+	if card.BlockersCount != 0 || card.ShouldFixCount != 0 || card.SimplifyCount != 4 || card.NitsCount != 4 {
+		t.Fatalf("unexpected counts: blockers=%d shouldFix=%d simplify=%d nits=%d",
+			card.BlockersCount, card.ShouldFixCount, card.SimplifyCount, card.NitsCount)
+	}
+	if card.MergeRiskLabel != "Low" {
+		t.Fatalf("expected post-review Merge Risk 'Low' to override pre-review medium_high, got %q", card.MergeRiskLabel)
+	}
+
+	// Verify real blockers also count & set bad tone even without a summary count line.
+	crReport := `### Recommendation: Changes Requested
+
+## Blockers
+1. **Race condition in cache**
+   - sub-bullet detail
+2. **OOB stride overflow**
+
+## Should Fix
+1. **Add regression test**
+`
+	cardCR := e.ui.buildMergeCard(ws, store.MergeReadyItem{
+		WorkspaceID:   1,
+		WorkspaceName: "org/repo",
+		Number:        643,
+		HeadSHA:       "abcdef12",
+		ReviewedSHA:   "abcdef12",
+		ReviewSummary: "Changes requested due to two verified bugs.",
+		ReviewReport:  crReport,
+	}, workflow.ModelRef{}, wsTestInfo{})
+	if cardCR.BlockersCount != 2 || cardCR.ShouldFixCount != 1 {
+		t.Fatalf("expected blockers=2 shouldFix=1, got blockers=%d shouldFix=%d", cardCR.BlockersCount, cardCR.ShouldFixCount)
+	}
+	if len(cardCR.Findings) == 0 || cardCR.Findings[0].Label != "Blockers" || cardCR.Findings[0].Count != 2 || cardCR.Findings[0].Tone != "bad" {
+		t.Fatalf("expected red Blockers:2 stat, got %+v", cardCR.Findings)
+	}
+}

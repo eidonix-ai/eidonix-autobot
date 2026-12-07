@@ -785,11 +785,32 @@ func formatMergeRisk(raw string) (label, tone string) {
 	}
 }
 
-// parsePostReviewRisk extracts an explicit post-review "Merge Risk: Low|Medium|High" heading if present.
-func parsePostReviewRisk(summary string) string {
-	clean := htmlTagRE.ReplaceAllString(summary, "")
-	if m := postRiskRE.FindStringSubmatch(clean); len(m) >= 2 {
-		return strings.TrimSpace(m[1])
+var mergeRiskLevelRE = regexp.MustCompile(`(?i)^(?:[-*+]\s+)?(?:level\s*:\s*)?(Low|Medium[- ]High|Medium|High)\b`)
+
+// parsePostReviewRisk extracts an explicit post-review "Merge Risk: Low|Medium|High" heading or
+// a "## Merge Risk" section's "**Level:** Low|Medium|High" line across summary/report texts.
+func parsePostReviewRisk(texts ...string) string {
+	for _, raw := range texts {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		clean := strings.ReplaceAll(htmlTagRE.ReplaceAllString(raw, ""), "**", "")
+		if m := postRiskRE.FindStringSubmatch(clean); len(m) >= 2 {
+			return strings.TrimSpace(m[1])
+		}
+		if sec := extractSectionMD(raw, "Merge Risk"); sec != "" {
+			secClean := strings.ReplaceAll(htmlTagRE.ReplaceAllString(sec, ""), "**", "")
+			for _, line := range strings.Split(secClean, "\n") {
+				l := strings.TrimSpace(line)
+				if l == "" {
+					continue
+				}
+				if m := mergeRiskLevelRE.FindStringSubmatch(l); len(m) >= 2 {
+					return strings.TrimSpace(m[1])
+				}
+				break
+			}
+		}
 	}
 	return ""
 }
@@ -842,6 +863,81 @@ func parseFindings(texts ...string) []findingStat {
 		}
 	}
 	return nil
+}
+
+var (
+	topOrderedItemRE = regexp.MustCompile(`^\d+[.)]\s+\S`)
+	topBulletItemRE  = regexp.MustCompile(`^[-*+]\s+\S`)
+	noneSectionRE    = regexp.MustCompile(`(?i)^(?:none|n/a|no\s+(?:blockers?|issues?|findings?|should[- ]fix(?:es)?|nits?|simplifications?|remaining\s+\w+)(?:\s+found|\s+identified|\s+remaining)?)\.?\s*$`)
+)
+
+// countSectionItems counts top-level findings in a Markdown review section (numbered items,
+// top-level bullets, or H3 subheadings), returning 0 for empty or "None." sections.
+func countSectionItems(md string) int {
+	md = strings.TrimSpace(md)
+	if md == "" || noneSectionRE.MatchString(md) {
+		return 0
+	}
+	inFence := false
+	listCount := 0
+	headingCount := 0
+	nonEmpty := 0
+	for _, raw := range strings.Split(md, "\n") {
+		trimmed := strings.TrimSpace(raw)
+		if strings.HasPrefix(trimmed, "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence || trimmed == "" {
+			continue
+		}
+		nonEmpty++
+		// Only count unindented (0-1 leading spaces) top-level list items so nested sub-bullets
+		// inside a finding do not inflate the count.
+		indent := len(raw) - len(strings.TrimLeft(raw, " \t"))
+		if indent <= 1 {
+			if topOrderedItemRE.MatchString(trimmed) || topBulletItemRE.MatchString(trimmed) {
+				listCount++
+				continue
+			}
+			if strings.HasPrefix(trimmed, "### ") || strings.HasPrefix(trimmed, "#### ") {
+				headingCount++
+			}
+		}
+	}
+	if listCount > 0 {
+		return listCount
+	}
+	if headingCount > 0 {
+		return headingCount
+	}
+	if nonEmpty > 0 {
+		return 1
+	}
+	return 0
+}
+
+func syncFindingStats(existing []findingStat, blockers, shouldFix, simplify, nits int) []findingStat {
+	bTone := "ok"
+	if blockers > 0 {
+		bTone = "bad"
+	}
+	sTone := "ok"
+	if shouldFix > 0 {
+		sTone = "warn"
+	}
+	if len(existing) == 0 && blockers == 0 && shouldFix == 0 && simplify == 0 && nits == 0 {
+		return nil
+	}
+	out := []findingStat{
+		{Label: "Blockers", Count: blockers, Tone: bTone},
+		{Label: "Should fix", Count: shouldFix, Tone: sTone},
+	}
+	if simplify > 0 {
+		out = append(out, findingStat{Label: "Simplify", Count: simplify, Tone: "muted"})
+	}
+	out = append(out, findingStat{Label: "Nits", Count: nits, Tone: "muted"})
+	return out
 }
 
 // parseExploreBackground extracts concise Author context and Motivation prose from explore.summary.
@@ -1620,7 +1716,7 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 	if it.MergeRiskConfidence != "" {
 		riskNote = it.MergeRiskConfidence
 	}
-	if postRisk := parsePostReviewRisk(it.ReviewSummary); postRisk != "" {
+	if postRisk := parsePostReviewRisk(it.ReviewSummary, it.ReviewReport); postRisk != "" {
 		pLabel, pTone := formatMergeRisk(postRisk)
 		if riskLabel != "" && !strings.EqualFold(riskLabel, pLabel) {
 			if riskNote != "" {
@@ -1637,8 +1733,12 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 	authorHistory, motivationMD := parseExploreBackground(it.ExploreSummary)
 	recMD := extractRecommendationMD(it.ReviewSummary, it.ReviewReport)
 	modelChips, modelsSummary := buildModelChips(it.Models, it.FinalModel, superRef.Model)
-	findings := parseFindings(it.ReviewSummary, it.ReviewReport)
+	blockersMD := extractSectionMD(it.ReviewReport, "Blockers", "Blocking", "Must Fix", "Must-Fix")
+	shouldFixMD := extractSectionMD(it.ReviewReport, "Should Fix", "Should-Fix")
+	simplifyMD := extractSectionMD(it.ReviewReport, "Subtract / Simplify", "Subtract/Simplify", "Simplification")
+	nitsMD := extractSectionMD(it.ReviewReport, "Nits", "Minor / Nits")
 
+	findings := parseFindings(it.ReviewSummary, it.ReviewReport)
 	var blockersCnt, shouldFixCnt, simplifyCnt, nitsCnt int
 	for _, f := range findings {
 		switch f.Label {
@@ -1652,10 +1752,31 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 			nitsCnt = f.Count
 		}
 	}
-	blockersMD := extractSectionMD(it.ReviewReport, "Blockers", "Blocking", "Must Fix", "Must-Fix")
-	shouldFixMD := extractSectionMD(it.ReviewReport, "Should Fix", "Should-Fix")
-	simplifyMD := extractSectionMD(it.ReviewReport, "Subtract / Simplify", "Subtract/Simplify", "Simplification")
-	nitsMD := extractSectionMD(it.ReviewReport, "Nits", "Minor / Nits")
+	// External Frontier Reviews store a prose executive summary rather than a formatted
+	// "Blockers: N · Should fix: M · Subtract/Simplify: K · Nits: J" line. Fall back to counting
+	// top-level items directly from the extracted report sections so counts never show 0 when
+	// real findings are present.
+	if blockersCnt == 0 {
+		if n := countSectionItems(blockersMD); n > 0 {
+			blockersCnt = n
+		}
+	}
+	if shouldFixCnt == 0 {
+		if n := countSectionItems(shouldFixMD); n > 0 {
+			shouldFixCnt = n
+		}
+	}
+	if simplifyCnt == 0 {
+		if n := countSectionItems(simplifyMD); n > 0 {
+			simplifyCnt = n
+		}
+	}
+	if nitsCnt == 0 {
+		if n := countSectionItems(nitsMD); n > 0 {
+			nitsCnt = n
+		}
+	}
+	findings = syncFindingStats(findings, blockersCnt, shouldFixCnt, simplifyCnt, nitsCnt)
 
 	leadModel := it.FinalModel
 	if leadModel == "" && len(modelChips) > 0 {
