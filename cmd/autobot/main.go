@@ -47,6 +47,7 @@ const usage = `Usage:
   autobot inference [-db FILE] [-key FILE] approve [-max N] ID
                                                    approve a pending inference donation request
   autobot pool-model [-db FILE] MODEL              switch pinned provider refs for MODEL to pooled (provider=0) on live canvases
+  autobot wire-owner-decision [-db FILE]           add & link an Owner Decision trigger block onto live PR canvases missing one
 
 The first visitor to the web interface creates the first admin account. useradd and passwd
 are for recovery; they read the password from the terminal, or from the first line of stdin.
@@ -80,6 +81,8 @@ func main() {
 		err = inferenceCmd(os.Args[2:])
 	case "pool-model":
 		err = poolModelCmd(os.Args[2:])
+	case "wire-owner-decision":
+		err = wireOwnerDecisionCmd(os.Args[2:])
 	case "help", "-h", "-help", "--help":
 		fmt.Print(usage)
 	default:
@@ -680,6 +683,86 @@ func poolModelCmd(args []string) error {
 			}
 			fmt.Printf("pooled %s on %s (%s): v%d -> v%d\n", modelName, ws.Name, k, wf.Version, newVer)
 		}
+	}
+	return nil
+}
+
+// wireOwnerDecisionCmd adds a visible Owner Decision trigger block (pr_owner_decision) linked to
+// the same entry target as pr_activity on every live PR workflow that does not already have one,
+// validated and saved through workflow.Check + SaveWorkflow.
+func wireOwnerDecisionCmd(args []string) error {
+	fs := flag.NewFlagSet("wire-owner-decision", flag.ExitOnError)
+	db := dbFlag(fs)
+	fs.Parse(args)
+	st, err := store.Open(*db)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	admin, err := firstAdmin(st)
+	if err != nil {
+		return err
+	}
+	wss, err := st.Workspaces(admin)
+	if err != nil {
+		return err
+	}
+	for _, ws := range wss {
+		wf, err := st.Workflow(ws.ID, workflow.PR)
+		if err != nil || !wf.Live || wf.Graph == "" {
+			continue
+		}
+		var g workflow.Graph
+		if err := json.Unmarshal([]byte(wf.Graph), &g); err != nil {
+			return fmt.Errorf("%s/pr: unmarshal: %w", ws.Name, err)
+		}
+		already := false
+		actID := ""
+		for _, n := range g.Nodes {
+			if n.Type == workflow.PROwnerDecision {
+				already = true
+				break
+			}
+			if n.Type == "pr_activity" && actID == "" {
+				actID = n.ID
+			}
+		}
+		if already || actID == "" {
+			continue
+		}
+		targetID := ""
+		for _, l := range g.Links {
+			if l.From == actID && (l.Out == "" || l.Out == "out") {
+				targetID = l.To
+				break
+			}
+		}
+		if targetID == "" {
+			continue
+		}
+		nodeID := "prownerdec01"
+		settingsBytes, _ := json.Marshal(workflow.EventSettings{})
+		g.Nodes = append(g.Nodes, workflow.Node{
+			ID:       nodeID,
+			Type:     workflow.PROwnerDecision,
+			Name:     "Owner Decision",
+			X:        -1563,
+			Y:        520,
+			Settings: settingsBytes,
+		})
+		g.Links = append(g.Links, workflow.Link{From: nodeID, Out: "out", To: targetID, In: "in"})
+		if err := g.Check(workflow.PR); err != nil {
+			return fmt.Errorf("%s/pr: check failed: %w", ws.Name, err)
+		}
+		out, err := json.Marshal(g)
+		if err != nil {
+			return err
+		}
+		newVer, err := st.SaveWorkflow(ws.ID, workflow.PR, wf.Version, string(out), admin)
+		if err != nil {
+			return fmt.Errorf("%s/pr: save failed: %w", ws.Name, err)
+		}
+		fmt.Printf("wired Owner Decision on %s (pr -> %s): v%d -> v%d\n", ws.Name, targetID, wf.Version, newVer)
 	}
 	return nil
 }
