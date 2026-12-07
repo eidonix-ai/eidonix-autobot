@@ -380,6 +380,33 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 		}
 		trows.Close()
 	}
+	// 4d. Batch-load active queued/running Testing workflow runs matching each open PR's current
+	// head_sha so Phase 1 tab badges and Pending Decisions immediately reflect accepted/running tests.
+	arows, err := s.ro().Query(`SELECT w.workspace_id, w.item, w.id, w.status
+		FROM workflow_runs w
+		JOIN items i ON i.workspace_id = w.workspace_id AND i.number = w.item
+		WHERE w.workspace_id IN (`+placeholders+`) AND w.kind = 'testing' AND w.dry_run = 0
+		  AND w.status IN ('queued','running')
+		  AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0
+		  AND (w.head_sha = '' OR w.head_sha = i.head_sha)
+		ORDER BY w.id DESC`, args...)
+	if err == nil {
+		seenActive := map[int]bool{}
+		for arows.Next() {
+			var wsID, aid int64
+			var num int
+			var st string
+			if arows.Scan(&wsID, &num, &aid, &st) != nil {
+				continue
+			}
+			if idx, ok := byPR[prKey{wsID, num}]; ok && !seenActive[idx] {
+				seenActive[idx] = true
+				items[idx].ActiveTestRunID = aid
+				items[idx].ActiveTestRunStatus = st
+			}
+		}
+		arows.Close()
+	}
 	for idx, f := range mqFresh {
 		if hasQueueState[idx] {
 			continue

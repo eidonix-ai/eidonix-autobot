@@ -21,7 +21,7 @@
     <span class="dot on"></span>Ready to merge <span class="count">({{.FreshReadyCount}})</span>
   </a>
   <a class="mr-tab{{if and (eq .Show "decisions") (not .FilterQuery)}} active{{end}}" href="{{.DecisionsTabURL}}" title="Non-merge owner decisions: workflow approvals, scope/charter sign-offs, and optional hardware test recommendations">
-    <span class="dot busy"></span>Pending decisions <span class="count">({{.DecisionsCount}})</span>
+    <span class="dot busy"></span>Pending decisions <span class="count" data-dec-count="tab">({{.DecisionsCount}})</span>
   </a>
   <a class="mr-tab{{if and (eq .Show "awaiting_ci") (not .FilterQuery)}} active{{end}}" href="{{.AwaitingCITabURL}}" title="Autobot approved, waiting for a maintainer to approve GitHub Actions workflows">
     <span class="dot busy"></span>Pending CI approval <span class="count">({{.AwaitingCICount}})</span>
@@ -77,10 +77,10 @@
 {{if and (eq .Show "decisions") (not .FilterQuery)}}
   <div class="mr-filter-row dec-subfilter" aria-label="Decision type filter">
     <span class="mr-filter-lbl">Decision</span>
-    <a class="mr-chip{{if eq .DecisionType ""}} active{{end}}" href="{{.DecisionAllURL}}">All decisions <span class="cnt">{{.DecisionsCount}}</span></a>
-    <a class="mr-chip{{if eq .DecisionType "approvals"}} active{{end}}" href="{{.DecisionApprovalsURL}}">Workflow approvals <span class="cnt">{{.DecisionApprovalCount}}</span></a>
-    <a class="mr-chip{{if eq .DecisionType "owner"}} active{{end}}" href="{{.DecisionOwnerURL}}">Owner adjudications <span class="cnt">{{.DecisionOwnerCount}}</span></a>
-    <a class="mr-chip{{if eq .DecisionType "testing"}} active{{end}}" href="{{.DecisionTestingURL}}">Hardware testing <span class="cnt">{{.DecisionTestCount}}</span></a>
+    <a class="mr-chip{{if eq .DecisionType ""}} active{{end}}" href="{{.DecisionAllURL}}">All decisions <span class="cnt" data-dec-count="all">{{.DecisionsCount}}</span></a>
+    <a class="mr-chip{{if eq .DecisionType "approvals"}} active{{end}}" href="{{.DecisionApprovalsURL}}">Workflow approvals <span class="cnt" data-dec-count="approvals">{{.DecisionApprovalCount}}</span></a>
+    <a class="mr-chip{{if eq .DecisionType "owner"}} active{{end}}" href="{{.DecisionOwnerURL}}">Owner adjudications <span class="cnt" data-dec-count="owner">{{.DecisionOwnerCount}}</span></a>
+    <a class="mr-chip{{if eq .DecisionType "testing"}} active{{end}}" href="{{.DecisionTestingURL}}">Hardware testing <span class="cnt" data-dec-count="testing">{{.DecisionTestCount}}</span></a>
   </div>
 
   {{$showApprovals := and (or (eq .DecisionType "") (eq .DecisionType "approvals")) (gt (len .PendingApprovals) 0)}}
@@ -95,10 +95,10 @@
   {{end}}
 
   {{if $showApprovals}}
-  <section class="dec-section" aria-label="Workflow approvals">
-    <h2 class="dec-section-title">Workflow Approvals &amp; Escalations <span class="count">({{len .PendingApprovals}})</span></h2>
+  <section class="dec-section" data-dec-section="approvals" aria-label="Workflow approvals">
+    <h2 class="dec-section-title">Workflow Approvals &amp; Escalations <span class="count" data-dec-section-count>({{len .PendingApprovals}})</span></h2>
     {{range .PendingApprovals}}
-    <article class="dec-card">
+    <article class="dec-card" data-dec-card>
       <header class="dec-card-head">
         <div class="dec-card-title">
           {{if not $.WS}}<span class="sc-repo">{{.RepoShort}}</span>{{end}}
@@ -116,9 +116,10 @@
         {{.RequestHTML}}
         {{if .Question}}<p class="dec-question"><strong>{{.Question}}</strong></p>{{end}}
       </div>
-      <form method="post" action="{{.DecideURL}}" class="dec-form">
+      <form method="post" action="{{.DecideURL}}" class="dec-form" data-dec-async>
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="from" value="{{$.CurrentURL}}">
+        <p class="dec-inline-err" data-dec-err hidden></p>
         <textarea name="note" rows="2" placeholder="Optional owner decision / rationale (saved to the Case File when entered)…"></textarea>
         <div class="dec-form-foot">
           <div class="dec-checks">
@@ -137,13 +138,13 @@
   {{end}}
 
   {{if or $showOwner $showBriefPending}}
-  <section class="dec-section" aria-label="Owner sign-off decisions">
-    <h2 class="dec-section-title">Owner Sign-Off &amp; Scope Adjudications <span class="count">({{len .OwnerDecisions}})</span></h2>
+  <section class="dec-section" data-dec-section="owner" aria-label="Owner sign-off decisions">
+    <h2 class="dec-section-title">Owner Sign-Off &amp; Scope Adjudications <span class="count" data-dec-section-count>({{len .OwnerDecisions}})</span></h2>
     {{if $showBriefPending}}
     <p class="dec-distilling">Preparing plain-English executive brief{{if gt .PendingBriefCount 1}}s{{end}} for {{.PendingBriefCount}} additional item{{if gt .PendingBriefCount 1}}s{{end}} in the background — refresh in a few seconds.</p>
     {{end}}
     {{range .OwnerDecisions}}
-    <article class="dec-card">
+    <article class="dec-card" data-dec-card>
       <header class="dec-card-head">
         <div class="dec-card-title">
           {{if not $.WS}}<span class="sc-repo">{{.RepoShort}}</span>{{end}}
@@ -164,7 +165,7 @@
         {{with .AuthorStanding}}<span class="sc-standing">{{.}}</span>{{end}}
         {{with .ShortSHA}}<span class="muted">· <code>{{.}}</code></span>{{end}}
       </div>
-      <form method="post" action="{{.DecisionURL}}" class="dec-form">
+      <form method="post" action="{{.DecisionURL}}" class="dec-form" data-dec-async>
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="sha" value="{{.HeadSHA}}">
         <input type="hidden" name="from" value="{{$.CurrentURL}}">
@@ -232,6 +233,7 @@
           </details>
           {{end}}
         </div>
+        <p class="dec-inline-err" data-dec-err hidden></p>
         <textarea name="decision" rows="2" placeholder="Optional notes or custom decision (if you selected a path above, you can click Record Decision directly or add conditions here)…"></textarea>
         <div class="dec-form-foot">
           <div class="dec-checks">
@@ -249,10 +251,10 @@
   {{end}}
 
   {{if $showTests}}
-  <section class="dec-section" aria-label="Recommended hardware tests">
-    <h2 class="dec-section-title">Recommended Hardware Tests <span class="count">({{len .PendingTests}})</span></h2>
+  <section class="dec-section" data-dec-section="testing" aria-label="Recommended hardware tests">
+    <h2 class="dec-section-title">Recommended Hardware Tests <span class="count" data-dec-section-count>({{len .PendingTests}})</span></h2>
     {{range .PendingTests}}
-    <article class="dec-card">
+    <article class="dec-card" data-dec-card>
       <header class="dec-card-head">
         <div class="dec-card-title">
           {{if not $.WS}}<span class="sc-repo">{{.RepoShort}}</span>{{end}}
@@ -285,19 +287,21 @@
           <div class="dec-details-body">{{.FullHTML}}</div>
         </details>
       </div>
+      <p class="dec-inline-err" data-dec-err hidden></p>
       <div class="dec-form-foot">
         <span class="muted">{{if .IsReady}}Code review ready to merge{{else}}Code review still has changes requested{{end}}</span>
         <div class="dec-actions">
           {{if .CanSendToTest}}
-          <form method="post" action="{{.TestURL}}" class="sc-inline-form">
+          <form method="post" action="{{.TestURL}}" class="sc-inline-form" data-dec-async>
             <input type="hidden" name="csrf" value="{{$.CSRF}}">
             <input type="hidden" name="from" value="{{$.CurrentURL}}">
+            <input type="hidden" name="stay" value="1">
             <button type="submit" class="btn-teal">Accept &amp; Send to Testing</button>
           </form>
           {{else}}
           <button type="button" class="btn-disabled" disabled title="No matching test hardware is currently online">No Test Hardware Online</button>
           {{end}}
-          <form method="post" action="{{.DeclineURL}}" class="sc-inline-form">
+          <form method="post" action="{{.DeclineURL}}" class="sc-inline-form" data-dec-async>
             <input type="hidden" name="csrf" value="{{$.CSRF}}">
             <input type="hidden" name="sha" value="{{.HeadSHA}}">
             <input type="hidden" name="from" value="{{$.CurrentURL}}">

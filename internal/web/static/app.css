@@ -817,7 +817,9 @@ dialog.mr-modal::backdrop { background: rgba(0, 0, 0, 0.58); backdrop-filter: bl
 .dec-subfilter { margin: 0.65rem 0 0.85rem; }
 .dec-section-title { font-size: 1rem; margin: 0 0 0.65rem; display: flex; align-items: center; gap: 0.4rem; }
 .dec-section-title .count { color: var(--muted); font-weight: 400; font-size: 0.9rem; }
-.dec-card { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 0.95rem 1.05rem; margin-bottom: 0.75rem; }
+.dec-card { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 0.95rem 1.05rem; margin-bottom: 0.75rem; transition: opacity 0.18s ease, transform 0.18s ease; }
+.dec-card-hiding { opacity: 0; transform: translateY(-4px); pointer-events: none; }
+.dec-inline-err { margin: 0 0 0.55rem; padding: 0.45rem 0.65rem; border-radius: 6px; font-size: 0.84rem; color: #f87171; border: 1px solid color-mix(in srgb, #ef4444 45%, var(--line)); background: color-mix(in srgb, #ef4444 12%, transparent); }
 .dec-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0.5rem 1rem; margin-bottom: 0.55rem; }
 .dec-card-title { flex: 1 1 340px; display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; font-weight: 600; }
 .dec-card-meta { flex-shrink: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; font-size: 0.84rem; }

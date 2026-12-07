@@ -730,28 +730,43 @@ func (s *Server) decideOnPage(w http.ResponseWriter, r *http.Request) {
 	}
 	answer := r.PostForm.Get("answer")
 	if answer != "approved" && answer != "denied" {
+		if wantsJSON(r) {
+			writeDecisionJSON(w, http.StatusBadRequest, map[string]any{"error": "Approve or deny."})
+			return
+		}
 		http.Error(w, "Approve or deny.", http.StatusBadRequest)
 		return
 	}
 	if _, err := s.st.Decide(apID, answer, me(r).Name(), "Autobot"); err != nil {
+		if wantsJSON(r) {
+			writeDecisionJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
 		s.fail(w, err)
 		return
 	}
 	note := strings.TrimSpace(r.PostForm.Get("note"))
 	amendCharter := r.PostForm.Get("amend_charter") == "on"
 	recordCase := r.PostForm.Get("record_case") == "on"
-	if note != "" && (recordCase || amendCharter) {
+	if recordCase || (note != "" && amendCharter) {
 		title := fmt.Sprintf("#%d", run.Item)
 		if recordCase {
-			entry := fmt.Sprintf("**Owner Decision (%s by %s)**\n\n%s", strings.ToUpper(answer[:1])+answer[1:], me(r).Name(), note)
+			entry := fmt.Sprintf("**Owner Decision (%s by %s on %s)**", strings.ToUpper(answer[:1])+answer[1:], formatDecisionActor(me(r)), s.clockNow().UTC().Format("2006-01-02 15:04 UTC"))
+			if note != "" {
+				entry += "\n\n" + note
+			}
 			_, _ = s.appendCaseNote(ws, run.Item, run.Kind, title, "Owner Decision", entry)
 		}
-		if amendCharter {
+		if note != "" && amendCharter {
 			_, _ = s.appendCharterAdjudication(ws, run.Item, fmt.Sprintf("[%s] %s", strings.ToUpper(answer[:1])+answer[1:], note), me(r))
 		}
 	}
+	msg := fmt.Sprintf("Recorded %s decision for %s #%d.", answer, discordRepoPrefix(ws.Name), run.Item)
+	if wantsJSON(r) {
+		writeDecisionJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg})
+		return
+	}
 	if from := safeReturnPath(r.PostForm.Get("from"), ""); from != "" {
-		msg := fmt.Sprintf("Recorded %s decision for %s #%d.", answer, discordRepoPrefix(ws.Name), run.Item)
 		http.Redirect(w, r, appendQueryParam(from, "notice", msg), http.StatusSeeOther)
 		return
 	}

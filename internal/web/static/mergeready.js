@@ -227,4 +227,103 @@
         });
     });
   })();
+
+  (function wireDecisionCards() {
+    const forms = document.querySelectorAll('form[data-dec-async]');
+    if (!forms.length) return;
+
+    function decrementCounter(el, parens) {
+      if (!el) return;
+      const m = (el.textContent || '').match(/\d+/);
+      if (!m) return;
+      const next = Math.max(0, parseInt(m[0], 10) - 1);
+      el.textContent = parens ? '(' + next + ')' : String(next);
+    }
+
+    forms.forEach(function (form) {
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        const card = form.closest('[data-dec-card]');
+        const section = card ? card.closest('[data-dec-section]') : null;
+        const kind = section ? section.dataset.decSection : '';
+        const errEl = card ? card.querySelector('[data-dec-err]') : null;
+        const submitter = e.submitter || null;
+        const btns = card ? Array.prototype.slice.call(card.querySelectorAll('button[type="submit"]')) : [];
+        const origLabels = btns.map(function (b) { return b.textContent; });
+
+        if (errEl) {
+          errEl.hidden = true;
+          errEl.textContent = '';
+        }
+        btns.forEach(function (b) { b.disabled = true; });
+        if (submitter) {
+          submitter.textContent = 'Working…';
+        }
+
+        const fd = new FormData(form);
+        if (submitter && submitter.name) {
+          fd.set(submitter.name, submitter.value || '');
+        }
+        const params = new URLSearchParams();
+        fd.forEach(function (v, k) {
+          params.append(k, String(v));
+        });
+
+        fetch(form.action, {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          },
+          body: params.toString(),
+        })
+          .then(function (resp) {
+            return resp.json().catch(function () { return {}; }).then(function (data) {
+              return { ok: resp.ok, status: resp.status, data: data || {} };
+            });
+          })
+          .then(function (res) {
+            if (!res.ok) {
+              btns.forEach(function (b, idx) {
+                b.disabled = false;
+                b.textContent = origLabels[idx];
+              });
+              if (errEl) {
+                errEl.hidden = false;
+                errEl.textContent = res.data.error || ('Request failed (HTTP ' + res.status + ').');
+              }
+              return;
+            }
+            if (section) {
+              decrementCounter(section.querySelector('[data-dec-section-count]'), true);
+            }
+            if (kind) {
+              decrementCounter(document.querySelector('[data-dec-count="' + kind + '"]'), false);
+            }
+            decrementCounter(document.querySelector('[data-dec-count="all"]'), false);
+            decrementCounter(document.querySelector('[data-dec-count="tab"]'), true);
+
+            if (card) {
+              card.classList.add('dec-card-hiding');
+              window.setTimeout(function () {
+                card.remove();
+                if (section && !section.querySelector('[data-dec-card]') && !section.querySelector('.dec-distilling')) {
+                  section.hidden = true;
+                }
+              }, 180);
+            }
+          })
+          .catch(function (err) {
+            btns.forEach(function (b, idx) {
+              b.disabled = false;
+              b.textContent = origLabels[idx];
+            });
+            if (errEl) {
+              errEl.hidden = false;
+              errEl.textContent = (err && err.message) ? err.message : 'Network error — please try again.';
+            }
+          });
+      });
+    });
+  })();
 })();

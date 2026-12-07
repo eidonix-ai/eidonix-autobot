@@ -450,6 +450,32 @@ func (s *Store) DeclinePRQueueTest(workspaceID int64, number int, caseUUID, sha 
 	return err
 }
 
+// AcceptPRQueueTest records that a maintainer accepted optional hardware testing and sent
+// (workspaceID, number) at commit sha to testing. It clears the PR from pending test
+// recommendations immediately without lifting any prior failed/passed outcome on the same commit.
+func (s *Store) AcceptPRQueueTest(workspaceID int64, number int, caseUUID, sha string) error {
+	if workspaceID <= 0 || number <= 0 {
+		return nil
+	}
+	ts := now()
+	_, err := s.db.Exec(`INSERT INTO pr_queue_state (
+		workspace_id, number, case_uuid, test_report_sha, test_outcome, updated_at
+	) VALUES (?, ?, ?, ?, 'queued', ?)
+	ON CONFLICT (workspace_id, number) DO UPDATE SET
+		case_uuid = CASE WHEN excluded.case_uuid != '' THEN excluded.case_uuid ELSE pr_queue_state.case_uuid END,
+		test_report_sha = CASE
+			WHEN pr_queue_state.test_outcome IN ('', 'recommended', 'declined', 'queued') AND excluded.test_report_sha != '' THEN excluded.test_report_sha
+			ELSE pr_queue_state.test_report_sha
+		END,
+		test_outcome = CASE
+			WHEN pr_queue_state.test_outcome IN ('', 'recommended', 'declined', 'queued') THEN 'queued'
+			ELSE pr_queue_state.test_outcome
+		END,
+		updated_at = excluded.updated_at`,
+		workspaceID, number, caseUUID, strings.TrimSpace(sha), ts)
+	return err
+}
+
 // GetPRQueueState loads the canonical queue projection for one PR, or ErrNotFound if none exists yet.
 func (s *Store) GetPRQueueState(workspaceID int64, number int) (*PRQueueState, error) {
 	var st PRQueueState

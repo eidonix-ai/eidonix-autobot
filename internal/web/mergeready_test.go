@@ -2305,8 +2305,8 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 	if resolvedB == nil || !strings.Contains(resolvedB.Label, "Keep current guarantees") {
 		t.Fatalf("expected shorthand 'Path B' to resolve to Path B, got %+v", resolvedB)
 	}
-	caseTextB, charterB := formatGroundedOwnerDecision("lukealonso", "166b5b0", cb829, resolvedB, "Path B")
-	for _, want := range []string{"Path B — Keep current guarantees", "Decision Context Presented", "Point of Contention", "Whether to stop compiling CUDA graphs"} {
+	caseTextB, charterB := formatGroundedOwnerDecision("Derek Yates (derek)", "2026-12-07 17:04 UTC", "166b5b0", cb829, resolvedB, "Path B")
+	for _, want := range []string{"**Owner Decision by Derek Yates (derek)** on 2026-12-07 17:04 UTC", "Path B — Keep current guarantees", "Decision Context Presented", "Point of Contention", "Whether to stop compiling CUDA graphs"} {
 		if !strings.Contains(caseTextB, want) {
 			t.Fatalf("grounded Case File text missing %q:\n%s", want, caseTextB)
 		}
@@ -2315,18 +2315,27 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 		t.Fatalf("grounded Charter bullet missing resolved path/contention: %q", charterB)
 	}
 
-	// 5. One-click Path A submission with EMPTY textarea saves selected Path A + presented context!
-	pcode, ploc, _ := c.post("/w/o/r/merge-ready/829/decision", url.Values{
+	// 5. One-click Path A submission via JSON (in-place UX) with EMPTY textarea saves actor + Path A + presented context!
+	reqDec, _ := http.NewRequest("POST", e.srv.URL+"/w/o/r/merge-ready/829/decision", strings.NewReader(url.Values{
 		"csrf": {c.csrf()},
 		"sha":  {"166b5b08225c9ceb39354a9938bdb7189130ebc0"},
 		"from": {"/w/o/r/merge-ready?show=decisions"},
 		"path": {"1"},
-	})
-	if pcode != http.StatusSeeOther || !strings.Contains(ploc, "Recorded+owner+decision") {
-		t.Fatalf("one-click Path A POST failed: code=%d loc=%q", pcode, ploc)
+	}.Encode()))
+	reqDec.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqDec.Header.Set("Accept", "application/json")
+	respDec, err := c.c.Do(reqDec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decJSON, _ := io.ReadAll(respDec.Body)
+	respDec.Body.Close()
+	if respDec.StatusCode != http.StatusOK || !strings.Contains(string(decJSON), `"ok":true`) {
+		t.Fatalf("JSON one-click Path A POST failed: code=%d body=%q", respDec.StatusCode, string(decJSON))
 	}
 	gotCase829, _ := e.st.CaseByNumber(ws.ID, 829)
 	for _, want := range []string{
+		"Owner Decision by derek",
 		"Selected:** Path A — Approve both changes as the new default",
 		"Decision Context Presented:",
 		"Whether to stop compiling CUDA graphs during export",
@@ -2335,6 +2344,50 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 		if !strings.Contains(gotCase829.Contents, want) {
 			t.Fatalf("one-click Path A case entry missing %q:\n%s", want, gotCase829.Contents)
 		}
+	}
+
+	// 5b. Verify Dismissing an owner decision ALSO logs the actor in the Case File for full traceability.
+	reqDis, _ := http.NewRequest("POST", e.srv.URL+"/w/o/r/merge-ready/252/decision", strings.NewReader(url.Values{
+		"csrf":   {c.csrf()},
+		"sha":    {"2522522522522522522522522522522522522522"},
+		"action": {"dismiss"},
+	}.Encode()))
+	reqDis.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqDis.Header.Set("Accept", "application/json")
+	respDis, err := c.c.Do(reqDis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respDis.Body.Close()
+	if respDis.StatusCode != http.StatusOK {
+		t.Fatalf("JSON dismiss POST failed: code=%d", respDis.StatusCode)
+	}
+	gotCase252, _ := e.st.CaseByNumber(ws.ID, 252)
+	if !strings.Contains(gotCase252.Contents, "Owner Adjudication Dismissed by derek") {
+		t.Fatalf("expected dismissal actor logged in Case File, got:\n%s", gotCase252.Contents)
+	}
+
+	// 5c. Verify AcceptPRQueueTest clears a recommended test immediately without lifting a prior failure.
+	if err := e.st.SetPRQueueTestRecommendation(ws.ID, 829, c829.UUID, "166b5b08225c9ceb39354a9938bdb7189130ebc0", "Run export smoke test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.AcceptPRQueueTest(ws.ID, 829, c829.UUID, "166b5b08225c9ceb39354a9938bdb7189130ebc0"); err != nil {
+		t.Fatal(err)
+	}
+	_, afterAcceptHTML := c.get("/w/o/r/merge-ready?show=decisions")
+	if strings.Contains(afterAcceptHTML, "Run export smoke test") {
+		t.Fatalf("accepted hardware test must disappear from Recommended Hardware Tests immediately")
+	}
+	// Prior failure must NOT be lifted by AcceptPRQueueTest.
+	if err := e.st.SetPRQueueTestReport(ws.ID, 829, c829.UUID, "166b5b08225c9ceb39354a9938bdb7189130ebc0", "**Verdict:** FAIL — OOM"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.AcceptPRQueueTest(ws.ID, 829, c829.UUID, "166b5b08225c9ceb39354a9938bdb7189130ebc0"); err != nil {
+		t.Fatal(err)
+	}
+	qsAfterFail, _ := e.st.GetPRQueueState(ws.ID, 829)
+	if qsAfterFail.TestOutcome != "failed" {
+		t.Fatalf("AcceptPRQueueTest must never lift a prior failed outcome, got %q", qsAfterFail.TestOutcome)
 	}
 
 	// 6. Charter modal JSON endpoints (GET /charter.json + POST /charter with Accept: application/json).

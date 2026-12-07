@@ -1676,7 +1676,7 @@ func testOutcomeForItem(it store.MergeReadyItem) string {
 	if runState == "failed" || runState == "error" || reportOutcome == "failed" {
 		return "failed"
 	}
-	if it.ActiveTestRunID > 0 || runState == "running" || runState == "queued" {
+	if it.ActiveTestRunID > 0 || runState == "running" || runState == "queued" || (it.TestOutcome == "queued" && shaMatches(it.HeadSHA, it.TestReportSHA)) {
 		return "running"
 	}
 	if runState == "passed" || reportOutcome == "passed" {
@@ -2557,6 +2557,10 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 				continue
 			}
 			_ = s.st.EnrichMergeReadyItem(&it)
+			tOut := testOutcomeForItem(it)
+			if tOut != "recommended" && !(strings.TrimSpace(it.TestRecommendation) != "" && tOut == "") {
+				continue
+			}
 			verdict, vlabel := effectiveMergeVerdict(it)
 			rLabel, rTone := formatMergeRisk(it.MergeRisk)
 			if pr := parsePostReviewRisk(it.ReviewSummary, it.ReviewReport); pr != "" {
@@ -2745,6 +2749,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 	decTestCount := len(pendingTestItems)
 	if show == "decisions" && searchQ == "" {
 		decOwnerCount = len(ownerDecisionCards)
+		decTestCount = len(pendingTestCards)
 		decisionsCount = decApprovalCount + decOwnerCount + decTestCount
 	}
 	decisionTypeURL := func(dt string) string {
@@ -3160,12 +3165,43 @@ func (s *Server) sendPRToTesting(w http.ResponseWriter, r *http.Request) {
 	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
 		back = ws.Path() + "/merge-ready"
 	}
+	stay := r.PostForm.Get("stay") == "1"
+	wantJSON := wantsJSON(r)
 	redirectErr := func(msg string) {
+		if wantJSON {
+			writeDecisionJSON(w, http.StatusBadRequest, map[string]any{"error": msg})
+			return
+		}
 		sep := "?"
 		if strings.Contains(back, "?") {
 			sep = "&"
 		}
 		http.Redirect(w, r, back+sep+"error="+url.QueryEscape(msg), http.StatusSeeOther)
+	}
+	markTestAccepted := func(sha, caseUUID string, runID int64) {
+		if sha == "" {
+			if meta, merr := s.st.ItemMeta(ws.ID, num); merr == nil && meta != nil {
+				sha = strings.TrimSpace(meta.HeadSHA)
+			}
+		}
+		if caseUUID == "" {
+			if c, cerr := s.st.CaseByNumber(ws.ID, num); cerr == nil && c != nil {
+				caseUUID = c.UUID
+			}
+		}
+		_ = s.st.AcceptPRQueueTest(ws.ID, num, caseUUID, sha)
+		if stay || wantJSON {
+			shortSHA := sha
+			if len(shortSHA) > 7 {
+				shortSHA = shortSHA[:7]
+			}
+			note := fmt.Sprintf("Hardware testing accepted and queued by %s on %s (run #%d", formatDecisionActor(me(r)), s.clockNow().UTC().Format("2006-01-02 15:04 UTC"), runID)
+			if shortSHA != "" {
+				note += fmt.Sprintf(", commit `%s`", shortSHA)
+			}
+			note += ")."
+			_, _ = s.appendCaseNote(ws, num, "pr", fmt.Sprintf("PR #%d", num), "Testing Decision", note)
+		}
 	}
 	// Prefer the dedicated Testing canvas (Test Requested event block) when live and linked;
 	// fall back to legacy mid-graph PR Test Engineer cloning only for unmigrated workspaces.
@@ -3181,7 +3217,17 @@ func (s *Server) sendPRToTesting(w http.ResponseWriter, r *http.Request) {
 			redirectErr(terr.Error())
 			return
 		}
+		markTestAccepted("", "", id)
 		_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("sent pull request #%d to Testing workflow (run #%d)", num, id))
+		msg := fmt.Sprintf("Sent %s #%d to hardware testing (run #%d).", discordRepoPrefix(ws.Name), num, id)
+		if wantJSON {
+			writeDecisionJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg, "run_id": id})
+			return
+		}
+		if stay {
+			http.Redirect(w, r, appendQueryParam(back, "notice", msg), http.StatusSeeOther)
+			return
+		}
 		http.Redirect(w, r, fmt.Sprintf("%s/workflow-runs/%d", ws.Path(), id), http.StatusSeeOther)
 		return
 	}
@@ -3261,7 +3307,17 @@ func (s *Server) sendPRToTesting(w http.ResponseWriter, r *http.Request) {
 	if free {
 		go s.startQueued(id)
 	}
+	markTestAccepted(it.HeadSHA, it.CaseUUID, id)
 	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("sent pull request #%d to testing (run #%d)", num, id))
+	msg := fmt.Sprintf("Sent %s #%d to hardware testing (run #%d).", discordRepoPrefix(ws.Name), num, id)
+	if wantJSON {
+		writeDecisionJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg, "run_id": id})
+		return
+	}
+	if stay {
+		http.Redirect(w, r, appendQueryParam(back, "notice", msg), http.StatusSeeOther)
+		return
+	}
 	http.Redirect(w, r, fmt.Sprintf("%s/workflow-runs/%d", ws.Path(), id), http.StatusSeeOther)
 }
 

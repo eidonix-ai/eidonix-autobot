@@ -800,6 +800,36 @@ func appendQueryParam(rawURL, key, val string) string {
 	return rawURL + sep + url.QueryEscape(key) + "=" + url.QueryEscape(val)
 }
 
+func wantsJSON(r *http.Request) bool {
+	return strings.Contains(r.Header.Get("Accept"), "application/json")
+}
+
+func writeDecisionJSON(w http.ResponseWriter, status int, payload map[string]any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// formatDecisionActor returns an unambiguous, auditable identity string for Case File records
+// (e.g. "Derek Yates (derek)" when display name differs from username, or "lukealonso").
+func formatDecisionActor(u *store.User) string {
+	if u == nil {
+		return "unknown"
+	}
+	name := strings.TrimSpace(u.Name())
+	user := strings.TrimSpace(u.Username)
+	if name == "" {
+		if user != "" {
+			return user
+		}
+		return "unknown"
+	}
+	if user != "" && !strings.EqualFold(name, user) {
+		return fmt.Sprintf("%s (%s)", name, user)
+	}
+	return name
+}
+
 // declineMergeReadyTest marks an optional hardware test recommendation as declined for the PR's
 // current commit SHA, logs a brief note in the Case File, and clears it from Pending Decisions.
 func (s *Server) declineMergeReadyTest(w http.ResponseWriter, r *http.Request) {
@@ -813,6 +843,7 @@ func (s *Server) declineMergeReadyTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	back := safeReturnPath(r.PostForm.Get("from"), "/merge-ready?show=decisions")
+	wantJSON := wantsJSON(r)
 	headSHA := strings.TrimSpace(r.PostForm.Get("sha"))
 	title := fmt.Sprintf("PR #%d", num)
 	if meta, merr := s.st.ItemMeta(ws.ID, num); merr == nil && meta != nil && headSHA == "" {
@@ -823,6 +854,10 @@ func (s *Server) declineMergeReadyTest(w http.ResponseWriter, r *http.Request) {
 		caseUUID = c.UUID
 	}
 	if err := s.st.DeclinePRQueueTest(ws.ID, num, caseUUID, headSHA); err != nil {
+		if wantJSON {
+			writeDecisionJSON(w, http.StatusInternalServerError, map[string]any{"error": "Could not decline testing: " + err.Error()})
+			return
+		}
 		http.Redirect(w, r, appendQueryParam(back, "error", "Could not decline testing: "+err.Error()), http.StatusSeeOther)
 		return
 	}
@@ -830,7 +865,7 @@ func (s *Server) declineMergeReadyTest(w http.ResponseWriter, r *http.Request) {
 	if len(shortSHA) > 7 {
 		shortSHA = shortSHA[:7]
 	}
-	note := fmt.Sprintf("Optional hardware testing declined by %s", me(r).Name())
+	note := fmt.Sprintf("Optional hardware testing declined by %s on %s", formatDecisionActor(me(r)), s.clockNow().UTC().Format("2006-01-02 15:04 UTC"))
 	if shortSHA != "" {
 		note += fmt.Sprintf(" for commit `%s`", shortSHA)
 	}
@@ -840,7 +875,12 @@ func (s *Server) declineMergeReadyTest(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _ = s.appendCaseNote(ws, num, "pr", title, "Testing Decision", note)
 	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("declined optional hardware testing for pull request #%d", num))
-	http.Redirect(w, r, appendQueryParam(back, "notice", fmt.Sprintf("Declined hardware testing for %s #%d.", discordRepoPrefix(ws.Name), num)), http.StatusSeeOther)
+	msg := fmt.Sprintf("Declined hardware testing for %s #%d.", discordRepoPrefix(ws.Name), num)
+	if wantJSON {
+		writeDecisionJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg})
+		return
+	}
+	http.Redirect(w, r, appendQueryParam(back, "notice", msg), http.StatusSeeOther)
 }
 
 // recordMergeReadyOwnerDecision saves an owner/maintainer adjudication for a PR into its Case File
@@ -857,6 +897,7 @@ func (s *Server) recordMergeReadyOwnerDecision(w http.ResponseWriter, r *http.Re
 		return
 	}
 	back := safeReturnPath(r.PostForm.Get("from"), "/merge-ready?show=decisions")
+	wantJSON := wantsJSON(r)
 	action := strings.ToLower(strings.TrimSpace(r.PostForm.Get("action")))
 	decision := strings.TrimSpace(r.PostForm.Get("decision"))
 	headSHA := strings.TrimSpace(r.PostForm.Get("sha"))
@@ -868,20 +909,28 @@ func (s *Server) recordMergeReadyOwnerDecision(w http.ResponseWriter, r *http.Re
 	if len(shortSHA) > 7 {
 		shortSHA = shortSHA[:7]
 	}
+	actorLabel := formatDecisionActor(me(r))
+	tsLabel := s.clockNow().UTC().Format("2006-01-02 15:04 UTC")
 	if action == "dismiss" || action == "decline" {
-		if c, cerr := s.st.CaseByNumber(ws.ID, num); cerr == nil && c != nil && headSHA != "" {
-			_ = s.st.SetCaseValue(c.UUID, "merge_ready:owner_decision_sha", headSHA, "owner_decision")
-		} else if headSHA != "" {
-			if c, err := s.appendCaseNote(ws, num, "pr", title, "Owner Decision", fmt.Sprintf("Owner adjudication dismissed by %s (commit `%s`).", me(r).Name(), shortSHA)); err == nil && c != nil {
-				_ = s.st.SetCaseValue(c.UUID, "merge_ready:owner_decision_sha", headSHA, "owner_decision")
-			}
+		note := fmt.Sprintf("**Owner Adjudication Dismissed by %s** on %s", actorLabel, tsLabel)
+		if shortSHA != "" {
+			note += fmt.Sprintf(" (commit `%s`)", shortSHA)
 		}
 		if decision != "" {
-			note := fmt.Sprintf("Owner adjudication declined by %s (commit `%s`): %s", me(r).Name(), shortSHA, decision)
-			_, _ = s.appendCaseNote(ws, num, "pr", title, "Owner Decision", note)
+			note += "\n\n**Notes:** " + decision
+		}
+		if c, cerr := s.appendCaseNote(ws, num, "pr", title, "Owner Decision", note); cerr == nil && c != nil && headSHA != "" {
+			_ = s.st.SetCaseValue(c.UUID, "merge_ready:owner_decision_sha", headSHA, "owner_decision")
+		} else if c, cerr := s.st.CaseByNumber(ws.ID, num); cerr == nil && c != nil && headSHA != "" {
+			_ = s.st.SetCaseValue(c.UUID, "merge_ready:owner_decision_sha", headSHA, "owner_decision")
 		}
 		_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("dismissed owner decision prompt on pull request #%d", num))
-		http.Redirect(w, r, appendQueryParam(back, "notice", fmt.Sprintf("Dismissed owner decision for %s #%d.", discordRepoPrefix(ws.Name), num)), http.StatusSeeOther)
+		msg := fmt.Sprintf("Dismissed owner decision for %s #%d.", discordRepoPrefix(ws.Name), num)
+		if wantJSON {
+			writeDecisionJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg})
+			return
+		}
+		http.Redirect(w, r, appendQueryParam(back, "notice", msg), http.StatusSeeOther)
 		return
 	}
 	selectedPathIdx, _ := strconv.Atoi(strings.TrimSpace(r.PostForm.Get("path")))
@@ -895,16 +944,26 @@ func (s *Server) recordMergeReadyOwnerDecision(w http.ResponseWriter, r *http.Re
 	}
 	chosenPath := resolveChosenOwnerPath(cachedBrief, selectedPathIdx, decision)
 	if decision == "" && chosenPath == nil {
-		http.Redirect(w, r, appendQueryParam(back, "error", "Select a path or enter your decision before submitting, or click Decline / Dismiss."), http.StatusSeeOther)
+		msg := "Select a path or enter your decision before submitting, or click Decline / Dismiss."
+		if wantJSON {
+			writeDecisionJSON(w, http.StatusBadRequest, map[string]any{"error": msg})
+			return
+		}
+		http.Redirect(w, r, appendQueryParam(back, "error", msg), http.StatusSeeOther)
 		return
 	}
 	if len(decision) > 4000 {
 		decision = decision[:4000]
 	}
-	entry, charterSummary := formatGroundedOwnerDecision(me(r).Name(), shortSHA, cachedBrief, chosenPath, decision)
+	entry, charterSummary := formatGroundedOwnerDecision(actorLabel, tsLabel, shortSHA, cachedBrief, chosenPath, decision)
 	c, cerr := s.appendCaseNote(ws, num, "pr", title, "Owner Decision", entry)
 	if cerr != nil {
-		http.Redirect(w, r, appendQueryParam(back, "error", "Could not save decision to case file: "+cerr.Error()), http.StatusSeeOther)
+		msg := "Could not save decision to case file: " + cerr.Error()
+		if wantJSON {
+			writeDecisionJSON(w, http.StatusInternalServerError, map[string]any{"error": msg})
+			return
+		}
+		http.Redirect(w, r, appendQueryParam(back, "error", msg), http.StatusSeeOther)
 		return
 	}
 	if c != nil && headSHA != "" {
@@ -913,13 +972,22 @@ func (s *Server) recordMergeReadyOwnerDecision(w http.ResponseWriter, r *http.Re
 	notice := fmt.Sprintf("Recorded owner decision for %s #%d in Case File.", discordRepoPrefix(ws.Name), num)
 	if r.PostForm.Get("amend_charter") == "on" {
 		if rev, aerr := s.appendCharterAdjudication(ws, num, charterSummary, me(r)); aerr != nil {
-			http.Redirect(w, r, appendQueryParam(back, "error", "Saved to Case File, but could not amend Charter: "+aerr.Error()), http.StatusSeeOther)
+			msg := "Saved to Case File, but could not amend Charter: " + aerr.Error()
+			if wantJSON {
+				writeDecisionJSON(w, http.StatusInternalServerError, map[string]any{"error": msg})
+				return
+			}
+			http.Redirect(w, r, appendQueryParam(back, "error", msg), http.StatusSeeOther)
 			return
 		} else if rev > 0 {
 			notice = fmt.Sprintf("Recorded owner decision for %s #%d in Case File and amended Charter (rev %d).", discordRepoPrefix(ws.Name), num, rev)
 		}
 	}
 	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("recorded owner decision on pull request #%d", num))
+	if wantJSON {
+		writeDecisionJSON(w, http.StatusOK, map[string]any{"ok": true, "message": notice})
+		return
+	}
 	http.Redirect(w, r, appendQueryParam(back, "notice", notice), http.StatusSeeOther)
 }
 
@@ -950,9 +1018,12 @@ func resolveChosenOwnerPath(cb *cachedOwnerBrief, selectedIdx int, decision stri
 // amendment bullet, automatically attaching the presented Point of Contention and chosen path
 // context so shorthand choices (clicking Path A or typing "Path C") remain self-explanatory to
 // future review agents and maintainers.
-func formatGroundedOwnerDecision(who, shortSHA string, cb *cachedOwnerBrief, chosen *ownerBriefPath, decision string) (caseEntry, charterBullet string) {
+func formatGroundedOwnerDecision(who, when, shortSHA string, cb *cachedOwnerBrief, chosen *ownerBriefPath, decision string) (caseEntry, charterBullet string) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "**Owner Decision by %s**", who)
+	if when != "" {
+		fmt.Fprintf(&b, " on %s", when)
+	}
 	if shortSHA != "" {
 		fmt.Fprintf(&b, " (commit `%s`)", shortSHA)
 	}
