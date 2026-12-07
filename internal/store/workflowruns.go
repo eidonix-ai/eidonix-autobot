@@ -382,6 +382,17 @@ func (s *Store) StopOrphanWorkflows(restartable func(graph, node string) bool) e
 			}
 		}
 	}
+	// A non-dry run caught cleanly between steps (for example waiting for a workspace slot right
+	// after an ExternalReview completed, with no running/waiting/failed steps and pending steps
+	// left to execute) goes back to the queue so its remaining steps finish cleanly.
+	if restartable != nil {
+		if _, err := tx.Exec(`UPDATE workflow_runs SET status = 'queued' WHERE status = 'running' AND dry_run = 0
+			AND id NOT IN (SELECT run_id FROM workflow_steps WHERE status IN ('running', 'waiting', 'failed'))
+			AND id IN (SELECT run_id FROM workflow_steps WHERE status = 'pending')
+			AND id IN (SELECT run_id FROM workflow_steps WHERE status = 'done')`); err != nil {
+			return err
+		}
+	}
 	// A run waiting for a person is kept, to be resumed; only runs with nothing left to start or wait for end.
 	if _, err := tx.Exec(`UPDATE workflow_runs SET status = 'failed', finished_at = ? WHERE status = 'running'
 		AND id NOT IN (SELECT run_id FROM workflow_steps WHERE status = 'waiting')`, now()); err != nil {
