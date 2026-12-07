@@ -46,11 +46,13 @@ func transient(err error) error {
 
 // Client is a GitHub API client. The zero value uses the public API.
 type Client struct {
-	BaseURL string       // default https://api.github.com
-	HTTP    *http.Client // default: a client with a 30-second timeout
+	BaseURL       string        // default https://api.github.com
+	HTTP          *http.Client  // default: a client with a 30-second timeout
+	WriteInterval time.Duration // FIFO spacing between mutating requests per token (default 2s for GitHub API; <0 disables)
 
-	mu    sync.Mutex
-	etags map[string]etagged // answers to getCached, by token and path
+	mu          sync.Mutex
+	etags       map[string]etagged     // answers to getCached, by token and path
+	writePacers map[string]*writePacer // per-token FIFO write queue
 }
 
 var defaultHTTP = &http.Client{Timeout: 30 * time.Second}
@@ -122,8 +124,12 @@ func (c *Client) fetch(ctx context.Context, token, path string, out any, cache b
 			Message string `json:"message"`
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = json.Unmarshal(body, &msg)
+		if isSecondaryRateLimit(resp.StatusCode, resp.Header, msg.Message) {
+			return nil, transient(errors.New("GitHub is limiting how often we can ask; try again in a few minutes"))
+		}
 		var apiErr error
-		if json.Unmarshal(body, &msg) == nil && msg.Message != "" {
+		if msg.Message != "" {
 			apiErr = fmt.Errorf("GitHub refused: %s", msg.Message)
 		} else {
 			apiErr = fmt.Errorf("GitHub answered %s", resp.Status)
@@ -634,7 +640,23 @@ func (c *Client) Tree(ctx context.Context, token, name, ref string) ([]string, e
 }
 
 // send calls the API with an optional JSON body (POST, PATCH, or DELETE) as token, and decodes a 2xx answer into out.
+// Mutating REST requests on the same token are serialized through a strict FIFO pacer (2s default)
+// so bursts of comments and label writes never trip GitHub's secondary rate limit.
 func (c *Client) send(ctx context.Context, method, token, path string, body, out any) error {
+	if path != "/graphql" {
+		release, err := c.acquireWriteSlot(ctx, token)
+		if err != nil {
+			return err
+		}
+		retryAfter := time.Duration(0)
+		defer func() { release(retryAfter) }()
+		return c.sendOnce(ctx, method, token, path, body, out, &retryAfter)
+	}
+	return c.sendOnce(ctx, method, token, path, body, out, nil)
+}
+
+func (c *Client) sendOnce(ctx context.Context, method, token, path string, body, out any, retryAfterOut *time.Duration) error {
+
 	base, hc := c.BaseURL, c.HTTP
 	if base == "" {
 		base = "https://api.github.com"
@@ -664,6 +686,8 @@ func (c *Client) send(ctx context.Context, method, token, path string, body, out
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var msg struct{ Message string }
+	_ = json.Unmarshal(data, &msg)
 	switch {
 	case resp.StatusCode/100 == 2:
 		if out != nil {
@@ -674,19 +698,17 @@ func (c *Client) send(ctx context.Context, method, token, path string, body, out
 		return ErrNoRepo
 	case resp.StatusCode == http.StatusUnauthorized:
 		return ErrBadToken
-	case resp.StatusCode == http.StatusTooManyRequests,
-		resp.StatusCode == http.StatusForbidden && resp.Header.Get("X-RateLimit-Remaining") == "0":
+	case isSecondaryRateLimit(resp.StatusCode, resp.Header, msg.Message):
+		if retryAfterOut != nil {
+			*retryAfterOut = parseRetryAfter(resp.Header)
+		}
 		return transient(errors.New("GitHub is limiting how often we can ask; try again in a few minutes"))
 	case resp.StatusCode == http.StatusForbidden:
-		var msg struct{ Message string }
-		json.Unmarshal(data, &msg)
 		if m := strings.TrimSpace(msg.Message); m != "" {
 			return fmt.Errorf("GitHub refused (403): %s", m)
 		}
 		return errors.New("GitHub refused (403): the token lacks permission for this action on this repository")
 	}
-	var msg struct{ Message string }
-	json.Unmarshal(data, &msg)
 	apiErr := fmt.Errorf("GitHub answered %s: %s", resp.Status, msg.Message)
 	if resp.StatusCode >= 500 {
 		return transient(apiErr)
