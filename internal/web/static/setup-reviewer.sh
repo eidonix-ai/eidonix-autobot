@@ -109,7 +109,7 @@ if [[ "$CLIENT" == "agy" ]]; then
   if [[ -n "$TOKEN" ]]; then
     echo "==> Registering Autobot MCP server in agy"
     "$CLIENT_BIN" mcp remove autobot >/dev/null 2>&1 || true
-    "$CLIENT_BIN" mcp add --transport http --header "Authorization: Bearer $TOKEN" autobot "$MCP_URL"
+    "$CLIENT_BIN" mcp add --type http --header "Authorization: Bearer $TOKEN" autobot "$MCP_URL"
   else
     if ! python3 - <<'PY'
 import json, os, sys
