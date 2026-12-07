@@ -158,6 +158,15 @@ func TestProvidersContributorManagementAndJoinLinkLeaderboard(t *testing.T) {
 	if !strings.Contains(lbUnranked, "@public_hero") || !strings.Contains(lbUnranked, ">Host<") {
 		t.Fatalf("expected unranked host reviewer to remain in Standings with Host label")
 	}
+	if idx := strings.Index(lbUnranked, "@public_hero"); idx >= 0 {
+		end := idx + 300
+		if end > len(lbUnranked) {
+			end = len(lbUnranked)
+		}
+		if strings.Contains(lbUnranked[idx:end], "First Review") {
+			t.Fatalf("unranked host reviewer row should not receive community badges: %s", lbUnranked[idx:end])
+		}
+	}
 	revCode, revLoc, _ := cAdmin.post(fmt.Sprintf("/providers/reviewers/%d/revoke", tokPub.ID), url.Values{
 		"csrf": {cAdmin.csrf()},
 	})

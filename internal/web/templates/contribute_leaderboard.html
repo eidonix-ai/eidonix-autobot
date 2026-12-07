@@ -86,7 +86,7 @@
     <tr>
       <td>{{if .Unranked}}<span class="rev-pill muted">Host</span>{{else}}<strong class="lb-rank-num">#{{.Rank}}</strong>{{end}}</td>
       <td><strong><code>@{{.Discord}}</code></strong></td>
-      <td><span class="rev-pill {{.TierTone}}">{{.Tier}}</span></td>
+      <td>{{if .Unranked}}<span class="muted">—</span>{{else}}<span class="rev-pill {{.TierTone}}">{{.Tier}}</span>{{end}}</td>
       <td><strong>{{.TotalReviews}}</strong></td>
       <td>{{if .Recent7d}}+{{.Recent7d}}{{else}}<span class="muted">0</span>{{end}}</td>
       <td><div class="prov-chip-row">{{range .Models}}<span class="prov-chip"><code>{{.}}</code></span>{{end}}</div></td>

@@ -998,6 +998,9 @@ func (s *Store) ContributorLeaderboard(workspaceIDs []int64, nowT time.Time) (*L
 		}
 		sort.Strings(models)
 		tier, tone := leaderboardTier(a.total)
+		if a.unranked {
+			tier, tone = "", ""
+		}
 		ent := LeaderboardEntry{
 			Discord:      a.discord,
 			TotalReviews: a.total,
