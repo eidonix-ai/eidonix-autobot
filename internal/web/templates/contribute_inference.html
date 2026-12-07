@@ -2,19 +2,25 @@
 {{define "content"}}
 <nav class="contrib-nav" aria-label="Ways to contribute">
   <a href="/contribute{{.InviteQuery}}" class="contrib-tab">Frontier Reviews</a>
-  <a href="/contribute/hardware{{.InviteQuery}}" class="contrib-tab">Donate Test Hardware</a>
-  <a href="/contribute/inference{{.InviteQuery}}" class="contrib-tab active" aria-current="page">Donate Inference</a>
+  <a href="/contribute/hardware{{.InviteQuery}}" class="contrib-tab">Test Sandboxes</a>
+  <a href="/contribute/inference{{.InviteQuery}}" class="contrib-tab active" aria-current="page">Share Inference</a>
   {{if .HasInvite}}<a href="/contribute/leaderboard{{.InviteQuery}}" class="contrib-tab">Leaderboard</a>{{end}}
 </nav>
 
 <div class="contrib-hero">
   <span class="contrib-kicker">{{if .InviteLabel}}{{.InviteLabel}} · {{end}}Community Inference Pool</span>
-  <h1>Donate local LLM inference on your hardware</h1>
-  <p class="contrib-lead">Already running GPUs with <strong>vLLM</strong>, <strong>SGLang</strong>, <strong>llama.cpp</strong>, or <strong>Ollama</strong>? Connect your OpenAI-compatible inference capacity to Autobot's provider pool — no Autobot account needed. Choose an <strong>outbound tunnel</strong> (zero open ports) or a <strong>direct HTTPS endpoint</strong>.</p>
+  <h1>Share local LLM inference on your hardware</h1>
+  <p class="contrib-lead">Already running GPUs with <strong>Flare</strong>, <strong>vLLM</strong>, <strong>SGLang</strong>, <strong>llama.cpp</strong>, or <strong>Ollama</strong>? Connect your OpenAI-compatible inference capacity to Autobot's provider pool — no Autobot account needed. Choose an <strong>outbound tunnel</strong> (zero open ports) or a <strong>direct HTTPS endpoint</strong>.</p>
   {{if .PublicWorkspaces}}
   <div class="contrib-repos" aria-label="Participating repositories">
     <span class="muted">Active repositories:</span>
     {{range .PublicWorkspaces}}<span class="contrib-repo-pill">{{.Name}}</span>{{end}}
+  </div>
+  {{end}}
+  {{if .PooledModels}}
+  <div class="contrib-repos" aria-label="Models currently pooled">
+    <span class="muted">Models currently pooled:</span>
+    {{range .PooledModels}}<span class="contrib-repo-pill"><code>{{.}}</code></span>{{end}}
   </div>
   {{end}}
 </div>
@@ -24,7 +30,7 @@
     <span class="contrib-num">1</span>
     <div>
       <strong>Serve an OpenAI-compatible model</strong>
-      <p>Run vLLM, SGLang, llama.cpp, or Ollama on your GPU host exposing a standard <code>/v1</code> OpenAI-compatible API.</p>
+      <p>Run Flare, vLLM, SGLang, llama.cpp, or Ollama on your GPU host exposing a standard <code>/v1</code> OpenAI-compatible API.</p>
     </div>
   </div>
   <div class="contrib-step">
@@ -38,7 +44,7 @@
     <span class="contrib-num">3</span>
     <div>
       <strong>Maintainer approves &amp; routes</strong>
-      <p>Once approved, Autobot load-balances across donated backends up to your concurrency cap and fails over automatically whenever you stop your server.</p>
+      <p>Once approved, Autobot load-balances across shared backends up to your concurrency cap and fails over automatically whenever you stop your server.</p>
     </div>
   </div>
 </div>
@@ -52,7 +58,7 @@
       {{else}}
       <h2>Inference endpoint submitted for approval</h2>
       {{end}}
-      <p class="muted">Donor <code>@{{.CreatedInference.DonorDiscord}}</code> · <strong>{{.CreatedInference.Name}}</strong> · models <code>{{.CreatedInference.Models}}</code> · max {{.CreatedInference.MaxConcurrent}} concurrent</p>
+      <p class="muted">Contributor <code>@{{.CreatedInference.DonorDiscord}}</code> · <strong>{{.CreatedInference.Name}}</strong> · models <code>{{.CreatedInference.Models}}</code> · max {{.CreatedInference.MaxConcurrent}} concurrent</p>
     </div>
     <span class="rev-pill warn">Pending maintainer approval</span>
   </div>
@@ -72,7 +78,7 @@
     </div>
     <pre id="inf-proxy-cmd" class="code">{{.CreatedProxyCmd}}</pre>
   </div>
-  <p class="hint spaced">Point <code>LOCAL_ENDPOINT</code> at your local vLLM, SGLang, llama.cpp, Flare, or Ollama server (set optional <code>LOCAL_API_KEY</code> locally if your server requires auth — it never leaves your machine). If your local server exposes a different model ID than the pool name (e.g. a HuggingFace path or casing variant), map it with <code>ALLOWED_MODELS='pool-id=local-id'</code>. The proxy waits cleanly until approved, and pressing <code>Ctrl-C</code> stops donations immediately.</p>
+  <p class="hint spaced">Point <code>LOCAL_ENDPOINT</code> at your local vLLM, SGLang, llama.cpp, Flare, or Ollama server (set optional <code>LOCAL_API_KEY</code> locally if your server requires auth — it never leaves your machine). If your local server exposes a different model ID than the pool name (e.g. a HuggingFace path or casing variant), map it with <code>ALLOWED_MODELS='pool-id=local-id'</code>. The proxy waits cleanly until approved, and pressing <code>Ctrl-C</code> stops sharing immediately.</p>
   <details class="contrib-details">
     <summary>Copyable setup brief for your coding agent</summary>
     <div class="contrib-block-head spaced">
@@ -190,7 +196,7 @@
   <section class="panel contrib-form-card">
     <h2>Join Link Required</h2>
     <p>Ask for a <strong>Join Link</strong> from your Autobot administrators — usually on Discord.</p>
-    <p class="hint">Opening a repository-scoped Join Link (<code>/c/&hellip;</code>) unlocks both inference donation modes — the recommended outbound <code>autobot-connector proxy</code> tunnel (zero open ports) or a direct HTTPS OpenAI-compatible endpoint — along with exact setup instructions for you and your coding agent.</p>
+    <p class="hint">Opening a repository-scoped Join Link (<code>/c/&hellip;</code>) unlocks both inference sharing modes — the recommended outbound <code>autobot-connector proxy</code> tunnel (zero open ports) or a direct HTTPS OpenAI-compatible endpoint — along with exact setup instructions for you and your coding agent.</p>
     {{if .Me}}
     <div class="contrib-cta-row">
       <a href="/providers#contribute-invites" class="contrib-btn">Create a Join Link in Providers</a>
@@ -236,11 +242,11 @@
   <div class="contrib-other-grid">
     <a href="/contribute{{.InviteQuery}}" class="panel contrib-other-card">
       <strong>Contribute Frontier PR Reviews &rarr;</strong>
-      <p>Use spare capacity in your own official Antigravity (<code>agy</code>) or Codex client to review open-source PRs over sandboxed MCP.</p>
+      <p>Run PR reviews in your own official Antigravity (<code>agy</code>) or Codex client over sandboxed MCP.</p>
     </a>
     <a href="/contribute/hardware{{.InviteQuery}}" class="panel contrib-other-card">
-      <strong>Donate Test Hardware &rarr;</strong>
-      <p>Attach a dedicated GPU host via Autobot's outbound-only isolated Docker connector to run real PR verification tests.</p>
+      <strong>Allow Us to Test on Your Idle Hardware &rarr;</strong>
+      <p>Share an isolated, outbound-only Docker test sandbox on your GPU machine so Autobot can run real PR verification tests.</p>
     </a>
   </div>
 </section>

@@ -2,8 +2,8 @@
 {{define "content"}}
 <nav class="contrib-nav" aria-label="Ways to contribute">
   <a href="/contribute{{.InviteQuery}}" class="contrib-tab">Frontier Reviews</a>
-  <a href="/contribute/hardware{{.InviteQuery}}" class="contrib-tab">Donate Test Hardware</a>
-  <a href="/contribute/inference{{.InviteQuery}}" class="contrib-tab">Donate Inference</a>
+  <a href="/contribute/hardware{{.InviteQuery}}" class="contrib-tab">Test Sandboxes</a>
+  <a href="/contribute/inference{{.InviteQuery}}" class="contrib-tab">Share Inference</a>
   {{if .HasInvite}}<a href="/contribute/leaderboard{{.InviteQuery}}" class="contrib-tab active" aria-current="page">Leaderboard</a>{{end}}
 </nav>
 
@@ -17,7 +17,7 @@
 <div class="contrib-hero">
   <span class="contrib-kicker">{{if .InviteLabel}}{{.InviteLabel}} · {{end}}Community Leaderboard</span>
   <h1>Top Frontier PR Reviewers</h1>
-  <p class="contrib-lead">Every frontier review catches subtle bugs, regressions, and edge cases before code lands. Huge thanks to everyone pitching in spare capacity from their own clients.</p>
+  <p class="contrib-lead">Every frontier review catches subtle bugs, regressions, and edge cases before code lands. Huge thanks to everyone running reviews from their own clients.</p>
   {{if .PublicWorkspaces}}
   <div class="contrib-repos" aria-label="Repositories included in this leaderboard">
     <span class="muted">Repositories:</span>

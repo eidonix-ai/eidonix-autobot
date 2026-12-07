@@ -2,8 +2,8 @@
 {{define "content"}}
 <nav class="contrib-nav" aria-label="Ways to contribute">
   <a href="/contribute{{.InviteQuery}}" class="contrib-tab active" aria-current="page">Frontier Reviews</a>
-  <a href="/contribute/hardware{{.InviteQuery}}" class="contrib-tab">Donate Test Hardware</a>
-  <a href="/contribute/inference{{.InviteQuery}}" class="contrib-tab">Donate Inference</a>
+  <a href="/contribute/hardware{{.InviteQuery}}" class="contrib-tab">Test Sandboxes</a>
+  <a href="/contribute/inference{{.InviteQuery}}" class="contrib-tab">Share Inference</a>
   {{if .HasInvite}}<a href="/contribute/leaderboard{{.InviteQuery}}" class="contrib-tab">Leaderboard</a>{{end}}
 </nav>
 
@@ -450,12 +450,12 @@
   <h2>Other ways to contribute</h2>
   <div class="contrib-other-grid">
     <a href="/contribute/hardware{{.InviteQuery}}" class="panel contrib-other-card">
-      <strong>Donate Test Hardware &rarr;</strong>
-      <p>Attach a dedicated GPU box via Autobot's outbound-only isolated Docker connector to run real PR verification tests and benchmarks.</p>
+      <strong>Allow Us to Test on Your Idle Hardware &rarr;</strong>
+      <p>Share an isolated, outbound-only Docker test sandbox on your GPU machine so Autobot can run real PR verification tests and benchmarks.</p>
     </a>
     <a href="/contribute/inference{{.InviteQuery}}" class="panel contrib-other-card">
-      <strong>Donate Inference on Your Hardware &rarr;</strong>
-      <p>Lend an OpenAI-compatible local LLM endpoint (vLLM, SGLang, llama.cpp, Ollama) via an outbound tunnel or HTTPS endpoint.</p>
+      <strong>Share Local Inference &rarr;</strong>
+      <p>Share an OpenAI-compatible local LLM endpoint (vLLM, SGLang, llama.cpp, Flare, Ollama) via an outbound tunnel or HTTPS endpoint.</p>
     </a>
   </div>
 </section>

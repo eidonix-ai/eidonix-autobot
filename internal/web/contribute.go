@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -540,7 +541,7 @@ func (s *Server) renderContributeHardware(w http.ResponseWriter, r *http.Request
 	}
 	attachInviteData(data, inv)
 	u, csrf := s.optionalUser(r)
-	data["Title"] = "Donate Test Hardware"
+	data["Title"] = "Test on Your Idle Hardware"
 	data["PublicWorkspaces"] = wss
 	data["AutobotURL"] = s.publicSiteURL(r)
 	data["LoggedIn"] = u != nil
@@ -566,7 +567,7 @@ func (s *Server) submitContributeHardware(w http.ResponseWriter, r *http.Request
 	}
 	inv, ok := s.resolveContributeInvite(r)
 	if !ok || inv == nil {
-		http.Error(w, "A valid repository join link from your Autobot administrators is required to submit donations.", http.StatusForbidden)
+		http.Error(w, "A valid repository join link from your Autobot administrators is required to submit contributions.", http.StatusForbidden)
 		return
 	}
 	f := r.PostForm
@@ -574,7 +575,7 @@ func (s *Server) submitContributeHardware(w http.ResponseWriter, r *http.Request
 	pubWSS := s.publicWorkspacesFor(r.Context(), inv)
 	if len(pubWSS) == 0 {
 		s.renderContributeHardware(w, r, http.StatusBadRequest, map[string]any{
-			"Error":        "No public repositories are currently accepting hardware donations.",
+			"Error":        "No public repositories are currently accepting test sandboxes.",
 			"Form":         f,
 			"CreditPublic": creditPublic,
 		})
@@ -677,8 +678,9 @@ func (s *Server) renderContributeInference(w http.ResponseWriter, r *http.Reques
 	}
 	attachInviteData(data, inv)
 	u, csrf := s.optionalUser(r)
-	data["Title"] = "Donate Inference Hardware"
+	data["Title"] = "Share Local Inference"
 	data["PublicWorkspaces"] = wss
+	data["PooledModels"] = s.pooledModelsForWorkspaces(wss)
 	data["AutobotURL"] = s.publicSiteURL(r)
 	data["LoggedIn"] = u != nil
 	if u != nil {
@@ -686,6 +688,31 @@ func (s *Server) renderContributeInference(w http.ResponseWriter, r *http.Reques
 		data["CSRF"] = csrf
 	}
 	s.render(w, r, status, "contribute_inference.html", data)
+}
+
+func (s *Server) pooledModelsForWorkspaces(wss []store.Workspace) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(ref workflow.ModelRef) {
+		m := strings.TrimSpace(ref.Model)
+		if ref.Pooled() && m != "" && !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	for i := range wss {
+		ws := &wss[i]
+		for _, kind := range []string{workflow.PR, workflow.Issue} {
+			wf, g, err := s.loadWorkflow(ws, kind)
+			if err != nil || wf == nil || !wf.Live {
+				continue
+			}
+			add(g.Defaults.Agent)
+			add(g.Defaults.Decision)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (s *Server) contributeInferencePage(w http.ResponseWriter, r *http.Request) {
@@ -719,7 +746,7 @@ func (s *Server) submitContributeInference(w http.ResponseWriter, r *http.Reques
 	f := r.PostForm
 	inv, ok := s.resolveContributeInvite(r)
 	if !ok || inv == nil {
-		http.Error(w, "A valid repository join link from your Autobot administrators is required to submit donations.", http.StatusForbidden)
+		http.Error(w, "A valid repository join link from your Autobot administrators is required to submit contributions.", http.StatusForbidden)
 		return
 	}
 	mode := strings.ToLower(strings.TrimSpace(f.Get("mode")))
@@ -730,7 +757,7 @@ func (s *Server) submitContributeInference(w http.ResponseWriter, r *http.Reques
 	pubWSS := s.publicWorkspacesFor(r.Context(), inv)
 	if len(pubWSS) == 0 {
 		s.renderContributeInference(w, r, http.StatusBadRequest, map[string]any{
-			"Error":        "No public repositories are currently accepting inference donations.",
+			"Error":        "No public repositories are currently accepting shared inference.",
 			"Form":         f,
 			"Mode":         mode,
 			"CreditPublic": creditPublic,
@@ -858,7 +885,7 @@ func (s *Server) submitContribute(w http.ResponseWriter, r *http.Request) {
 	f := r.PostForm
 	inv, ok := s.resolveContributeInvite(r)
 	if !ok || inv == nil {
-		http.Error(w, "A valid repository join link from your Autobot administrators is required to submit donations.", http.StatusForbidden)
+		http.Error(w, "A valid repository join link from your Autobot administrators is required to submit contributions.", http.StatusForbidden)
 		return
 	}
 	creditPublic := f.Get("credit_public") == "on"
