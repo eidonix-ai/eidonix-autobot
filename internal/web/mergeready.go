@@ -2424,6 +2424,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 	var pendingApprovalCards []pendingApprovalCard
 	var ownerDecisionCards []ownerDecisionCard
 	var pendingTestCards []pendingTestCard
+	pendingBriefCount := 0
 	if show == "decisions" && searchQ == "" {
 		nowT := s.clockNow()
 		for _, ap := range filteredApprovals {
@@ -2462,55 +2463,43 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 				continue
 			}
 			_ = s.st.EnrichMergeReadyItem(&it)
-			// Check per-commit cached executive distillation first: if already confirmed this PR has
-			// NO genuine blocking owner decision (e.g. a "[PASS]" nice-to-have note), suppress it cleanly.
-			var decisionMD string
-			var decisionTitle string
-			var contentionHTML, essenceHTML template.HTML
-			var pathViews []ownerDecisionPathView
-			var distilling bool
-			var refLinks []decisionRefLink
+			// Only render an owner decision card once its plain-English Point of Contention / Essence
+			// executive brief is ready. If distillation has not finished yet, kick it off in the
+			// background and report it quietly via pendingBriefCount instead of showing raw review text.
 			rawBrief := extractOwnerDecisionBrief(it.ReviewReport, it.WorkspaceName, it.HeadSHA, it.Number)
-			if cb, ok := parseCachedOwnerBrief(it.OwnerBriefRaw, it.HeadSHA); ok {
-				if !cb.Needed {
-					continue
+			cb, ok := parseCachedOwnerBrief(it.OwnerBriefRaw, it.HeadSHA)
+			if !ok {
+				if rawBrief.BodyMD != "" {
+					pendingBriefCount++
+					s.distillOwnerBriefAsync(ws, it)
 				}
-				if cb.hasStructured() {
-					contentionHTML = s.renderInlineBriefHTML(cb.Contention, it.WorkspaceName, it.Number)
-					essenceHTML = s.renderInlineBriefHTML(cb.Essence, it.WorkspaceName, it.Number)
-					for _, p := range cb.Paths {
-						pv := ownerDecisionPathView{Label: p.Label}
-						for _, pro := range p.Pros {
-							pv.Pros = append(pv.Pros, s.renderInlineBriefHTML(pro, it.WorkspaceName, it.Number))
-						}
-						for _, con := range p.Cons {
-							pv.Cons = append(pv.Cons, s.renderInlineBriefHTML(con, it.WorkspaceName, it.Number))
-						}
-						pathViews = append(pathViews, pv)
-					}
-					decisionMD = cb.Contention
-				} else {
-					decisionMD = linkifyBriefIssueRefs(cb.Markdown, it.WorkspaceName, it.Number)
-				}
-				// Combine refs from both the executive brief (#N mentions) and the underlying
-				// review finding (file:line citations) so Review Nuance stays complete & deduplicated.
-				refSource := cb.allText() + "\n" + rawBrief.BodyMD
-				if rawBrief.BodyMD == "" {
-					refSource = cb.allText() + "\n" + it.ReviewReport
-				}
-				refLinks = extractDecisionRefLinks(refSource, it.WorkspaceName, it.HeadSHA, it.Number)
-			} else {
-				if rawBrief.BodyMD == "" {
-					continue
-				}
-				decisionTitle = rawBrief.Title
-				decisionMD = linkifyBriefIssueRefs(rawBrief.BodyMD, it.WorkspaceName, it.Number)
-				refLinks = rawBrief.RefLinks
-				distilling = true
-				// Kick off non-blocking executive distillation once per (PR, head_sha) so the card
-				// gets a clean Point of Contention / Essence / Path Pros & Cons brief.
-				s.distillOwnerBriefAsync(ws, it)
+				continue
 			}
+			if !cb.Needed || !cb.hasStructured() {
+				continue
+			}
+			contentionHTML := s.renderInlineBriefHTML(cb.Contention, it.WorkspaceName, it.Number)
+			essenceHTML := s.renderEssenceBriefHTML(cb.Essence, it.WorkspaceName, it.Number)
+			var pathViews []ownerDecisionPathView
+			for i, p := range cb.Paths {
+				pv := ownerDecisionPathView{Index: i + 1, Label: p.Label}
+				for _, pro := range p.Pros {
+					pv.Pros = append(pv.Pros, s.renderInlineBriefHTML(pro, it.WorkspaceName, it.Number))
+				}
+				for _, con := range p.Cons {
+					pv.Cons = append(pv.Cons, s.renderInlineBriefHTML(con, it.WorkspaceName, it.Number))
+				}
+				pathViews = append(pathViews, pv)
+			}
+			// Combine refs from both the executive brief (#N mentions) and the underlying
+			// review finding (file:line citations) so Review Nuance stays complete & deduplicated.
+			refSource := cb.allText() + "\n" + rawBrief.BodyMD
+			if rawBrief.BodyMD == "" {
+				refSource = cb.allText() + "\n" + it.ReviewReport
+			}
+			refLinks := extractDecisionRefLinks(refSource, it.WorkspaceName, it.HeadSHA, it.Number)
+			decisionTitle := rawBrief.Title
+			decisionMD := cb.Contention
 			_, vlabel := effectiveMergeVerdict(it)
 			rLabel, rTone := formatMergeRisk(it.MergeRisk)
 			if pr := parsePostReviewRisk(it.ReviewSummary, it.ReviewReport); pr != "" {
@@ -2552,7 +2541,6 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 				EssenceHTML:    essenceHTML,
 				Paths:          pathViews,
 				DecisionHTML:   s.renderMarkdownSafe(decisionMD),
-				Distilling:     distilling,
 				Excerpt:        decisionMD,
 				RefLinks:       refLinks,
 				SummaryHTML:    s.renderMarkdownSafe(summaryMD),
@@ -2789,6 +2777,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		"Cards":                cards,
 		"PendingApprovals":     pendingApprovalCards,
 		"OwnerDecisions":       ownerDecisionCards,
+		"PendingBriefCount":    pendingBriefCount,
 		"PendingTests":         pendingTestCards,
 		"FreshReadyCount":      freshReadyCount,
 		"DecisionsCount":       decisionsCount,

@@ -51,6 +51,7 @@ type pendingApprovalCard struct {
 
 // ownerDecisionPathView is one rendered decision option (e.g. Path A / Path B) with its Pros and Cons.
 type ownerDecisionPathView struct {
+	Index int // 1-based index matching cachedOwnerBrief.Paths[Index-1]
 	Label string
 	Pros  []template.HTML
 	Cons  []template.HTML
@@ -78,7 +79,6 @@ type ownerDecisionCard struct {
 	EssenceHTML    template.HTML
 	Paths          []ownerDecisionPathView
 	DecisionHTML   template.HTML
-	Distilling     bool
 	Excerpt        string
 	RefLinks       []decisionRefLink
 	SummaryHTML    template.HTML
@@ -884,18 +884,24 @@ func (s *Server) recordMergeReadyOwnerDecision(w http.ResponseWriter, r *http.Re
 		http.Redirect(w, r, appendQueryParam(back, "notice", fmt.Sprintf("Dismissed owner decision for %s #%d.", discordRepoPrefix(ws.Name), num)), http.StatusSeeOther)
 		return
 	}
-	if decision == "" {
-		http.Redirect(w, r, appendQueryParam(back, "error", "Enter your decision before submitting, or click Decline / Dismiss."), http.StatusSeeOther)
+	selectedPathIdx, _ := strconv.Atoi(strings.TrimSpace(r.PostForm.Get("path")))
+	var cachedBrief *cachedOwnerBrief
+	if c, cerr := s.st.CaseByNumber(ws.ID, num); cerr == nil && c != nil {
+		if vals, verr := s.st.CaseValues(c.UUID); verr == nil {
+			if cb, ok := parseCachedOwnerBrief(vals["merge_ready:owner_brief"], headSHA); ok {
+				cachedBrief = cb
+			}
+		}
+	}
+	chosenPath := resolveChosenOwnerPath(cachedBrief, selectedPathIdx, decision)
+	if decision == "" && chosenPath == nil {
+		http.Redirect(w, r, appendQueryParam(back, "error", "Select a path or enter your decision before submitting, or click Decline / Dismiss."), http.StatusSeeOther)
 		return
 	}
 	if len(decision) > 4000 {
 		decision = decision[:4000]
 	}
-	entry := fmt.Sprintf("**Owner Decision by %s**", me(r).Name())
-	if shortSHA != "" {
-		entry += fmt.Sprintf(" (commit `%s`)", shortSHA)
-	}
-	entry += "\n\n" + decision
+	entry, charterSummary := formatGroundedOwnerDecision(me(r).Name(), shortSHA, cachedBrief, chosenPath, decision)
 	c, cerr := s.appendCaseNote(ws, num, "pr", title, "Owner Decision", entry)
 	if cerr != nil {
 		http.Redirect(w, r, appendQueryParam(back, "error", "Could not save decision to case file: "+cerr.Error()), http.StatusSeeOther)
@@ -906,7 +912,7 @@ func (s *Server) recordMergeReadyOwnerDecision(w http.ResponseWriter, r *http.Re
 	}
 	notice := fmt.Sprintf("Recorded owner decision for %s #%d in Case File.", discordRepoPrefix(ws.Name), num)
 	if r.PostForm.Get("amend_charter") == "on" {
-		if rev, aerr := s.appendCharterAdjudication(ws, num, decision, me(r)); aerr != nil {
+		if rev, aerr := s.appendCharterAdjudication(ws, num, charterSummary, me(r)); aerr != nil {
 			http.Redirect(w, r, appendQueryParam(back, "error", "Saved to Case File, but could not amend Charter: "+aerr.Error()), http.StatusSeeOther)
 			return
 		} else if rev > 0 {
@@ -915,6 +921,96 @@ func (s *Server) recordMergeReadyOwnerDecision(w http.ResponseWriter, r *http.Re
 	}
 	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("recorded owner decision on pull request #%d", num))
 	http.Redirect(w, r, appendQueryParam(back, "notice", notice), http.StatusSeeOther)
+}
+
+var rePathLetterMention = regexp.MustCompile(`(?i)\bpath\s+([a-c])\b`)
+
+// resolveChosenOwnerPath returns the selected executive brief path either from the explicit 1-based
+// radio selection or by resolving an inline "Path A" / "Path B" / "Path C" mention in the owner's
+// typed decision so shorthand answers like "Path C" are never saved without meaning.
+func resolveChosenOwnerPath(cb *cachedOwnerBrief, selectedIdx int, decision string) *ownerBriefPath {
+	if cb == nil || len(cb.Paths) == 0 {
+		return nil
+	}
+	if selectedIdx >= 1 && selectedIdx <= len(cb.Paths) {
+		p := cb.Paths[selectedIdx-1]
+		return &p
+	}
+	if m := rePathLetterMention.FindStringSubmatch(decision); len(m) == 2 {
+		idx := int(strings.ToUpper(m[1])[0] - 'A')
+		if idx >= 0 && idx < len(cb.Paths) {
+			p := cb.Paths[idx]
+			return &p
+		}
+	}
+	return nil
+}
+
+// formatGroundedOwnerDecision formats both the Case File contribution and the concise Charter
+// amendment bullet, automatically attaching the presented Point of Contention and chosen path
+// context so shorthand choices (clicking Path A or typing "Path C") remain self-explanatory to
+// future review agents and maintainers.
+func formatGroundedOwnerDecision(who, shortSHA string, cb *cachedOwnerBrief, chosen *ownerBriefPath, decision string) (caseEntry, charterBullet string) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "**Owner Decision by %s**", who)
+	if shortSHA != "" {
+		fmt.Fprintf(&b, " (commit `%s`)", shortSHA)
+	}
+	b.WriteString("\n\n")
+	if chosen != nil {
+		fmt.Fprintf(&b, "**Selected:** %s\n", chosen.Label)
+	}
+	if decision != "" {
+		if chosen != nil {
+			fmt.Fprintf(&b, "**Notes:** %s\n", decision)
+		} else {
+			b.WriteString(decision + "\n")
+		}
+	}
+	if cb != nil && cb.hasStructured() {
+		b.WriteString("\n---\n**Decision Context Presented:**\n")
+		if strings.TrimSpace(cb.Contention) != "" {
+			fmt.Fprintf(&b, "- **Point of Contention:** %s\n", strings.TrimSpace(cb.Contention))
+		}
+		if chosen != nil {
+			if len(chosen.Pros) > 0 {
+				fmt.Fprintf(&b, "- **Chosen path pros:** %s\n", strings.Join(chosen.Pros, "; "))
+			}
+			if len(chosen.Cons) > 0 {
+				fmt.Fprintf(&b, "- **Chosen path cons:** %s\n", strings.Join(chosen.Cons, "; "))
+			}
+		} else if len(cb.Paths) > 0 {
+			var labels []string
+			for _, p := range cb.Paths {
+				if strings.TrimSpace(p.Label) != "" {
+					labels = append(labels, strings.TrimSpace(p.Label))
+				}
+			}
+			if len(labels) > 0 {
+				fmt.Fprintf(&b, "- **Options presented:** %s\n", strings.Join(labels, " | "))
+			}
+		}
+	}
+
+	// Build a self-contained single-sentence Charter bullet.
+	var parts []string
+	if chosen != nil {
+		parts = append(parts, chosen.Label)
+		if decision != "" && !strings.EqualFold(strings.TrimSpace(decision), strings.TrimSpace(chosen.Label)) {
+			// Avoid duplicating bare "Path C" when chosen.Label already begins with "Path C".
+			isBareRef := rePathLetterMention.MatchString(decision) && len(strings.Fields(decision)) <= 2
+			if !isBareRef {
+				parts = append(parts, decision)
+			}
+		}
+	} else if decision != "" {
+		parts = append(parts, decision)
+	}
+	charterBullet = strings.Join(parts, " — ")
+	if cb != nil && strings.TrimSpace(cb.Contention) != "" {
+		charterBullet += fmt.Sprintf(" (Re: %s)", strings.TrimSpace(cb.Contention))
+	}
+	return strings.TrimSpace(b.String()), strings.TrimSpace(charterBullet)
 }
 
 const ownerBriefVersion = 2
@@ -999,6 +1095,23 @@ func (s *Server) renderInlineBriefHTML(text, wsName string, selfPR int) template
 		rendered = strings.TrimSuffix(strings.TrimPrefix(rendered, "<p>"), "</p>")
 	}
 	return template.HTML(rendered)
+}
+
+// renderEssenceBriefHTML formats the plain-English Essence block into breathable paragraphs
+// (splitting dense 4+ sentence single paragraphs in half on a sentence boundary so cards never
+// present a wall of text) and linkifies `[#N]` references.
+func (s *Server) renderEssenceBriefHTML(text, wsName string, selfPR int) template.HTML {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	if !strings.Contains(text, "\n\n") {
+		if sents := splitDecisionSentences(text); len(sents) >= 4 {
+			mid := len(sents) / 2
+			text = strings.Join(sents[:mid], " ") + "\n\n" + strings.Join(sents[mid:], " ")
+		}
+	}
+	return s.renderMarkdownSafe(linkifyBriefIssueRefs(text, wsName, selfPR))
 }
 
 // extractJSONObject strips optional Markdown code fences and returns the outermost `{...}` JSON
@@ -1145,7 +1258,7 @@ Rules for writing the brief:
    - "label": short plain-English title (e.g. "Path A — Approve the new default")
    - "pros": 1–3 short, concrete plain-English bullets
    - "cons": 1–3 short, concrete plain-English bullets
-4. When referencing a prior PR or issue in "essence", "pros", or "cons", cite it as [#262] (the UI turns [#262] into a link) ONLY alongside a plain-English explanation of what it did.
+4. When referencing a prior PR or issue in "essence", "pros", or "cons", cite it as [#262] (the UI turns [#262] into a link) ONLY alongside a plain-English explanation of what it did. Never put plain English words inside square brackets.
 5. Keep file:line paths and internal symbol names OUT of the brief (they are already linked separately in the "Review nuance" bar below).
 
 Return JSON matching this exact schema:

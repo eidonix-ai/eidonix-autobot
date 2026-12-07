@@ -2,12 +2,14 @@ package web
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/eidonix-ai/autobot/internal/store"
 )
@@ -391,6 +393,25 @@ func (s *Server) charter(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) charterJSON(w http.ResponseWriter, r *http.Request) {
+	ws, ok := s.openWorkspace(w, r)
+	if !ok {
+		return
+	}
+	c, err := s.st.Charter(ws.ID, 0)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"workspace": ws.Name,
+		"rev":       c.Rev,
+		"body":      c.Body,
+	})
+}
+
 func (s *Server) charterEdit(w http.ResponseWriter, r *http.Request) {
 	ws, ok := s.openWorkspace(w, r)
 	if !ok {
@@ -412,22 +433,47 @@ func (s *Server) charterSave(w http.ResponseWriter, r *http.Request) {
 	}
 	base, _ := strconv.Atoi(r.PostForm.Get("base_rev"))
 	body := r.PostForm.Get("body")
-	_, err := s.st.SaveCharter(ws.ID, base, body, me(r))
+	wantJSON := strings.Contains(r.Header.Get("Accept"), "application/json")
+	rev, err := s.st.SaveCharter(ws.ID, base, body, me(r))
 	data := map[string]any{"Title": "Edit charter · " + ws.Name, "WS": ws, "Body": body, "BaseRev": base}
 	var conflict *store.ConflictError
 	switch {
 	case errors.As(err, &conflict):
+		if wantJSON {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":       fmt.Sprintf("Charter was updated to rev %d while you were editing. Review or save again to replace rev %d.", conflict.Current.Rev, conflict.Current.Rev),
+				"current_rev": conflict.Current.Rev,
+			})
+			return
+		}
 		// Keep their text, and base the next save on the revision they have now been shown.
 		data["Conflict"], data["BaseRev"] = conflict.Current, conflict.Current.Rev
 		s.render(w, r, http.StatusConflict, "charter_edit.html", data)
 	case err != nil:
 		if msg, ok := inputError(err); ok {
+			if wantJSON {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": msg})
+				return
+			}
 			data["Error"] = msg
 			s.render(w, r, http.StatusBadRequest, "charter_edit.html", data)
 			return
 		}
 		s.fail(w, err)
 	default:
+		if wantJSON {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"rev": rev, "workspace": ws.Name})
+			return
+		}
+		if back := safeReturnPath(r.PostForm.Get("from"), ""); back != "" {
+			http.Redirect(w, r, appendQueryParam(back, "notice", fmt.Sprintf("Updated %s Workspace Charter (rev %d).", discordRepoPrefix(ws.Name), rev)), http.StatusSeeOther)
+			return
+		}
 		http.Redirect(w, r, ws.Path()+"/charter", http.StatusSeeOther)
 	}
 }

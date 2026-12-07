@@ -85,9 +85,10 @@
 
   {{$showApprovals := and (or (eq .DecisionType "") (eq .DecisionType "approvals")) (gt (len .PendingApprovals) 0)}}
   {{$showOwner := and (or (eq .DecisionType "") (eq .DecisionType "owner")) (gt (len .OwnerDecisions) 0)}}
+  {{$showBriefPending := and (or (eq .DecisionType "") (eq .DecisionType "owner")) (gt .PendingBriefCount 0)}}
   {{$showTests := and (or (eq .DecisionType "") (eq .DecisionType "testing")) (gt (len .PendingTests) 0)}}
 
-  {{if and (not $showApprovals) (not $showOwner) (not $showTests)}}
+  {{if and (not $showApprovals) (not $showOwner) (not $showBriefPending) (not $showTests)}}
   <section class="panel">
     <p class="muted">All clear — no pending {{if eq .DecisionType "approvals"}}workflow approvals{{else if eq .DecisionType "owner"}}owner adjudications{{else if eq .DecisionType "testing"}}hardware test recommendations{{else}}workflow approvals, owner adjudications, or optional hardware test recommendations{{end}}{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}.</p>
   </section>
@@ -122,7 +123,7 @@
         <div class="dec-form-foot">
           <div class="dec-checks">
             <label><input type="checkbox" name="record_case" checked> Record response in Case File</label>
-            <label><input type="checkbox" name="amend_charter"> Also append to Workspace Charter (<code>## Owner Adjudications</code>)</label>
+            <button type="button" class="btn-subtle btn-xs" data-charter-open data-charter-get="{{.WorkspacePath}}/charter.json" data-charter-save="{{.WorkspacePath}}/charter" data-charter-ws="{{.WorkspaceName}}">Edit Workspace Charter</button>
           </div>
           <div class="dec-actions">
             <button type="submit" name="answer" value="approved" class="btn-teal">Approve</button>
@@ -135,9 +136,12 @@
   </section>
   {{end}}
 
-  {{if $showOwner}}
+  {{if or $showOwner $showBriefPending}}
   <section class="dec-section" aria-label="Owner sign-off decisions">
     <h2 class="dec-section-title">Owner Sign-Off &amp; Scope Adjudications <span class="count">({{len .OwnerDecisions}})</span></h2>
+    {{if $showBriefPending}}
+    <p class="dec-distilling">Preparing plain-English executive brief{{if gt .PendingBriefCount 1}}s{{end}} for {{.PendingBriefCount}} additional item{{if gt .PendingBriefCount 1}}s{{end}} in the background — refresh in a few seconds.</p>
+    {{end}}
     {{range .OwnerDecisions}}
     <article class="dec-card">
       <header class="dec-card-head">
@@ -160,68 +164,78 @@
         {{with .AuthorStanding}}<span class="sc-standing">{{.}}</span>{{end}}
         {{with .ShortSHA}}<span class="muted">· <code>{{.}}</code></span>{{end}}
       </div>
-      <div class="dec-card-body">
-        {{if or .ContentionHTML .EssenceHTML}}
-        <div class="dec-exec">
-          {{if .ContentionHTML}}
-          <p class="dec-contention"><span class="dec-kicker">Point of Contention:</span> {{.ContentionHTML}}</p>
-          {{end}}
-          {{if .EssenceHTML}}
-          <p class="dec-essence"><span class="dec-kicker">Essence:</span> {{.EssenceHTML}}</p>
-          {{end}}
-          {{if .Paths}}
-          <div class="dec-paths">
-            {{range .Paths}}
-            <div class="dec-path">
-              <div class="dec-path-title">{{.Label}}</div>
-              {{if .Pros}}
-              <div class="dec-path-group">
-                <span class="dec-path-tag pro">Pros</span>
-                <ul class="dec-path-list">
-                  {{range .Pros}}<li>{{.}}</li>{{end}}
-                </ul>
-              </div>
-              {{end}}
-              {{if .Cons}}
-              <div class="dec-path-group">
-                <span class="dec-path-tag con">Cons</span>
-                <ul class="dec-path-list">
-                  {{range .Cons}}<li>{{.}}</li>{{end}}
-                </ul>
-              </div>
-              {{end}}
-            </div>
-            {{end}}
-          </div>
-          {{end}}
-        </div>
-        {{else}}
-        {{if .Distilling}}<div class="dec-distilling">Generating plain-English executive summary in background — refresh in a few seconds.</div>{{end}}
-        <div class="dec-brief">{{.DecisionHTML}}</div>
-        {{end}}
-        {{if .RefLinks}}
-        <div class="dec-refs" aria-label="Referenced issues and code">
-          <span class="muted">Review nuance:</span>
-          {{range .RefLinks}}
-          <a class="dec-ref-chip {{.Kind}}" href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Label}} ↗</a>
-          {{end}}
-        </div>
-        {{end}}
-        {{if .SummaryHTML}}
-        <details class="dec-details">
-          <summary>Full review summary</summary>
-          <div class="dec-details-body">{{.SummaryHTML}}</div>
-        </details>
-        {{end}}
-      </div>
       <form method="post" action="{{.DecisionURL}}" class="dec-form">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="sha" value="{{.HeadSHA}}">
         <input type="hidden" name="from" value="{{$.CurrentURL}}">
-        <textarea name="decision" rows="2" required placeholder="Type your owner adjudication (recorded in the PR Case File for future rounds)…"></textarea>
+        <div class="dec-card-body">
+          <div class="dec-exec">
+            {{if .ContentionHTML}}
+            <div class="dec-exec-block dec-exec-contention">
+              <div class="dec-eyebrow">Point of Contention</div>
+              <p class="dec-contention">{{.ContentionHTML}}</p>
+            </div>
+            {{end}}
+            {{if .EssenceHTML}}
+            <div class="dec-exec-block dec-exec-essence">
+              <div class="dec-eyebrow">Essence</div>
+              <div class="dec-essence">{{.EssenceHTML}}</div>
+            </div>
+            {{end}}
+            {{if .Paths}}
+            <div class="dec-exec-block dec-exec-paths">
+              <div class="dec-paths-head">
+                <div class="dec-eyebrow">Choose a path <span class="dec-eyebrow-note">(optional — click to select, or write your own decision below)</span></div>
+                <label class="dec-path-clear"><input type="radio" name="path" value="" checked> Custom / no path</label>
+              </div>
+              <div class="dec-paths">
+                {{range .Paths}}
+                <label class="dec-path dec-path-pick">
+                  <div class="dec-path-head">
+                    <input type="radio" name="path" value="{{.Index}}">
+                    <span class="dec-path-title">{{.Label}}</span>
+                  </div>
+                  {{if .Pros}}
+                  <div class="dec-path-group">
+                    <span class="dec-path-tag pro">Pros</span>
+                    <ul class="dec-path-list">
+                      {{range .Pros}}<li>{{.}}</li>{{end}}
+                    </ul>
+                  </div>
+                  {{end}}
+                  {{if .Cons}}
+                  <div class="dec-path-group">
+                    <span class="dec-path-tag con">Cons</span>
+                    <ul class="dec-path-list">
+                      {{range .Cons}}<li>{{.}}</li>{{end}}
+                    </ul>
+                  </div>
+                  {{end}}
+                </label>
+                {{end}}
+              </div>
+            </div>
+            {{end}}
+          </div>
+          {{if .RefLinks}}
+          <div class="dec-refs" aria-label="Referenced issues and code">
+            <span class="muted">Review nuance:</span>
+            {{range .RefLinks}}
+            <a class="dec-ref-chip {{.Kind}}" href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Label}} ↗</a>
+            {{end}}
+          </div>
+          {{end}}
+          {{if .SummaryHTML}}
+          <details class="dec-details">
+            <summary>Full review summary</summary>
+            <div class="dec-details-body">{{.SummaryHTML}}</div>
+          </details>
+          {{end}}
+        </div>
+        <textarea name="decision" rows="2" placeholder="Optional notes or custom decision (if you selected a path above, you can click Record Decision directly or add conditions here)…"></textarea>
         <div class="dec-form-foot">
           <div class="dec-checks">
-            <label><input type="checkbox" name="amend_charter"> Also append to Workspace Charter (<code>## Owner Adjudications</code>)</label>
+            <button type="button" class="btn-subtle" data-charter-open data-charter-get="{{.WorkspacePath}}/charter.json" data-charter-save="{{.WorkspacePath}}/charter" data-charter-ws="{{.WorkspaceName}}">Edit Workspace Charter</button>
           </div>
           <div class="dec-actions">
             <button type="submit" name="action" value="record" class="btn-blue">Record Decision</button>
@@ -763,6 +777,27 @@
     <footer class="mr-modal-foot">
       <button type="button" class="secondary" data-followup-cancel>Cancel</button>
       <button type="submit">Ask Frontier Follow-up</button>
+    </footer>
+  </form>
+</dialog>
+
+<dialog id="charter-dialog" class="mr-modal mr-modal-wide" aria-labelledby="charter-dialog-title">
+  <form method="post" action="">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="from" value="{{.CurrentURL}}">
+    <input type="hidden" name="base_rev" value="0">
+    <header class="mr-modal-head">
+      <h2 id="charter-dialog-title" data-charter-title>Edit Workspace Charter</h2>
+      <p data-charter-sub></p>
+    </header>
+    <div class="mr-modal-body">
+      <p class="hint">Edit the repository's Workspace Charter directly (Markdown). Saving creates a new versioned revision without leaving this page or losing your in-progress decision.</p>
+      <p class="mr-modal-status" data-charter-status hidden></p>
+      <textarea name="body" class="charter-modal-editor" rows="16" placeholder="Loading Workspace Charter…"></textarea>
+    </div>
+    <footer class="mr-modal-foot">
+      <button type="button" class="secondary" data-charter-cancel>Cancel</button>
+      <button type="submit" data-charter-submit>Save Charter</button>
     </footer>
   </form>
 </dialog>

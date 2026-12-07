@@ -1870,6 +1870,19 @@ func TestMergeReadySearchAndPendingDecisions(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if b, merr := json.Marshal(cachedOwnerBrief{
+		Version:    ownerBriefVersion,
+		SHA:        "166b5b08225c9ceb39354a9938bdb7189130ebc0",
+		Needed:     true,
+		Contention: "Whether to stop compiling CUDA graphs during export (reversing [#262]) and bump the model file format to v3.",
+		Essence:    "Today, model export retains compiled graphs from [#262]. This PR removes that retention by default to reduce memory and introduces format v3.",
+		Paths: []ownerBriefPath{
+			{Label: "Path A — Approve both changes", Pros: []string{"Reduces export memory."}, Cons: []string{"Errors surface later at load time."}},
+			{Label: "Path B — Keep current policy", Pros: []string{"Keeps export-time validation."}, Cons: []string{"Keeps higher export memory."}},
+		},
+	}); merr == nil {
+		_ = e.st.SetCaseValue(c829.UUID, "merge_ready:owner_brief", string(b), "owner_brief")
+	}
 	// Seed PR #37 whose review mentions "Charter" and Python "Exception" in unrelated sections — must NOT show as Owner Sign-Off!
 	c37, run37, _ := seedPRReview(t, e, ws, 37, struct {
 		title, author, association, headSHA, reviewedSHA string
@@ -1935,8 +1948,10 @@ func TestMergeReadySearchAndPendingDecisions(t *testing.T) {
 		"Bypass Low Value Review",
 		"Add sparse attention helper",
 		"Owner Sign-Off",
-		"Record explicit maintainer sign-off for reversing",
+		"Whether to stop compiling CUDA graphs during export",
 		"https://github.com/o/r/issues/262",
+		"Edit Workspace Charter",
+		"charter-dialog",
 		"jcartu",
 		"Contributor",
 		"Decline / Dismiss",
@@ -2221,11 +2236,14 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 		MergeRisk:     "low",
 	})
 
-	// First visit triggers async distillation for #829 and #252.
+	// First visit triggers async distillation for #829 and #252 WITHOUT rendering raw Blocker text!
 	c := e.signIn("derek")
 	code, firstHTML := c.get("/w/o/r/merge-ready?show=decisions")
-	if code != http.StatusOK || !strings.Contains(firstHTML, "Generating plain-English executive summary") {
-		t.Fatalf("expected initial page to show distilling indicator; code=%d", code)
+	if code != http.StatusOK || !strings.Contains(firstHTML, "Preparing plain-English executive brief") {
+		t.Fatalf("expected initial page to show pending-brief notice; code=%d", code)
+	}
+	if strings.Contains(firstHTML, "Record explicit maintainer sign-off for reversing") {
+		t.Fatalf("must NOT render raw Blocker fallback before plain-English executive brief is ready")
 	}
 
 	// Wait for both background distillations to cache v2 briefs in SQLite.
@@ -2249,9 +2267,11 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 		t.Fatalf("GET ?show=decisions after distill: %d", code)
 	}
 	for _, want := range []string{
-		"Point of Contention:",
+		"Point of Contention",
 		"Whether to stop compiling CUDA graphs during export",
-		"Essence:",
+		"Essence",
+		`name="path" value="1"`,
+		`name="path" value="2"`,
 		"Path A — Approve both changes as the new default",
 		"Path B — Keep current guarantees or make opt-in",
 		"Cuts export memory and shrinks sparse weight artifacts.",
@@ -2259,6 +2279,7 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 		`href="https://github.com/o/r/issues/262"`,
 		"AGENTS.md:205-208",
 		`href="https://github.com/o/r/blob/166b5b08225c9ceb39354a9938bdb7189130ebc0/helios/src/core/schema.rs#L183"`,
+		"Edit Workspace Charter",
 	} {
 		if !strings.Contains(execHTML, want) {
 			t.Fatalf("executive brief page missing %q", want)
@@ -2270,7 +2291,75 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 	if strings.Contains(execHTML, "SM121 L2 window budget") {
 		t.Fatalf("false-positive PR #252 (needed=false) must be suppressed from Pending Decisions")
 	}
-	if strings.Contains(execHTML, "Generating plain-English executive summary") {
-		t.Fatalf("cached executive brief must not show distilling indicator")
+	if strings.Contains(execHTML, "Preparing plain-English executive brief") {
+		t.Fatalf("cached executive brief must not show pending-brief indicator")
+	}
+
+	// 4. Verify shorthand "Path B" resolution & grounding helper (when user selects no radio and types "Path B").
+	vals829, _ := e.st.CaseValues(c829.UUID)
+	cb829, ok := parseCachedOwnerBrief(vals829["merge_ready:owner_brief"], "166b5b08225c9ceb39354a9938bdb7189130ebc0")
+	if !ok {
+		t.Fatalf("missing cached brief for #829")
+	}
+	resolvedB := resolveChosenOwnerPath(cb829, 0, "Path B")
+	if resolvedB == nil || !strings.Contains(resolvedB.Label, "Keep current guarantees") {
+		t.Fatalf("expected shorthand 'Path B' to resolve to Path B, got %+v", resolvedB)
+	}
+	caseTextB, charterB := formatGroundedOwnerDecision("lukealonso", "166b5b0", cb829, resolvedB, "Path B")
+	for _, want := range []string{"Path B — Keep current guarantees", "Decision Context Presented", "Point of Contention", "Whether to stop compiling CUDA graphs"} {
+		if !strings.Contains(caseTextB, want) {
+			t.Fatalf("grounded Case File text missing %q:\n%s", want, caseTextB)
+		}
+	}
+	if !strings.Contains(charterB, "Path B — Keep current guarantees") || !strings.Contains(charterB, "Whether to stop compiling CUDA graphs") {
+		t.Fatalf("grounded Charter bullet missing resolved path/contention: %q", charterB)
+	}
+
+	// 5. One-click Path A submission with EMPTY textarea saves selected Path A + presented context!
+	pcode, ploc, _ := c.post("/w/o/r/merge-ready/829/decision", url.Values{
+		"csrf": {c.csrf()},
+		"sha":  {"166b5b08225c9ceb39354a9938bdb7189130ebc0"},
+		"from": {"/w/o/r/merge-ready?show=decisions"},
+		"path": {"1"},
+	})
+	if pcode != http.StatusSeeOther || !strings.Contains(ploc, "Recorded+owner+decision") {
+		t.Fatalf("one-click Path A POST failed: code=%d loc=%q", pcode, ploc)
+	}
+	gotCase829, _ := e.st.CaseByNumber(ws.ID, 829)
+	for _, want := range []string{
+		"Selected:** Path A — Approve both changes as the new default",
+		"Decision Context Presented:",
+		"Whether to stop compiling CUDA graphs during export",
+		"Cuts export memory and shrinks sparse weight artifacts.",
+	} {
+		if !strings.Contains(gotCase829.Contents, want) {
+			t.Fatalf("one-click Path A case entry missing %q:\n%s", want, gotCase829.Contents)
+		}
+	}
+
+	// 6. Charter modal JSON endpoints (GET /charter.json + POST /charter with Accept: application/json).
+	code, cjson := c.get("/w/o/r/charter.json")
+	if code != http.StatusOK || !strings.Contains(cjson, `"rev":1`) {
+		t.Fatalf("GET /charter.json failed: code=%d body=%q", code, cjson)
+	}
+	reqSave, _ := http.NewRequest("POST", e.srv.URL+"/w/o/r/charter", strings.NewReader(url.Values{
+		"csrf":     {c.csrf()},
+		"base_rev": {"1"},
+		"body":     {"# Charter\n\nUpdated directly from modal."},
+	}.Encode()))
+	reqSave.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqSave.Header.Set("Accept", "application/json")
+	respSave, err := c.c.Do(reqSave)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveBody, _ := io.ReadAll(respSave.Body)
+	respSave.Body.Close()
+	if respSave.StatusCode != http.StatusOK || !strings.Contains(string(saveBody), `"rev":2`) {
+		t.Fatalf("JSON POST /charter failed: code=%d body=%q", respSave.StatusCode, string(saveBody))
+	}
+	gotCh, _ := e.st.Charter(ws.ID, 0)
+	if gotCh.Rev != 2 || !strings.Contains(gotCh.Body, "Updated directly from modal.") {
+		t.Fatalf("Charter not updated via modal API: rev=%d body=%q", gotCh.Rev, gotCh.Body)
 	}
 }

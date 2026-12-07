@@ -244,6 +244,7 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/super-review", s.auth(s.triggerMergeReadySuperReview))
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/followup", s.auth(s.triggerMergeReadyFollowUp))
 	s.mux.Handle("GET /w/{owner}/{repo}/charter", s.auth(s.charter))
+	s.mux.Handle("GET /w/{owner}/{repo}/charter.json", s.auth(s.charterJSON))
 	s.mux.Handle("GET /w/{owner}/{repo}/charter/edit", s.auth(s.charterEdit))
 	s.mux.Handle("POST /w/{owner}/{repo}/charter", s.auth(s.charterSave))
 	s.mux.Handle("GET /w/{owner}/{repo}/settings", s.auth(s.settings))
