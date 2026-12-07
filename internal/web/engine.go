@@ -539,6 +539,19 @@ func (s *Server) drive(rs *runState) {
 				rs.builtIn["run:requested_model"] = ft.RequestedModel
 			}
 		}
+		var od ownerDecisionTrigger
+		if json.Unmarshal([]byte(rs.run.TriggerData), &od) == nil && (od.Actor != "" || od.Text != "" || od.Path != "") {
+			rs.builtIn["decision:actor"] = od.Actor
+			rs.builtIn["decision:path"] = od.Path
+			rs.builtIn["decision:text"] = od.Text
+			rs.builtIn["decision:contention"] = od.Contention
+			if od.Actor != "" && rs.builtIn["run:requested_by"] == "" {
+				rs.builtIn["run:requested_by"] = od.Actor
+			}
+			if od.Question != "" && rs.builtIn["run:question"] == "" {
+				rs.builtIn["run:question"] = od.Question
+			}
+		}
 	}
 	if rs.builtIn["test:recommendation"] == "" {
 		if rec := strings.TrimSpace(rs.tags["merge_queue:test_recommendation"]); rec != "" {

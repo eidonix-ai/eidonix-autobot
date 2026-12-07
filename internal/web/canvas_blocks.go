@@ -53,6 +53,16 @@ type followUpTrigger struct {
 	RequestedModel string `json:"requested_model,omitempty"`
 }
 
+// ownerDecisionTrigger is stored in workflow_runs.trigger_data for PR re-review runs triggered by
+// recording an owner adjudication on /merge-ready?show=decisions.
+type ownerDecisionTrigger struct {
+	Actor      string `json:"decision_actor,omitempty"`
+	Path       string `json:"decision_path,omitempty"`
+	Text       string `json:"decision_text,omitempty"`
+	Contention string `json:"decision_contention,omitempty"`
+	Question   string `json:"question,omitempty"`
+}
+
 // frontierFollowUp is one additive follow-up Q&A entry stored in case_values['merge_ready:followups'].
 type frontierFollowUp struct {
 	RunID      int64     `json:"run_id"`
@@ -204,6 +214,118 @@ func (s *Server) startPRFollowUpWorkflow(ctx context.Context, ws *store.Workspac
 		TriggerData: string(trigBytes),
 		Graph:       string(graphBytes),
 		Note:        fmt.Sprintf("Frontier follow-up requested by %s: %s", requestedBy, excerpt),
+	}
+	id, queued, err := s.admit(r, ids, by)
+	if err != nil {
+		return 0, err
+	}
+	if queued {
+		return id, nil
+	}
+	run, err := s.st.WorkflowRun(id)
+	if err != nil {
+		s.st.FinishWorkflowRun(id, "failed")
+		s.releaseSlot(id)
+		return 0, err
+	}
+	rs.run = run
+	s.launch(rs)
+	return id, nil
+}
+
+// findOwnerDecisionEventNode returns the node ID of a linked Owner Decision event block on ws's
+// live PR workflow, or "" when none is configured (canvas-first opt-in).
+func (s *Server) findOwnerDecisionEventNode(ws *store.Workspace) string {
+	if ws == nil {
+		return ""
+	}
+	wf, err := s.st.Workflow(ws.ID, workflow.PR)
+	if err != nil || wf == nil || !wf.Live || wf.Graph == "" {
+		return ""
+	}
+	var g workflow.Graph
+	if json.Unmarshal([]byte(wf.Graph), &g) != nil {
+		return ""
+	}
+	linked := map[string]bool{}
+	for _, l := range g.Links {
+		linked[l.From] = true
+	}
+	for _, n := range g.Nodes {
+		if n.Type == workflow.PROwnerDecision && linked[n.ID] {
+			return n.ID
+		}
+	}
+	return ""
+}
+
+// startOwnerDecisionWorkflow launches a live PR re-review workflow run from a linked Owner
+// Decision canvas block, passing the recorded direction alongside an explicit scope guardrail
+// stating that owner direction is NOT blanket approval to merge without verifying code quality.
+func (s *Server) startOwnerDecisionWorkflow(ctx context.Context, ws *store.Workspace, eventNode string, number int, trig ownerDecisionTrigger, by *store.User) (int64, error) {
+	_, g, err := s.loadWorkflow(ws, workflow.PR)
+	if err != nil {
+		return 0, err
+	}
+	var ev *workflow.Node
+	for i := range g.Nodes {
+		if g.Nodes[i].ID == eventNode && g.Nodes[i].Type == workflow.PROwnerDecision {
+			ev = &g.Nodes[i]
+			break
+		}
+	}
+	if ev == nil {
+		return 0, errors.New("no linked Owner Decision block found on the Pull Request workflow canvas")
+	}
+	it, err := s.loadItem(ctx, ws, workflow.PR, number)
+	if err != nil {
+		return 0, err
+	}
+	s.refreshIndexedItem(ctx, ws, it)
+	rs := &runState{ws: ws, g: g, it: it, builtIn: it.values(ws), tags: map[string]string{}, by: by}
+	rs.builtIn["repo:opt_out"] = s.optOut(ws)
+	rs.builtIn["decision:actor"] = trig.Actor
+	rs.builtIn["decision:path"] = trig.Path
+	rs.builtIn["decision:text"] = trig.Text
+	rs.builtIn["decision:contention"] = trig.Contention
+	rs.builtIn["run:requested_by"] = trig.Actor
+	rs.builtIn["run:question"] = trig.Question
+	if c, cerr := s.st.CaseByNumber(ws.ID, number); cerr == nil {
+		if rs.tags, err = s.st.CaseValues(c.UUID); err != nil {
+			return 0, err
+		}
+		restoreRunPatch(rs)
+	}
+	if c, cerr := s.st.Charter(ws.ID, 0); cerr == nil {
+		rs.builtIn["charter"] = c.Body
+	}
+	rs.builtIn["machines"] = s.machinesSummary(ws)
+	graphBytes, _ := json.Marshal(g)
+	ids := make([]string, 0, len(g.Nodes))
+	for _, n := range g.Nodes {
+		ids = append(ids, n.ID)
+	}
+	trigBytes, _ := json.Marshal(trig)
+	headSHA := ""
+	if it.pr != nil {
+		headSHA = it.pr.HeadSHA
+	}
+	summary := strings.TrimSpace(trig.Path)
+	if summary == "" {
+		summary = strings.Join(strings.Fields(trig.Text), " ")
+	}
+	if len(summary) > 120 {
+		summary = summary[:117] + "…"
+	}
+	r := store.WorkflowRun{
+		WorkspaceID: ws.ID,
+		Kind:        workflow.PR,
+		EventNode:   eventNode,
+		Item:        number,
+		HeadSHA:     headSHA,
+		TriggerData: string(trigBytes),
+		Graph:       string(graphBytes),
+		Note:        fmt.Sprintf("Re-review after owner decision by %s: %s", trig.Actor, summary),
 	}
 	id, queued, err := s.admit(r, ids, by)
 	if err != nil {

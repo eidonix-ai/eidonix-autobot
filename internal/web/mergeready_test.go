@@ -2146,7 +2146,13 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 	defer mockLLM.Close()
 
 	e := newEnv(t)
-	e.ui.gh = &recordingMergeGH{}
+	gh := &recordingMergeGH{
+		conflicts: []github.OpenPRConflict{{
+			Number: 829, Title: "feat(export): defer graph executables, pack sparse initializers",
+			Author: "jcartu", HeadSHA: "166b5b08225c9ceb39354a9938bdb7189130ebc0", BaseRef: "main", Mergeable: "MERGEABLE",
+		}},
+	}
+	e.ui.gh = gh
 	derek := e.user("derek", true)
 	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
 	if err != nil {
@@ -2167,9 +2173,20 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 	if err := e.st.LendProvider(p, []int64{ws.ID}, derek); err != nil {
 		t.Fatal(err)
 	}
+	ceBody, _ := json.Marshal(workflow.CaseEntrySettings{
+		Entry:    "Actor={decision:actor} | Path={decision:path}\n{run:question}",
+		Finalize: true,
+	})
 	g := workflow.Graph{
 		Defaults: workflow.ModelDefaults{
 			Agent: workflow.ModelRef{Provider: p.ID, Model: "deepseek-4.1-flash-1017"},
+		},
+		Nodes: []workflow.Node{
+			{ID: "od1", Type: workflow.PROwnerDecision, Name: "Owner Decision"},
+			{ID: "ceod1", Type: workflow.CaseEntry, Name: "Record Re-review Trigger", Settings: ceBody},
+		},
+		Links: []workflow.Link{
+			{From: "od1", Out: "out", To: "ceod1", In: "in"},
 		},
 	}
 	rawG, _ := json.Marshal(g)
@@ -2330,9 +2347,18 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 	}
 	decJSON, _ := io.ReadAll(respDec.Body)
 	respDec.Body.Close()
-	if respDec.StatusCode != http.StatusOK || !strings.Contains(string(decJSON), `"ok":true`) {
-		t.Fatalf("JSON one-click Path A POST failed: code=%d body=%q", respDec.StatusCode, string(decJSON))
+	if respDec.StatusCode != http.StatusOK || !strings.Contains(string(decJSON), `"ok":true`) || !strings.Contains(string(decJSON), `"run_id":`) {
+		t.Fatalf("JSON one-click Path A POST failed or did not trigger re-review: code=%d body=%q", respDec.StatusCode, string(decJSON))
 	}
+	waitFor(t, "owner decision re-review workflow done", func() bool {
+		runs, _ := e.st.WorkflowRuns(ws.ID, 10)
+		for _, r := range runs {
+			if r.EventNode == "od1" && r.Item == 829 {
+				return r.Status == "done"
+			}
+		}
+		return false
+	})
 	gotCase829, _ := e.st.CaseByNumber(ws.ID, 829)
 	for _, want := range []string{
 		"Owner Decision by derek",
@@ -2340,13 +2366,16 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 		"Decision Context Presented:",
 		"Whether to stop compiling CUDA graphs during export",
 		"Cuts export memory and shrinks sparse weight artifacts.",
+		"Agreeing to a direction is **not** approval to merge as submitted",
+		"Actor=derek | Path=Path A — Approve both changes as the new default",
+		"NOT blanket approval to merge as submitted",
 	} {
 		if !strings.Contains(gotCase829.Contents, want) {
-			t.Fatalf("one-click Path A case entry missing %q:\n%s", want, gotCase829.Contents)
+			t.Fatalf("one-click Path A case entry / re-review missing %q:\n%s", want, gotCase829.Contents)
 		}
 	}
 
-	// 5b. Verify Dismissing an owner decision ALSO logs the actor in the Case File for full traceability.
+	// 5b. Verify Dismissing an owner decision logs the actor in Case File AND does NOT trigger a re-review!
 	reqDis, _ := http.NewRequest("POST", e.srv.URL+"/w/o/r/merge-ready/252/decision", strings.NewReader(url.Values{
 		"csrf":   {c.csrf()},
 		"sha":    {"2522522522522522522522522522522522522522"},
@@ -2365,6 +2394,13 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 	gotCase252, _ := e.st.CaseByNumber(ws.ID, 252)
 	if !strings.Contains(gotCase252.Contents, "Owner Adjudication Dismissed by derek") {
 		t.Fatalf("expected dismissal actor logged in Case File, got:\n%s", gotCase252.Contents)
+	}
+	if runs252, _ := e.st.WorkflowRuns(ws.ID, 20); len(runs252) > 0 {
+		for _, r := range runs252 {
+			if r.EventNode == "od1" && r.Item == 252 {
+				t.Fatalf("Decline / Dismiss must NOT trigger an Owner Decision re-review run (got run #%d)", r.ID)
+			}
+		}
 	}
 
 	// 5c. Verify AcceptPRQueueTest clears a recommended test immediately without lifting a prior failure.

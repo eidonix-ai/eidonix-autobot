@@ -497,11 +497,13 @@ func TestMCPCanvasFirstBlocksAndTrialGuard(t *testing.T) {
 			{"op": "add_node", "node_id": "cond1", "type": "condition", "name": "Has Review",
 				"settings": map[string]any{"match": "all", "tag_rules": []map[string]any{{"tag": "run:trigger", "op": "equals", "value": "activity"}}}},
 			{"op": "add_node", "node_id": "fu1", "type": "pr_followup", "name": "PR Follow-up"},
+			{"op": "add_node", "node_id": "od1", "type": "pr_owner_decision", "name": "Owner Decision"},
 			{"op": "add_node", "node_id": "mqfu1", "type": "merge_queue", "name": "Merge Queue (Follow-up)",
 				"settings": map[string]any{"review_report": "", "follow_up": "{run:question}: {input.report}", "trial": true}},
 			{"op": "add_link", "from": "cf1", "out": "out", "to": "dc1", "in": "in"},
 			{"op": "add_link", "from": "dc1", "out": "out", "to": "cl1", "in": "in"},
 			{"op": "add_link", "from": "fu1", "out": "out", "to": "mqfu1", "in": "in"},
+			{"op": "add_link", "from": "od1", "out": "out", "to": "cond1", "in": "in"},
 		},
 	})
 	if isErr {

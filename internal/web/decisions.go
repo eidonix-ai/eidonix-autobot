@@ -984,8 +984,42 @@ func (s *Server) recordMergeReadyOwnerDecision(w http.ResponseWriter, r *http.Re
 		}
 	}
 	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("recorded owner decision on pull request #%d", num))
+	var reReviewRunID int64
+	if evID := s.findOwnerDecisionEventNode(ws); evID != "" {
+		chosenLabel := ""
+		if chosenPath != nil {
+			chosenLabel = chosenPath.Label
+		}
+		contention := ""
+		if cachedBrief != nil {
+			contention = strings.TrimSpace(cachedBrief.Contention)
+		}
+		guidance := fmt.Sprintf(
+			"Owner decision recorded by %s. Re-review this PR taking this policy/design direction into account.\n"+
+				"IMPORTANT: Agreeing to a direction is NOT blanket approval to merge as submitted. "+
+				"Independently verify code correctness, safety, tests, benchmarks, and any other remaining blockers along this path, and request changes if technical fixes are still needed.\n\n%s",
+			actorLabel, entry,
+		)
+		trig := ownerDecisionTrigger{
+			Actor:      actorLabel,
+			Path:       chosenLabel,
+			Text:       entry,
+			Contention: contention,
+			Question:   guidance,
+		}
+		if runID, rerr := s.startOwnerDecisionWorkflow(r.Context(), ws, evID, num, trig, me(r)); rerr != nil {
+			log.Printf("owner decision re-review (%s #%d): %v", ws.Name, num, rerr)
+		} else if runID > 0 {
+			reReviewRunID = runID
+			notice += fmt.Sprintf(" Re-review started (run #%d).", runID)
+		}
+	}
 	if wantJSON {
-		writeDecisionJSON(w, http.StatusOK, map[string]any{"ok": true, "message": notice})
+		resp := map[string]any{"ok": true, "message": notice}
+		if reReviewRunID > 0 {
+			resp["run_id"] = reReviewRunID
+		}
+		writeDecisionJSON(w, http.StatusOK, resp)
 		return
 	}
 	http.Redirect(w, r, appendQueryParam(back, "notice", notice), http.StatusSeeOther)
@@ -1062,6 +1096,8 @@ func formatGroundedOwnerDecision(who, when, shortSHA string, cb *cachedOwnerBrie
 			}
 		}
 	}
+
+	b.WriteString("\n> **Review scope:** This owner decision settles only the policy/design direction above. Agreeing to a direction is **not** approval to merge as submitted — independently evaluate code correctness, safety, tests, benchmarks, and any other remaining blockers, and require fixes where needed.\n")
 
 	// Build a self-contained single-sentence Charter bullet.
 	var parts []string

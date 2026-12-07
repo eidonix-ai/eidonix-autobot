@@ -44,10 +44,11 @@ const mcpEngineeringGuide = `# Autobot Workflow Engineering Playbook
 - Workflow-level defaults ("defaults.agent", "defaults.super", "defaults.decision") are inherited by blocks whose own model is unset. Agent blocks can also set model_tier="super" to inherit the Super Agent default.
 
 ## Key Node Types & Semantics
-- **Event nodes** (pr_ready, pr_activity, pr_backlog, pr_draft, pr_conflict, pr_super_review, pr_followup, issue_opened, issue_backlog, test_requested, test_recommended, discord_mention, lfa_kickoff): entry points.
+- **Event nodes** (pr_ready, pr_activity, pr_backlog, pr_draft, pr_conflict, pr_super_review, pr_followup, pr_owner_decision, issue_opened, issue_backlog, test_requested, test_recommended, discord_mention, lfa_kickoff): entry points.
   - **PR Backlog / Issue Backlog**: configurable backlog_order ("newest", "oldest", "priority"), idle_slots, include_drafts, backlog_skip_labels, and backlog_priority_labels.
   - **PR Conflict**: 2-minute GraphQL conflict scanner with conflict_after_hours, optional conflict_after_minutes (for sub-hour delays like 5m Discord pings), optional conflict_after_tag (e.g. rebase_nudge), conflict_max_per_sweep, and include_drafts.
   - **PR Follow-up** (pr_followup): on-demand entry point triggered by "Ask Frontier Follow-up" on /merge-ready, exposing {run:question} and {run:requested_by} to downstream Agent + Merge Queue (follow_up) blocks.
+  - **Owner Decision** (pr_owner_decision): automatic entry point fired when a repository owner records an adjudication on /merge-ready?show=decisions (never on Decline/Dismiss). Wire into the PR review chain to re-review with the recorded owner direction in {case} while still independently verifying code quality and remaining fixes. Exposes {decision:actor}, {decision:path}, {decision:text}, {decision:contention}, {run:question}, and {run:requested_by}.
   - **Testing canvas** (kind="testing") — **Test Requested** (test_requested) fires on demand when a maintainer clicks "Send to Testing" on /merge-ready; **Test Recommended** (test_recommended) optionally fires automatically whenever a PR's Merge Queue block publishes a non-empty test_recommendation. Both expose {test:recommendation}, {run:question}, {run:requested_by}, {machines}, {case}, and {pr:*}.
 - **Agent**: LLM with tools (or no_tools=true for pure formatting/synthesis). Produces outputs under its slug tag {tag}:
   - {tag} (combined), {tag.summary}, {tag.report}, {tag.scratchpad}, {tag.model} (the actual model that ran).

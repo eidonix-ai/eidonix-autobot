@@ -217,7 +217,7 @@ func (s *Server) pollWorkspace(ctx context.Context, ws *store.Workspace, wfs []s
 		pw.graphs[w.Kind] = g
 		for _, n := range g.Nodes {
 			t, _ := workflow.TypeOf(n.Type)
-			if !t.Event || workflow.IsBacklogEvent(n.Type) || n.Type == workflow.PRConflict || n.Type == workflow.PRFollowUp {
+			if !t.Event || workflow.IsBacklogEvent(n.Type) || n.Type == workflow.PRConflict || n.Type == workflow.PRFollowUp || n.Type == workflow.PROwnerDecision {
 				continue
 			}
 			pw.nodes[w.Kind] = append(pw.nodes[w.Kind], n)

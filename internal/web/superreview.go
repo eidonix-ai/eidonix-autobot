@@ -62,6 +62,8 @@ func runTriggerTag(g workflow.Graph, run *store.WorkflowRun) string {
 				return "conflict"
 			case workflow.PRFollowUp:
 				return "followup"
+			case workflow.PROwnerDecision:
+				return "owner_decision"
 			case workflow.PRSuperReview:
 				return "super_review"
 			default:

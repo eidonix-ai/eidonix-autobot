@@ -44,6 +44,10 @@ const PRConflict = "pr_conflict"
 // via "Ask Frontier Follow-up" on the Merge Ready dashboard.
 const PRFollowUp = "pr_followup"
 
+// PROwnerDecision is the automatic PR canvas event node triggered when a repository owner records
+// an adjudication on the Merge Ready -> Pending Decisions dashboard (not on Dismiss).
+const PROwnerDecision = "pr_owner_decision"
+
 // TestRequested and TestRecommended are the entry-point event blocks on the dedicated Testing
 // workflow canvas. TestRequested fires on demand when a maintainer clicks "Send to Testing" on
 // /merge-ready; TestRecommended fires automatically (when placed and linked on a live Testing
@@ -140,6 +144,7 @@ var Types = []NodeType{
 	{Type: PRConflict, Kind: PR, Label: "PR Conflict", Event: true},
 	{Type: PRSuperReview, Kind: PR, Label: "PR Super Review", Event: true},
 	{Type: PRFollowUp, Kind: PR, Label: "PR Follow-up", Event: true},
+	{Type: PROwnerDecision, Kind: PR, Label: "Owner Decision", Event: true},
 	{Type: "issue_opened", Kind: Issue, Label: "Issue Opened", Event: true},
 	{Type: IssueBacklog, Kind: Issue, Label: "Issue Backlog", Event: true},
 	{Type: TestRequested, Kind: Testing, Label: "Test Requested", Event: true},
@@ -546,7 +551,7 @@ func DefaultEvent(typ string) EventSettings {
 		}
 		return s
 	}
-	if typ == PRFollowUp || typ == TestRequested || typ == TestRecommended {
+	if typ == PRFollowUp || typ == PROwnerDecision || typ == TestRequested || typ == TestRecommended {
 		return EventSettings{}
 	}
 	if typ == PRConflict {
@@ -600,7 +605,7 @@ func (s EventSettings) Check(typ string) error {
 		}
 		return nil
 	}
-	if typ == PRFollowUp || typ == TestRequested || typ == TestRecommended {
+	if typ == PRFollowUp || typ == PROwnerDecision || typ == TestRequested || typ == TestRecommended {
 		return nil
 	}
 	if kind == Discord {
@@ -795,6 +800,9 @@ func (s EventSettings) SummaryFor(typ string) string {
 	if typ == PRFollowUp {
 		return "On-demand question from Merge Ready"
 	}
+	if typ == PROwnerDecision {
+		return "Automatic · when an owner decision is recorded"
+	}
 	if typ == PRConflict {
 		h := s.ConflictAfterHours
 		m := s.ConflictAfterMinutes
@@ -938,7 +946,7 @@ func EventFromForm(typ string, get func(string) string, all func(string) []strin
 		}
 		return s
 	}
-	if typ == PRFollowUp || typ == TestRequested || typ == TestRecommended {
+	if typ == PRFollowUp || typ == PROwnerDecision || typ == TestRequested || typ == TestRecommended {
 		return EventSettings{}
 	}
 	if typ == PRConflict {
