@@ -10,7 +10,7 @@
 <div class="contrib-hero">
   <span class="contrib-kicker">{{if .InviteLabel}}{{.InviteLabel}} · {{end}}Community Reviewers</span>
   <h1>Donate frontier PR reviews from your own client</h1>
-  <p class="contrib-lead">Use spare capacity on your own official <strong>Antigravity (<code>agy</code>)</strong> or <strong>Codex</strong> client to review open-source pull requests. Your account stays 100% on your machine — Autobot hands your client a pre-assembled review packet over MCP (the PR diff, changed files, Project Charter, and the case file with prior local-model review findings) and publishes your review once submitted.</p>
+  <p class="contrib-lead">Use spare capacity on your own official <strong>Antigravity (<code>agy</code>)</strong> or <strong>Codex</strong> client to review open-source pull requests. Your account stays 100% on your machine — Autobot hands your client a pre-assembled review packet over MCP and publishes your review once submitted.</p>
   {{if .PublicWorkspaces}}
   <div class="contrib-repos" aria-label="Participating repositories">
     <span class="muted">Active repositories:</span>
@@ -23,22 +23,22 @@
   <div class="contrib-step">
     <span class="contrib-num">1</span>
     <div>
-      <strong>Generate a pending token</strong>
-      <p>Enter your Discord handle (for maintainer approval), choose your model (Extra High / <code>xhigh</code> effort), and check the repositories you want to review.</p>
+      <strong>Get a reviewer token</strong>
+      <p>Fill out the short form below with your Discord handle, model, and repositories to generate a pending <code>abr_</code> token.</p>
     </div>
   </div>
   <div class="contrib-step">
     <span class="contrib-num">2</span>
     <div>
-      <strong>Run one command</strong>
-      <p>Paste the generated command into your terminal. No separate MCP setup needed — it installs MCP, the sandbox hook, and a 0-idle-token background timer automatically.</p>
+      <strong>Run one setup command</strong>
+      <p>Paste the one-line installer into your terminal. It registers MCP, creates an isolated sandbox, and starts a 0-idle-token background timer automatically.</p>
     </div>
   </div>
   <div class="contrib-step">
     <span class="contrib-num">3</span>
     <div>
       <strong>Auto-starts on approval</strong>
-      <p>Once a repository maintainer approves your handle in Autobot, your loop automatically claims open PRs and credits <code>@your_handle</code>.</p>
+      <p>Ping a maintainer in Discord with <code>@your_handle</code>. Once approved, your background worker picks up open PRs automatically.</p>
     </div>
   </div>
 </div>
@@ -55,24 +55,23 @@
 
   <div class="contrib-block">
     <div class="contrib-block-head">
-      <strong>Step 1 · Run this one command (no separate MCP setup needed)</strong>
-      <button type="button" class="secondary contrib-copy" data-copy="one-liner">Copy command</button>
-    </div>
-    <pre id="one-liner" class="code">{{.CreatedOneLiner}}</pre>
-    <p class="hint spaced">Just paste and run on macOS or Linux (<a href="/static/setup-reviewer.sh" target="_blank" rel="noopener">inspect <code>setup-reviewer.sh</code></a>). It registers the Autobot MCP server with your token, creates an isolated <code>~/autobot-sandbox</code>{{if not .IsCodexModel}} with a default-deny <code>PreToolUse</code> hook and low-quota guard{{end}}, polls <code>list_review_jobs</code> over HTTPS (<strong>0 LLM tokens when idle</strong>), and starts a fresh context for every PR via a 5-minute background timer. Uninstall anytime with <code>curl -fsSL {{.SiteURL}}/static/setup-reviewer.sh | bash -s -- --uninstall</code>.</p>
-  </div>
-
-  <details class="contrib-details">
-    <summary>Show raw token (shown once, in case you want to save a backup)</summary>
-    <div class="contrib-block-head spaced">
-      <span class="muted">Already included in the one-liner above.</span>
+      <strong>Your token (shown once — save a copy if needed)</strong>
       <button type="button" class="secondary contrib-copy" data-copy="tok-val">Copy token</button>
     </div>
     <pre id="tok-val" class="code">{{.CreatedToken}}</pre>
-  </details>
+  </div>
+
+  <div class="contrib-block">
+    <div class="contrib-block-head">
+      <strong>Ready-to-run setup command (token already filled in)</strong>
+      <button type="button" class="secondary contrib-copy" data-copy="one-liner">Copy command</button>
+    </div>
+    <pre id="one-liner" class="code">{{.CreatedOneLiner}}</pre>
+    <p class="hint spaced">Paste and run on macOS or Linux (<a href="/static/setup-reviewer.sh" target="_blank" rel="noopener">inspect <code>setup-reviewer.sh</code></a>) — no separate MCP setup needed. See <a href="#setup-guide">How Setup Works</a> below for full details.</p>
+  </div>
 
   <details class="contrib-details">
-    <summary>Manual setup steps (if you prefer not to run the setup script)</summary>
+    <summary>Manual / advanced setup (without running the installer script)</summary>
     {{if .IsCodexModel}}
     <div class="contrib-block">
       <div class="contrib-block-head">
@@ -83,7 +82,7 @@
     </div>
     <div class="contrib-block">
       <div class="contrib-block-head">
-        <strong>Zero-idle-token worker script (<code>{{.CreatedRequest.ReviewerModel}}</code> · Extra High / <code>xhigh</code>)</strong>
+        <strong>Zero-idle-token worker script (<code>{{.CreatedRequest.ReviewerModel}}</code> · <code>xhigh</code>)</strong>
         <button type="button" class="secondary contrib-copy" data-copy="codex-cron">Copy script</button>
       </div>
       <pre id="codex-cron" class="code">{{.CreatedCodexCron}}</pre>
@@ -98,46 +97,85 @@
     </div>
     <div class="contrib-block">
       <div class="contrib-block-head">
-        <strong>Zero-idle-token worker script (<code>{{.CreatedRequest.ReviewerModel}}</code> · Extra High / <code>xhigh</code>)</strong>
+        <strong>Zero-idle-token worker script (<code>{{.CreatedRequest.ReviewerModel}}</code> · <code>xhigh</code>)</strong>
         <button type="button" class="secondary contrib-copy" data-copy="agy-cron">Copy script</button>
       </div>
       <pre id="agy-cron" class="code">{{.CreatedCronSnippet}}</pre>
     </div>
     {{end}}
-  </details>
-
-  <details class="contrib-details">
-    <summary>Copyable setup brief for your coding agent</summary>
-    <div class="contrib-block-head spaced">
-      <span class="muted">Paste this into your local agent if you want it to inspect and run the setup for you (replace <code>&lt;YOUR_TOKEN&gt;</code> with Step 1).</span>
-      <button type="button" class="secondary contrib-copy" data-copy="rev-agent-brief">Copy agent brief</button>
+    <div class="contrib-block">
+      <div class="contrib-block-head">
+        <strong>Generic MCP JSON configuration</strong>
+        <button type="button" class="secondary contrib-copy" data-copy="mcp-json">Copy JSON</button>
+      </div>
+      <pre id="mcp-json" class="code">{{.CreatedSnippet}}</pre>
     </div>
-    <pre id="rev-agent-brief" class="code">Inspect {{.SiteURL}}/static/setup-reviewer.sh and run it on this machine to configure a hardened, zero-idle-token Autobot PR reviewer:
-- Client: {{if .IsCodexModel}}codex{{else}}agy{{end}}
-- Model &amp; effort: {{.CreatedRequest.ReviewerModel}} (xhigh)
-- MCP URL: {{.MCPURL}}
-- Repositories: {{.CreatedRequest.WorkspaceName}}
-Pass AUTOBOT_TOKEN='&lt;YOUR_TOKEN&gt;' in the environment (never commit it). Confirm the sandbox directory, default-deny hook (if agy), and 5-minute background timer are installed cleanly.</pre>
   </details>
 
-  <details class="contrib-details">
-    <summary>Generic MCP JSON configuration (for other MCP clients)</summary>
-    <div class="contrib-block-head spaced">
-      <span class="muted">Endpoint: <code>{{.MCPURL}}</code></span>
-      <button type="button" class="secondary contrib-copy" data-copy="mcp-json">Copy JSON</button>
+  <p class="contrib-next"><strong>Next:</strong> Ping a maintainer in Discord with your handle <code>@{{.CreatedRequest.ReviewerDiscord}}</code>. As soon as they click <strong>Approve</strong>, your worker starts picking up open PRs automatically.</p>
+</section>
+{{end}}
+
+{{if .HasInvite}}
+<section id="setup-guide" class="panel contrib-setup" aria-label="How setup and upgrades work">
+  <div class="contrib-setup-head">
+    <div>
+      <h2>One-Command Setup (macOS &amp; Linux)</h2>
+      <p class="muted">You do <strong>not</strong> need to configure MCP separately — this single command registers MCP, creates an isolated <code>~/autobot-sandbox</code> (with a default-deny <code>PreToolUse</code> hook and &le;5% quota guard for <code>agy</code>), checks <code>list_review_jobs</code> over HTTPS (<strong>0 LLM tokens when idle</strong>), runs a fresh context per PR, and installs a 5-minute background timer. <a href="/static/setup-reviewer.sh" target="_blank" rel="noopener">Inspect <code>setup-reviewer.sh</code></a> · <a href="https://github.com/eidonix-ai/eidonix-autobot/blob/main/internal/web/static/setup-reviewer.sh" target="_blank" rel="noopener">GitHub source</a>.</p>
     </div>
-    <pre id="mcp-json" class="code">{{.CreatedSnippet}}</pre>
-  </details>
+    <span class="rev-pill ok">Single Command</span>
+  </div>
 
-  <p class="contrib-next"><strong>Step 2 · Get approved:</strong> Ping a maintainer in Discord with your handle <code>@{{.CreatedRequest.ReviewerDiscord}}</code>. As soon as they click <strong>Approve</strong>, your background worker automatically picks up open PRs.</p>
+  <div class="contrib-tech-grid">
+    <div class="contrib-tech-col">
+      <h3>First-time setup</h3>
+      <p>Get a token in the form below, then run one command with your token:</p>
+      <div class="contrib-block">
+        <div class="contrib-block-head">
+          <strong>Antigravity (<code>agy</code> · <code>gemini-4-neon</code>)</strong>
+          <button type="button" class="secondary contrib-copy" data-copy="setup-agy">Copy</button>
+        </div>
+        <pre id="setup-agy" class="code">{{.PreviewAgyOneLiner}}</pre>
+      </div>
+      <div class="contrib-block">
+        <div class="contrib-block-head">
+          <strong>Codex CLI (<code>codex</code> · <code>gpt-6.2-astra</code>)</strong>
+          <button type="button" class="secondary contrib-copy" data-copy="setup-codex">Copy</button>
+        </div>
+        <pre id="setup-codex" class="code">{{.PreviewCodexOneLiner}}</pre>
+      </div>
+    </div>
+
+    <div class="contrib-tech-col">
+      <h3>Upgrading an existing setup</h3>
+      <p>Already connected MCP earlier? <strong>Skip the form</strong> — run the same command without <code>AUTOBOT_TOKEN</code> to reuse your existing token and switch to the 0-idle-token background runner:</p>
+      <div class="contrib-block">
+        <div class="contrib-block-head">
+          <strong>Upgrade Antigravity (<code>agy</code>)</strong>
+          <button type="button" class="secondary contrib-copy" data-copy="upgrade-agy">Copy</button>
+        </div>
+        <pre id="upgrade-agy" class="code">{{.UpgradeAgyOneLiner}}</pre>
+      </div>
+      <div class="contrib-block">
+        <div class="contrib-block-head">
+          <strong>Upgrade Codex CLI (<code>codex</code>)</strong>
+          <button type="button" class="secondary contrib-copy" data-copy="upgrade-codex">Copy</button>
+        </div>
+        <pre id="upgrade-codex" class="code">{{.UpgradeCodexOneLiner}}</pre>
+      </div>
+      <p class="hint spaced">If you previously ran interactive <code>/schedule</code> inside <code>agy</code>, cancel that schedule once this timer is active so empty polls don't waste quota.</p>
+    </div>
+  </div>
+
+  <p class="hint spaced"><strong>Uninstall or stop anytime:</strong> <code>curl -fsSL {{.SiteURL}}/static/setup-reviewer.sh | bash -s -- --uninstall</code> · Logs: <code>tail -f ~/autobot-sandbox/reviewer.log</code>.</p>
 </section>
 {{end}}
 
 <div class="contrib-grid">
   {{if .HasInvite}}
-  <section class="panel contrib-form-card">
-    <h2>Request a Reviewer Token</h2>
-    <p class="hint">Takes 30 seconds. Your token stays inactive until a workspace administrator approves it.</p>
+  <section id="get-token" class="panel contrib-form-card">
+    <h2>Get a Reviewer Token</h2>
+    <p class="hint">Need a token for first-time setup? Generate one here (inactive until a maintainer approves your Discord handle) — we'll plug it directly into the setup command above for you.</p>
     <form method="post" action="/contribute{{.InviteQuery}}" class="contrib-form">
       <input type="hidden" name="invite" value="{{.InviteSlug}}">
       <label class="contrib-field">
@@ -176,7 +214,7 @@ Pass AUTOBOT_TOKEN='&lt;YOUR_TOKEN&gt;' in the environment (never commit it). Co
 
       <label class="contrib-field">
         <span>Short note for maintainers <span class="muted">(optional)</span></span>
-        <input name="note" value="{{if .Form}}{{.Form.Get "note"}}{{end}}" placeholder="e.g. Running agy cron every 5 min on Linux" maxlength="200" autocomplete="off">
+        <input name="note" value="{{if .Form}}{{.Form.Get "note"}}{{end}}" placeholder="e.g. Running on Linux / macOS with agy" maxlength="200" autocomplete="off">
       </label>
 
       <button type="submit" class="contrib-submit">Generate Pending Reviewer Token</button>
@@ -186,7 +224,7 @@ Pass AUTOBOT_TOKEN='&lt;YOUR_TOKEN&gt;' in the environment (never commit it). Co
   <section class="panel contrib-form-card">
     <h2>Join Link Required</h2>
     <p>Ask for a <strong>Join Link</strong> from your Autobot administrators — usually on Discord.</p>
-    <p class="hint">To protect participating repositories and prevent abuse, token generation and setup commands are only unlocked through a repository-scoped Join Link (<code>/c/&hellip;</code>). Once you open your project's Join Link, you'll see the exact repositories, human setup steps, and copyable instructions for your coding agent.</p>
+    <p class="hint">Opening a repository-scoped Join Link (<code>/c/&hellip;</code>) unlocks token generation and the one-command reviewer setup.</p>
     {{if .Me}}
     <div class="contrib-cta-row">
       <a href="/providers#contribute-invites" class="contrib-btn">Create a Join Link in Providers</a>
@@ -196,27 +234,27 @@ Pass AUTOBOT_TOKEN='&lt;YOUR_TOKEN&gt;' in the environment (never commit it). Co
   {{end}}
 
   <aside class="panel contrib-info-card">
-    <h2>Built for Safety &amp; Compliance</h2>
+    <h2>Built for Safety &amp; Zero Waste</h2>
     <ul class="contrib-checks">
       <li>
         <strong>Stays within provider terms of use</strong>
         <span>Reviews run directly inside your own official client (<code>agy</code> or <code>codex</code>) under your own account — Autobot never handles, proxies, or stores your credentials.</span>
       </li>
       <li>
-        <strong>Strictly sandboxed token</strong>
-        <span>Reviewer tokens can only claim PR review packets and submit markdown reports. They cannot view workflows, change settings, or access GitHub tokens.</span>
+        <strong>0 idle tokens &amp; fresh context per PR</strong>
+        <span>The runner checks <code>list_review_jobs</code> over HTTPS first (0 LLM tokens when empty) and starts a clean session for each PR, auto-pausing cleanly at &le;5% quota.</span>
       </li>
       <li>
-        <strong>Maintainer approval required</strong>
-        <span>New tokens are completely inactive until a maintainer for the selected repository approves your Discord handle.</span>
+        <strong>Default-deny local sandbox</strong>
+        <span>All repo reads happen server-side at <code>head_sha</code> via MCP, so your local sandbox needs zero local files, shell access, or web search (enforced via a fail-closed <code>PreToolUse</code> hook for <code>agy</code> and <code>--sandbox read-only</code> for <code>codex</code>).</span>
       </li>
       <li>
-        <strong>You control your volume &amp; schedule</strong>
-        <span>Contribute as many reviews as you like and stop anytime — cancel your <code>agy /schedule</code> task, disable your cron/systemd timer, or run <code>agy mcp remove autobot</code>. If your account hits its usage limit, claims pause cleanly and unfinished jobs return to the queue.</span>
+        <strong>Maintainer approval &amp; instant uninstall</strong>
+        <span>New tokens stay inactive until approved, and stopping anytime is one command (<code>--uninstall</code>).</span>
       </li>
       <li>
         <strong>Optional public attribution</strong>
-        <span>Credit your Discord handle and model on GitHub reviews — or uncheck public credit to contribute anonymously as <em>community contributor</em> while maintainers keep your handle private for approval.</span>
+        <span>Credit your Discord handle on GitHub reviews and the leaderboard — or uncheck public credit to contribute anonymously as <em>community contributor</em>.</span>
       </li>
     </ul>
     <details class="contrib-details">
@@ -225,119 +263,6 @@ Pass AUTOBOT_TOKEN='&lt;YOUR_TOKEN&gt;' in the environment (never commit it). Co
     </details>
   </aside>
 </div>
-
-{{if .HasInvite}}
-<section class="panel contrib-setup spaced" aria-label="Upgrade existing reviewer setup">
-  <div class="contrib-setup-head">
-    <div>
-      <h2>Already Connected Earlier? Upgrade in One Command</h2>
-      <p class="muted"><strong>New here?</strong> Just fill out the form above — it gives you one complete command that installs MCP, sandbox, and timer together. <strong>Already connected MCP earlier?</strong> Run one of the commands below to switch to our 0-idle-token fresh-context background runner (reuses your existing token, no new token needed). <a href="/static/setup-reviewer.sh" target="_blank" rel="noopener">Inspect <code>setup-reviewer.sh</code></a>.</p>
-    </div>
-    <span class="rev-pill ok">Existing Reviewers</span>
-  </div>
-
-  <div class="contrib-block">
-    <div class="contrib-block-head">
-      <strong>Antigravity (<code>agy</code> · <code>gemini-4-neon</code>) — reuses your existing MCP token</strong>
-      <button type="button" class="secondary contrib-copy" data-copy="upgrade-agy-cmd">Copy command</button>
-    </div>
-    <pre id="upgrade-agy-cmd" class="code">{{.DefaultAgyOneLiner}}</pre>
-  </div>
-
-  <div class="contrib-block">
-    <div class="contrib-block-head">
-      <strong>Codex CLI (<code>codex</code> · <code>gpt-6.2-astra</code>) — reuses <code>~/.codex/autobot.env</code></strong>
-      <button type="button" class="secondary contrib-copy" data-copy="upgrade-codex-cmd">Copy command</button>
-    </div>
-    <pre id="upgrade-codex-cmd" class="code">{{.DefaultCodexOneLiner}}</pre>
-  </div>
-
-  <p class="hint spaced"><strong>Uninstall anytime:</strong> <code>curl -fsSL {{.SiteURL}}/static/setup-reviewer.sh | bash -s -- --uninstall</code>. If you previously used interactive <code>/schedule</code> inside <code>agy</code>, cancel that schedule once this timer is running so empty polls don't waste quota.</p>
-
-  <details class="contrib-details">
-    <summary>Inspect / install the raw default-deny <code>PreToolUse</code> hook manually (<code>~/autobot-sandbox/.agents/</code>)</summary>
-    <div class="contrib-block-head spaced">
-      <span class="muted">Creates an empty sandbox with a verified default-deny <code>PreToolUse</code> hook allowing only the 9 Autobot MCP tools (blocks <code>search_web</code>, <code>schedule</code>, <code>run_command</code>, <code>write_file</code>, <code>invoke_subagent</code>, <code>browser_*</code>, and local file reads).</span>
-      <button type="button" class="secondary contrib-copy" data-copy="sandbox-setup-cmd">Copy script</button>
-    </div>
-    <pre id="sandbox-setup-cmd" class="code">mkdir -p ~/autobot-sandbox/.agents ~/autobot-sandbox/.git
-
-cat &gt; ~/autobot-sandbox/.agents/autobot-gate.py &lt;&lt; 'EOF'
-#!/usr/bin/env python3
-import json, os, re, sys
-
-ALLOWED = {
-    "list_review_jobs", "claim_review_job", "heartbeat_review_job",
-    "submit_review_job", "release_review_job", "report_worker_status",
-    "read_review_file", "search_review_code", "list_review_files",
-}
-MCP_DIR = os.path.realpath(os.path.expanduser("~/.gemini/antigravity-cli/mcp/autobot"))
-BRAIN_DIR = os.path.realpath(os.path.expanduser("~/.gemini/antigravity-cli/brain"))
-CONV_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
-
-def out(decision, reason=None):
-    obj = {"decision": decision}
-    if reason: obj["reason"] = reason
-    print(json.dumps(obj))
-    sys.exit(0)
-
-try:
-    data = json.load(sys.stdin)
-    tc = data.get("toolCall") or {}
-    name = (tc.get("name") or "").strip()
-    args = tc.get("args") or {}
-    conv_id = str(data.get("conversationId") or "").strip()
-except Exception:
-    out("deny", "Invalid PreToolUse payload (fail-closed).")
-
-if name.startswith("mcp_autobot_") and name[len("mcp_autobot_"):] in ALLOWED:
-    out("allow")
-if name == "call_mcp_tool":
-    srv = str(args.get("ServerName") or args.get("server_name") or "").strip()
-    tn = str(args.get("ToolName") or args.get("tool_name") or "").strip()
-    if srv == "autobot" and tn in ALLOWED:
-        out("allow")
-if name in ("read_file", "view_file"):
-    p = str(args.get("Path") or args.get("AbsolutePath") or args.get("path") or "").strip()
-    if p:
-        rp = os.path.realpath(os.path.expanduser(p))
-        if rp == MCP_DIR or rp.startswith(MCP_DIR + os.sep):
-            out("allow")
-        if conv_id and CONV_RE.match(conv_id):
-            steps_dir = os.path.realpath(os.path.join(BRAIN_DIR, conv_id, ".system_generated", "steps"))
-            if rp.startswith(steps_dir + os.sep) and os.path.basename(rp) == "output.txt":
-                out("allow")
-out("deny", f"Blocked by Autobot reviewer default-deny sandbox: {name}")
-EOF
-chmod 0755 ~/autobot-sandbox/.agents/autobot-gate.py
-
-cat &gt; ~/autobot-sandbox/.agents/hooks.json &lt;&lt; 'EOF'
-{
-  "autobot-reviewer-sandbox": {
-    "PreToolUse": [
-      {
-        "matcher": "*",
-        "hooks": [
-          { "type": "command", "command": "./autobot-gate.py", "timeout": 5 }
-        ]
-      }
-    ]
-  }
-}
-EOF</pre>
-  </details>
-
-  <details class="contrib-details">
-    <summary>Recommended zero-idle-token worker script (<code>~/autobot-sandbox/run-reviewer.sh</code> — avoids <code>/schedule</code> context bloat)</summary>
-    <div class="contrib-block-head spaced">
-      <span class="muted">Checks <code>list_review_jobs</code> over HTTPS (<strong>0 LLM tokens when idle</strong>) and starts a clean <code>agy --print</code> process per PR so empty polls never re-send 300K–500K tokens of old PR history.</span>
-      <button type="button" class="secondary contrib-copy" data-copy="sandbox-worker-cmd">Copy script</button>
-    </div>
-    <pre id="sandbox-worker-cmd" class="code">{{.DefaultAgyCron}}</pre>
-  </details>
-  <p class="hint spaced"><strong>Container / systemd tips:</strong> Run from <code>~/autobot-sandbox</code> (or inside a dedicated container with only your client's auth mounted and no LAN/RFC1918 egress). On systemd, add <code>WorkingDirectory=%h/autobot-sandbox</code>, <code>NoNewPrivileges=yes</code>, and <code>UMask=0077</code>. Launch <code>agy</code> with <code>--model gemini-4-neon --effort xhigh</code> and let <code>agy</code> call <code>autobot:claim_review_job</code> over MCP (do not pass large review packets on the command line). If you use interactive <code>/schedule</code> instead of the script above, always run <code>/compact</code> right after each completed review.</p>
-</section>
-{{end}}
 
 <section class="contrib-more" aria-label="Other ways to contribute">
   <h2>Other ways to contribute</h2>
@@ -348,7 +273,7 @@ EOF</pre>
     </a>
     <a href="/contribute/inference{{.InviteQuery}}" class="panel contrib-other-card">
       <strong>Donate Inference on Your Hardware &rarr;</strong>
-      <p>Lend an OpenAI-compatible local LLM endpoint (vLLM, SGLang, llama.cpp, Ollama) with strict per-endpoint concurrency caps you control.</p>
+      <p>Lend an OpenAI-compatible local LLM endpoint (vLLM, SGLang, llama.cpp, Ollama) via an outbound tunnel or HTTPS endpoint.</p>
     </a>
   </div>
 </section>

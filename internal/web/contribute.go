@@ -308,17 +308,17 @@ func contributeCodexCmd(endpoint string) string {
 }
 
 func contributeSetupOneLiner(siteURL, mcpURL, model, token string) string {
-	client := "agy"
-	if strings.HasPrefix(model, "gpt-") {
-		client = "codex"
-	}
 	scriptURL := strings.TrimRight(siteURL, "/") + "/static/setup-reviewer.sh"
-	if token != "" {
-		return fmt.Sprintf("curl -fsSL %s | AUTOBOT_TOKEN=%s bash -s -- --client %s --model %s --url %s",
-			shellSingleQuote(scriptURL), shellSingleQuote(token), client, shellSingleQuote(model), shellSingleQuote(mcpURL))
+	urlFlag := ""
+	if mcpURL != "" && mcpURL != "https://autobot.eidonix.com/mcp" {
+		urlFlag = " --url " + shellSingleQuote(mcpURL)
 	}
-	return fmt.Sprintf("curl -fsSL %s | bash -s -- --client %s --model %s --url %s",
-		shellSingleQuote(scriptURL), client, shellSingleQuote(model), shellSingleQuote(mcpURL))
+	if token != "" {
+		return fmt.Sprintf("curl -fsSL %s | AUTOBOT_TOKEN=%s bash -s -- --model %s%s",
+			scriptURL, shellSingleQuote(token), model, urlFlag)
+	}
+	return fmt.Sprintf("curl -fsSL %s | bash -s -- --model %s%s",
+		scriptURL, model, urlFlag)
 }
 
 func contributeAgyCron(endpoint, model string) string {
@@ -454,9 +454,10 @@ func (s *Server) renderContribute(w http.ResponseWriter, r *http.Request, status
 	siteURL := s.publicSiteURL(r)
 	data["MCPURL"] = mcpURL
 	data["SiteURL"] = siteURL
-	data["DefaultAgyOneLiner"] = contributeSetupOneLiner(siteURL, mcpURL, "gemini-4-neon", "")
-	data["DefaultCodexOneLiner"] = contributeSetupOneLiner(siteURL, mcpURL, "gpt-6.2-astra", "")
-	data["DefaultAgyCron"] = contributeAgyCron(mcpURL, "gemini-4-neon")
+	data["PreviewAgyOneLiner"] = contributeSetupOneLiner(siteURL, mcpURL, "gemini-4-neon", "<YOUR_TOKEN>")
+	data["PreviewCodexOneLiner"] = contributeSetupOneLiner(siteURL, mcpURL, "gpt-6.2-astra", "<YOUR_TOKEN>")
+	data["UpgradeAgyOneLiner"] = contributeSetupOneLiner(siteURL, mcpURL, "gemini-4-neon", "")
+	data["UpgradeCodexOneLiner"] = contributeSetupOneLiner(siteURL, mcpURL, "gpt-6.2-astra", "")
 	if u, csrf := s.optionalUser(r); u != nil {
 		data["Me"] = u
 		data["CSRF"] = csrf

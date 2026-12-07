@@ -16,7 +16,7 @@
 
 set -euo pipefail
 
-CLIENT="agy"
+CLIENT=""
 MODEL="gemini-4-neon"
 MCP_URL="https://autobot.eidonix.com/mcp"
 INTERVAL="300"
@@ -67,6 +67,14 @@ if [[ "$UNINSTALL" == "1" ]]; then
   echo "Done. Timer stopped and $SANDBOX/run-reviewer.sh removed."
   echo "To also remove the MCP server entry: 'agy mcp remove autobot' or 'codex mcp remove autobot'."
   exit 0
+fi
+
+if [[ -z "$CLIENT" ]]; then
+  if [[ "$MODEL" == gpt-* ]]; then
+    CLIENT="codex"
+  else
+    CLIENT="agy"
+  fi
 fi
 
 if [[ "$CLIENT" != "agy" && "$CLIENT" != "codex" ]]; then
