@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -43,6 +44,9 @@ const usage = `Usage:
   autobot charter [-db FILE] [-as USERNAME] set OWNER/REPO < FILE
                                                    save FILE as the next charter revision
   autobot stop-run [-db FILE] [-by NAME] RUN_ID... mark queued/running workflow run(s) stopped
+  autobot inference [-db FILE] [-key FILE] approve [-max N] ID
+                                                   approve a pending inference donation request
+  autobot pool-model [-db FILE] MODEL              switch pinned provider refs for MODEL to pooled (provider=0) on live canvases
 
 The first visitor to the web interface creates the first admin account. useradd and passwd
 are for recovery; they read the password from the terminal, or from the first line of stdin.
@@ -72,6 +76,10 @@ func main() {
 		err = caseCmd(os.Args[2:])
 	case "stop-run":
 		err = stopRunCmd(os.Args[2:])
+	case "inference":
+		err = inferenceCmd(os.Args[2:])
+	case "pool-model":
+		err = poolModelCmd(os.Args[2:])
 	case "help", "-h", "-help", "--help":
 		fmt.Print(usage)
 	default:
@@ -509,6 +517,168 @@ func stopRunCmd(args []string) error {
 			fmt.Printf("stopped run %d\n", id)
 		} else {
 			fmt.Printf("run %d unchanged (already ended)\n", id)
+		}
+	}
+	return nil
+}
+
+// inferenceCmd approves or lists pending inference donation requests through the exact same
+// validated store path as the web admin UI.
+func inferenceCmd(args []string) error {
+	fs := flag.NewFlagSet("inference", flag.ExitOnError)
+	db := dbFlag(fs)
+	keyFile := fs.String("key", "", "file holding the hex key (optional for tunnel requests)")
+	maxConc := fs.Int("max", 0, "optional concurrency ceiling override (0 = keep donor's cap)")
+	fs.Parse(args)
+	if fs.NArg() < 1 {
+		return errors.New("usage: autobot inference [-db FILE] [-key FILE] [-max N] approve ID | list")
+	}
+	st, err := store.Open(*db)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if *keyFile != "" {
+		key, err := loadKey(*keyFile, *db)
+		if err != nil {
+			return err
+		}
+		if err := st.UseKey(key); err != nil {
+			return err
+		}
+	}
+	switch fs.Arg(0) {
+	case "list":
+		reqs, err := st.PendingInferenceRequests(nil, true)
+		if err != nil {
+			return err
+		}
+		for _, r := range reqs {
+			fmt.Printf("#%d  mode=%s  donor=@%s  name=%q  models=%q  max=%d  ws=%v\n",
+				r.ID, r.Mode, r.DonorDiscord, r.Name, r.Models, r.MaxConcurrent, r.WorkspaceIDs)
+		}
+		return nil
+	case "approve":
+		if fs.NArg() != 2 {
+			return errors.New("usage: autobot inference [-db FILE] [-key FILE] [-max N] approve ID")
+		}
+		id, err := strconv.ParseInt(strings.TrimSpace(fs.Arg(1)), 10, 64)
+		if err != nil || id <= 0 {
+			return fmt.Errorf("invalid inference request id %q", fs.Arg(1))
+		}
+		admin, err := firstAdmin(st)
+		if err != nil {
+			return err
+		}
+		reqs, err := st.PendingInferenceRequests(nil, true)
+		if err != nil {
+			return err
+		}
+		var target *store.InferenceRequest
+		for i := range reqs {
+			if reqs[i].ID == id {
+				target = &reqs[i]
+				break
+			}
+		}
+		if target == nil {
+			return fmt.Errorf("pending inference request #%d not found", id)
+		}
+		prov, err := st.ApproveInferenceRequest(id, admin, target.WorkspaceIDs, *maxConc)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("approved inference request #%d -> provider #%d %q (max_concurrent=%d, tunnel=%v)\n",
+			id, prov.ID, prov.Name, prov.MaxConcurrent, prov.IsTunnel)
+		return nil
+	default:
+		return fmt.Errorf("unknown inference subcommand %q (want list or approve)", fs.Arg(0))
+	}
+}
+
+// poolModelCmd updates live workflows across all workspaces so any pinned ModelRef for modelName
+// (Provider > 0) becomes pooled (Provider = 0), validated and saved via workflow.Check + SaveWorkflow.
+func poolModelCmd(args []string) error {
+	fs := flag.NewFlagSet("pool-model", flag.ExitOnError)
+	db := dbFlag(fs)
+	fs.Parse(args)
+	if fs.NArg() != 1 {
+		return errors.New("usage: autobot pool-model [-db FILE] MODEL")
+	}
+	modelName := strings.TrimSpace(fs.Arg(0))
+	st, err := store.Open(*db)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	admin, err := firstAdmin(st)
+	if err != nil {
+		return err
+	}
+	wss, err := st.Workspaces(admin)
+	if err != nil {
+		return err
+	}
+	kinds := []string{workflow.PR, workflow.Issue, workflow.Discord, workflow.Testing}
+	for _, ws := range wss {
+		for _, k := range kinds {
+			wf, err := st.Workflow(ws.ID, k)
+			if err != nil || !wf.Live {
+				continue
+			}
+			var g workflow.Graph
+			if err := json.Unmarshal([]byte(wf.Graph), &g); err != nil {
+				return fmt.Errorf("%s/%s: unmarshal: %w", ws.Name, k, err)
+			}
+			changed := false
+			if g.Defaults.Agent.Model == modelName && g.Defaults.Agent.Provider > 0 {
+				g.Defaults.Agent.Provider = 0
+				changed = true
+			}
+			if g.Defaults.Decision.Model == modelName && g.Defaults.Decision.Provider > 0 {
+				g.Defaults.Decision.Provider = 0
+				changed = true
+			}
+			if g.Defaults.Super.Model == modelName && g.Defaults.Super.Provider > 0 {
+				g.Defaults.Super.Provider = 0
+				changed = true
+			}
+			for i := range g.Nodes {
+				if len(g.Nodes[i].Settings) == 0 {
+					continue
+				}
+				var m map[string]any
+				if err := json.Unmarshal(g.Nodes[i].Settings, &m); err != nil {
+					continue
+				}
+				if rawM, ok := m["model"].(map[string]any); ok {
+					if mn, _ := rawM["model"].(string); mn == modelName {
+						if pv, _ := rawM["provider"].(float64); pv > 0 {
+							delete(rawM, "provider")
+							m["model"] = rawM
+							if b, err := json.Marshal(m); err == nil {
+								g.Nodes[i].Settings = b
+								changed = true
+							}
+						}
+					}
+				}
+			}
+			if !changed {
+				continue
+			}
+			if err := g.Check(k); err != nil {
+				return fmt.Errorf("%s/%s: check failed: %w", ws.Name, k, err)
+			}
+			out, err := json.Marshal(g)
+			if err != nil {
+				return err
+			}
+			newVer, err := st.SaveWorkflow(ws.ID, k, wf.Version, string(out), admin)
+			if err != nil {
+				return fmt.Errorf("%s/%s: save failed: %w", ws.Name, k, err)
+			}
+			fmt.Printf("pooled %s on %s (%s): v%d -> v%d\n", modelName, ws.Name, k, wf.Version, newVer)
 		}
 	}
 	return nil
