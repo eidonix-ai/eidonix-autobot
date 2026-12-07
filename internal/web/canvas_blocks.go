@@ -76,6 +76,8 @@ func parseFollowUps(raw string) []frontierFollowUp {
 }
 
 func (s *Server) upsertFollowUp(caseUUID, nodeID string, entry frontierFollowUp) error {
+	s.followUpMu.Lock()
+	defer s.followUpMu.Unlock()
 	vals, _ := s.st.CaseValues(caseUUID)
 	list := parseFollowUps(vals["merge_ready:followups"])
 	updated := false

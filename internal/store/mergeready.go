@@ -159,7 +159,7 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 	}
 
 	// 1. Base open non-draft PR rows with real case files.
-	rows, err := s.db.Query(`SELECT i.workspace_id, w.name, i.number, i.title, i.author, i.association, i.head_sha, i.base_ref,
+	rows, err := s.ro().Query(`SELECT i.workspace_id, w.name, i.number, i.title, i.author, i.association, i.head_sha, i.base_ref,
 		i.additions, i.deletions, i.created_at, i.updated_at, c.uuid
 		FROM items i
 		JOIN workspaces w ON w.id = i.workspace_id
@@ -232,7 +232,7 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 		reviewedAt int64
 	}
 	mqFresh := map[int]mqFreshness{}
-	vrows, err := s.db.Query(`SELECT cv.case_uuid, cv.name, SUBSTR(cv.value, 1, 320)
+	vrows, err := s.ro().Query(`SELECT cv.case_uuid, cv.name, SUBSTR(cv.value, 1, 320)
 		FROM case_values cv
 		JOIN cases c ON c.uuid = cv.case_uuid AND c.dry_run_of = 0
 		JOIN items i ON i.workspace_id = c.workspace_id AND i.number = c.number
@@ -270,7 +270,7 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 	// 4. Batch-load latest completed non-dry PR workflow run head_sha (preferring runs that ran an agent step
 	// and excluding head_sha='' auxiliary runs like PR Follow-up / PR Conflict) so freshness is accurate.
 	maxDoneRun := map[int]int64{}
-	rrows, err := s.db.Query(`SELECT r.workspace_id, r.item, r.id, r.head_sha, r.finished_at,
+	rrows, err := s.ro().Query(`SELECT r.workspace_id, r.item, r.id, r.head_sha, r.finished_at,
 		EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = r.id AND s.agent_run != 0 AND s.status = 'done') AS has_agent
 		FROM workflow_runs r
 		JOIN items i ON i.workspace_id = r.workspace_id AND i.number = r.item
@@ -316,7 +316,7 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 
 	// 4b. Reconcile canonical pr_queue_state projection first (falling back to legacy case_values
 	// merge_queue:reviewed_sha for pre-migration rows).
-	qrows, err := s.db.Query(`SELECT q.workspace_id, q.number, q.reviewed_sha, q.run_id, q.reviewed_at,
+	qrows, err := s.ro().Query(`SELECT q.workspace_id, q.number, q.reviewed_sha, q.run_id, q.reviewed_at,
 		SUBSTR(q.review_summary, 1, 320), SUBSTR(q.review_report, 1, 320),
 		SUBSTR(q.test_recommendation, 1, 320), q.test_recommendation_sha,
 		SUBSTR(q.test_report, 1, 320), q.test_report_sha, q.test_outcome, q.post_test_risk
@@ -347,7 +347,7 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 	// 4c. Batch-load latest completed non-session test_runs state matching each open PR's current
 	// head_sha (excluding session=1 agent sandboxes and queued/running retries so queueing a retest
 	// never lifts a prior hardware failure before the retry passes).
-	trows, err := s.db.Query(`SELECT t.workspace_id, i.number, t.id, t.state
+	trows, err := s.ro().Query(`SELECT t.workspace_id, i.number, t.id, t.state
 		FROM test_runs t
 		JOIN items i ON i.workspace_id = t.workspace_id AND i.head_sha = t.commit_sha
 		WHERE t.workspace_id IN (`+placeholders+`) AND t.session = 0 AND t.state IN ('passed','failed','error')
@@ -395,7 +395,7 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 func (s *Store) MergeReadyPR(workspaceID int64, number int) (*MergeReadyItem, error) {
 	var it MergeReadyItem
 	var created, updated int64
-	err := s.db.QueryRow(`SELECT i.workspace_id, w.name, i.number, i.title, i.author, i.association, i.head_sha, i.base_ref,
+	err := s.ro().QueryRow(`SELECT i.workspace_id, w.name, i.number, i.title, i.author, i.association, i.head_sha, i.base_ref,
 		i.additions, i.deletions, i.created_at, i.updated_at, c.uuid
 		FROM items i
 		JOIN workspaces w ON w.id = i.workspace_id
@@ -413,7 +413,7 @@ func (s *Store) MergeReadyPR(workspaceID int64, number int) (*MergeReadyItem, er
 		it.UpdatedAt = time.Unix(updated, 0)
 	}
 	// Load labels for single-PR lookups.
-	lrows, err := s.db.Query(`SELECT label FROM item_labels WHERE workspace_id = ? AND number = ? ORDER BY label`, it.WorkspaceID, it.Number)
+	lrows, err := s.ro().Query(`SELECT label FROM item_labels WHERE workspace_id = ? AND number = ? ORDER BY label`, it.WorkspaceID, it.Number)
 	if err == nil {
 		for lrows.Next() {
 			var lbl string
@@ -434,7 +434,7 @@ func (s *Store) MergeReadyPR(workspaceID int64, number int) (*MergeReadyItem, er
 // Called ONLY on PRs that will actually be displayed or alerted.
 func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 	// 1. Touched files (ordered by largest diff first).
-	frows, err := s.db.Query(`SELECT path, status, additions, deletions FROM item_files
+	frows, err := s.ro().Query(`SELECT path, status, additions, deletions FROM item_files
 		WHERE workspace_id = ? AND number = ? ORDER BY (additions + deletions) DESC, path ASC`, it.WorkspaceID, it.Number)
 	if err == nil {
 		for frows.Next() {
@@ -450,7 +450,7 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 	// Canonical merge_queue:* keys written by the Merge Queue canvas block take precedence over
 	// legacy tag names so renaming upstream blocks on the canvas never breaks Merge Ready.
 	vals := map[string]string{}
-	cvrows, err := s.db.Query(`SELECT name, value FROM case_values
+	cvrows, err := s.ro().Query(`SELECT name, value FROM case_values
 		WHERE case_uuid = ? AND name IN (
 			'merge_queue:author_context','merge_queue:review_report','merge_queue:review_summary',
 			'merge_queue:value_prop','merge_queue:merge_risk','merge_queue:model','merge_queue:test_report',
@@ -489,19 +489,19 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 	// and in-flight retries so a queued retest never hides a prior failure) plus any active Testing
 	// canvas run targeting this exact head_sha.
 	if it.HeadSHA != "" {
-		_ = s.db.QueryRow(`SELECT id, state, summary FROM test_runs
+		_ = s.ro().QueryRow(`SELECT id, state, summary FROM test_runs
 			WHERE workspace_id = ? AND commit_sha = ? AND session = 0 AND state IN ('passed','failed','error')
 			ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.HeadSHA).
 			Scan(&it.TestRunID, &it.TestRunState, &it.TestRunSummary)
 	}
-	_ = s.db.QueryRow(`SELECT id, status FROM workflow_runs
+	_ = s.ro().QueryRow(`SELECT id, status FROM workflow_runs
 		WHERE workspace_id = ? AND kind = 'testing' AND item = ? AND dry_run = 0 AND status IN ('queued','running')
 		  AND (head_sha = '' OR head_sha = ?)
 		ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.Number, it.HeadSHA).
 		Scan(&it.ActiveTestRunID, &it.ActiveTestRunStatus)
 
 	// 4. Published Value Proposition page UUID (uses published_case_tag index).
-	_ = s.db.QueryRow(`SELECT uuid FROM published
+	_ = s.ro().QueryRow(`SELECT uuid FROM published
 		WHERE case_uuid = ? AND tag IN ('merge_queue:value_prop', 'value_proposition.report', 'value_proposition.summary', 'value_proposition')
 		ORDER BY created_at DESC LIMIT 1`, it.CaseUUID).Scan(&it.ValuePropPageUUID)
 
@@ -510,16 +510,16 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 	needRunStats := it.LatestRunID == 0
 	var maxDoneID int64
 	if needRunStats {
-		_ = s.db.QueryRow(`SELECT count(*), coalesce(max(id), 0) FROM workflow_runs
+		_ = s.ro().QueryRow(`SELECT count(*), coalesce(max(id), 0) FROM workflow_runs
 			WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done' AND head_sha != ''`,
 			it.WorkspaceID, it.Number).Scan(&it.RunCount, &maxDoneID)
 		var fin int64
-		_ = s.db.QueryRow(`SELECT id, head_sha, finished_at FROM workflow_runs
+		_ = s.ro().QueryRow(`SELECT id, head_sha, finished_at FROM workflow_runs
 			WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done' AND head_sha != ''
 			AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = workflow_runs.id AND s.agent_run != 0 AND s.status = 'done')
 			ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.Number).Scan(&it.LatestRunID, &it.ReviewedSHA, &fin)
 		if it.LatestRunID == 0 {
-			_ = s.db.QueryRow(`SELECT id, head_sha, finished_at FROM workflow_runs
+			_ = s.ro().QueryRow(`SELECT id, head_sha, finished_at FROM workflow_runs
 				WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0 AND status = 'done' AND head_sha != ''
 				ORDER BY id DESC LIMIT 1`, it.WorkspaceID, it.Number).Scan(&it.LatestRunID, &it.ReviewedSHA, &fin)
 		}
@@ -569,7 +569,7 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 			rm.Roles = append(rm.Roles, node)
 		}
 	}
-	if jrows, jerr := s.db.Query(`SELECT submitted_model, node_name, run_id FROM review_jobs
+	if jrows, jerr := s.ro().Query(`SELECT submitted_model, node_name, run_id FROM review_jobs
 		WHERE workspace_id = ? AND item_number = ? AND status = 'completed' AND submitted_model != ''
 		ORDER BY id DESC`, it.WorkspaceID, it.Number); jerr == nil {
 		first := true
@@ -590,7 +590,7 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 		}
 		jrows.Close()
 	}
-	arows, err := s.db.Query(`SELECT model, node_name FROM agent_runs
+	arows, err := s.ro().Query(`SELECT model, node_name FROM agent_runs
 		WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND test = 0 AND status IN ('met', 'done') AND model != ''
 		ORDER BY id DESC`, it.WorkspaceID, it.Number)
 	if err == nil {
@@ -613,7 +613,7 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 	// 7. Parse contributor's Discord handle from this PR's description, falling back to their most
 	// recent PRs if they included it earlier.
 	var body string
-	if s.db.QueryRow(`SELECT body FROM items WHERE workspace_id = ? AND number = ? AND kind = 'pr'`,
+	if s.ro().QueryRow(`SELECT body FROM items WHERE workspace_id = ? AND number = ? AND kind = 'pr'`,
 		it.WorkspaceID, it.Number).Scan(&body) == nil {
 		it.AuthorDiscord = ParseDiscordHandle(body)
 	}

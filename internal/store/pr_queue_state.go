@@ -434,7 +434,7 @@ func (s *Store) SetPRQueueTestReport(workspaceID int64, number int, caseUUID, sh
 func (s *Store) GetPRQueueState(workspaceID int64, number int) (*PRQueueState, error) {
 	var st PRQueueState
 	var revAt, updAt int64
-	err := s.db.QueryRow(`SELECT workspace_id, number, case_uuid, reviewed_sha, run_id, reviewed_at,
+	err := s.ro().QueryRow(`SELECT workspace_id, number, case_uuid, reviewed_sha, run_id, reviewed_at,
 		review_summary, review_report, value_prop, merge_risk, author_context, model,
 		test_recommendation, test_recommendation_sha, test_report, test_report_sha, test_outcome, post_test_risk, updated_at
 		FROM pr_queue_state WHERE workspace_id = ? AND number = ?`, workspaceID, number).
