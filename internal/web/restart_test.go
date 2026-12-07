@@ -3,9 +3,12 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/eidonix-ai/autobot/internal/github"
 	"github.com/eidonix-ai/autobot/internal/store"
 	"github.com/eidonix-ai/autobot/internal/workflow"
 )
@@ -104,5 +107,94 @@ func TestRestartableBlocks(t *testing.T) {
 		if got := workflow.Restartable(string(g), node); got != want {
 			t.Errorf("%s: %v, want %v", node, got, want)
 		}
+	}
+}
+
+type flakyResumeGH struct {
+	fakeGitHub
+	failCount atomic.Int32
+}
+
+func (g *flakyResumeGH) PullRequest(ctx context.Context, token, name string, number int) (*github.PullRequest, error) {
+	if g.failCount.Add(-1) >= 0 {
+		return nil, &github.TransientError{Err: errors.New("GitHub is limiting how often we can ask")}
+	}
+	return g.fakeGitHub.PullRequest(ctx, token, name, number)
+}
+
+// If GitHub returns a transient error (e.g. rate limit) when ResumeWorkflows starts after a
+// restart, waiting runs must NOT be marked failed; they must retry in the background until resumed.
+func TestResumeWorkflowsRetriesTransientGitHubError(t *testing.T) {
+	oldDelays := resumeRetryDelays
+	resumeRetryDelays = []time.Duration{20 * time.Millisecond, 20 * time.Millisecond, 20 * time.Millisecond}
+	t.Cleanup(func() { resumeRetryDelays = oldDelays })
+
+	e := newGateEnv(t, 2)
+	e.gate.openAll()
+	flaky := &flakyResumeGH{}
+	flaky.failCount.Store(2) // fail initial resume + 1st retry, succeed on 2nd retry
+	e.ui.gh = flaky
+
+	extCfg, _ := json.Marshal(workflow.ExternalReviewSettings{Instruction: "Review", Goal: "Done"})
+	gRaw, _ := json.Marshal(workflow.Graph{
+		Nodes: []workflow.Node{
+			events[0],
+			{ID: "ext1", Type: workflow.ExternalReview, Name: "Frontier", Settings: extCfg},
+			e.gateAgent("B", "After"),
+		},
+		Links: []workflow.Link{
+			{From: "ev1", Out: "out", To: "ext1", In: "in"},
+			{From: "ext1", Out: "completed", To: "B", In: "in"},
+		},
+	})
+	cur, _ := e.st.Workflow(e.ws.ID, workflow.PR)
+	if _, err := e.st.SaveWorkflow(e.ws.ID, workflow.PR, cur.Version, string(gRaw), e.admin); err != nil {
+		t.Fatal(err)
+	}
+
+	w, _ := e.st.Workflow(e.ws.ID, workflow.PR)
+	id, err := e.st.StartWorkflowRun(store.WorkflowRun{WorkspaceID: e.ws.ID, Kind: workflow.PR, EventNode: "ev1", Item: 7, Graph: w.Graph},
+		[]string{"ev1", "ext1", "B"}, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.st.SetWorkflowStep(id, store.WorkflowStep{NodeID: "ev1", Status: "done", Port: "out", StartedAt: time.Unix(1000, 0), FinishedAt: time.Unix(1000, 0)})
+	e.st.SetWorkflowStep(id, store.WorkflowStep{NodeID: "ext1", Status: "waiting", StartedAt: time.Unix(1001, 0)})
+	// Pre-create a completed review job so once resumed, ext1 finishes and B runs to completion.
+	job, err := e.st.OpenReviewJob(store.ReviewJob{
+		WorkspaceID: e.ws.ID, RunID: id, NodeID: "ext1", NodeName: "Frontier",
+		ItemKind: workflow.PR, ItemNumber: 7, HeadSHA: "deadbeef", Title: "PR", Instruction: "Review", Goal: "Done",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _, err := e.st.CreateReviewerRequestWithCredit([]int64{e.ws.ID}, "tester", "gemini-4-neon", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := e.st.ApproveReviewerRequestMulti(req.ID, e.admin, []int64{e.ws.ID}, 90)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := e.st.ClaimReviewJob(e.ws.ID, job.ID, tok, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.SubmitReviewJob(job.ID, claimed.ClaimID, tok, "LGTM", "All good", "gemini-4-neon"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	e.ui.ResumeWorkflows(ctx)
+
+	// Immediately after the initial transient error, run MUST still be "running", not "failed".
+	if got := e.statuses(id); got == "failed" {
+		t.Fatalf("ResumeWorkflows marked waiting run failed on transient GitHub error")
+	}
+	e.waitStatus(id, "done")
+	steps, _ := e.st.WorkflowSteps(id)
+	if steps["ext1"].Status != "done" || steps["B"].Status != "done" {
+		t.Fatalf("expected ext1 and B done after retry resume: %+v", steps)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/eidonix-ai/autobot/internal/discord"
+	"github.com/eidonix-ai/autobot/internal/github"
 	"github.com/eidonix-ai/autobot/internal/store"
 	"github.com/eidonix-ai/autobot/internal/workflow"
 )
@@ -434,7 +435,20 @@ func (s *Server) awaitApproval(ctx context.Context, rs *runState, n workflow.Nod
 	}
 }
 
-// ResumeWorkflows picks up runs that were waiting for a person when Autobot stopped.
+// resumeRetryDelays controls retry spacing when ResumeWorkflows hits a transient error (e.g., a
+// GitHub rate limit during restart) so live waiting runs (such as ExternalReview) are never killed.
+var resumeRetryDelays = []time.Duration{
+	15 * time.Second,
+	30 * time.Second,
+	1 * time.Minute,
+	2 * time.Minute,
+	5 * time.Minute,
+	5 * time.Minute,
+	10 * time.Minute,
+	10 * time.Minute,
+}
+
+// ResumeWorkflows picks up runs that were waiting for a person or external reviewer when Autobot stopped.
 func (s *Server) ResumeWorkflows(ctx context.Context) {
 	ids, err := s.st.WaitingRuns()
 	if err != nil {
@@ -443,10 +457,43 @@ func (s *Server) ResumeWorkflows(ctx context.Context) {
 	}
 	for _, id := range ids {
 		if err := s.resume(ctx, id); err != nil {
+			if github.IsTransient(err) && ctx.Err() == nil {
+				log.Printf("resuming workflow run %d: transient error (%v); retrying in background", id, err)
+				go s.retryResume(ctx, id)
+				continue
+			}
 			log.Printf("resuming workflow run %d: %v", id, err)
 			s.st.FinishWorkflowRun(id, "failed")
 		}
 	}
+}
+
+func (s *Server) retryResume(ctx context.Context, id int64) {
+	for i, d := range resumeRetryDelays {
+		timer := time.NewTimer(d)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		run, err := s.st.WorkflowRun(id)
+		if err != nil || run.Status != "running" {
+			return
+		}
+		if err := s.resume(ctx, id); err == nil {
+			log.Printf("resumed workflow run %d after transient retry %d", id, i+1)
+			return
+		} else if !github.IsTransient(err) {
+			log.Printf("resuming workflow run %d: permanent error: %v", id, err)
+			s.st.FinishWorkflowRun(id, "failed")
+			return
+		} else {
+			log.Printf("resuming workflow run %d: retry %d/%d still transient (%v)", id, i+1, len(resumeRetryDelays), err)
+		}
+	}
+	log.Printf("resuming workflow run %d: exhausted transient retries; marking failed", id)
+	s.st.FinishWorkflowRun(id, "failed")
 }
 
 func (s *Server) resume(ctx context.Context, id int64) error {
