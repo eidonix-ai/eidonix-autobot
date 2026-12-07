@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -21,7 +22,7 @@ const (
 	tunnelWorkerLease   = 10 * time.Minute // matches connector proxy localClient timeout so long reasoning turns stay online
 	tunnelMaxReqBytes   = 12 << 20         // 12 MiB raw request body (~16 MiB base64 JSON envelope)
 	tunnelMaxReplyBytes = 32 << 20         // 32 MiB max inference reply body
-	tunnelQueueCap      = 16               // bounded per-provider pending queue
+	tunnelQueueCap      = 64               // bounded per-provider pending queue (matches max donor concurrency)
 )
 
 type tunnelKey struct {
@@ -53,11 +54,12 @@ type tunnelInflight struct {
 }
 
 type tunnelProviderState struct {
-	queue     chan *tunnelJob
-	done      chan struct{} // closed on Invalidate(provID) to wake active polls & fail callers immediately
-	polling   int           // active /poll goroutines
-	busy      int           // jobs currently taken by a connector (tracked strictly on worker pickup, never caller enqueue)
-	lastReply time.Time
+	queue         chan *tunnelJob
+	done          chan struct{} // closed on Invalidate(provID) to wake active polls & fail callers immediately
+	polling       int           // active /poll goroutines
+	busy          int           // jobs currently taken by a connector (tracked strictly on worker pickup, never caller enqueue)
+	lastReply     time.Time
+	windowsProbed bool // true once we have triggered one-shot context-window discovery for this generation
 }
 
 // inferenceTunnelHub bridges in-process HTTP calls addressed to
@@ -396,9 +398,14 @@ func (s *Server) inferenceTunnelPoll(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	st := h.stateLocked(key)
 	st.polling++
+	shouldProbe := !st.windowsProbed
+	st.windowsProbed = true
 	q := st.queue
 	doneCh := st.done
 	h.mu.Unlock()
+	if shouldProbe {
+		go s.probeTunnelWindows(key.provID)
+	}
 
 	defer func() {
 		h.mu.Lock()
@@ -519,4 +526,17 @@ func (s *Server) inferenceTunnelReply(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// probeTunnelWindows runs one-shot context-window discovery when a tunnel provider's first worker
+// connects so newly approved donated rigs immediately pick up max_model_len (e.g. 1M context)
+// without requiring a restart or manual admin re-check.
+func (s *Server) probeTunnelWindows(provID int64) {
+	p, err := s.st.Provider(provID)
+	if err != nil || p == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_ = s.fillWindows(ctx, p)
 }

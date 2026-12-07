@@ -72,7 +72,7 @@
     </div>
     <pre id="inf-proxy-cmd" class="code">{{.CreatedProxyCmd}}</pre>
   </div>
-  <p class="hint spaced">Point <code>LOCAL_ENDPOINT</code> at your local vLLM, SGLang, llama.cpp, or Ollama server (set optional <code>LOCAL_API_KEY</code> locally if your server requires auth — it never leaves your machine). The proxy waits cleanly until approved, and pressing <code>Ctrl-C</code> stops donations immediately.</p>
+  <p class="hint spaced">Point <code>LOCAL_ENDPOINT</code> at your local vLLM, SGLang, llama.cpp, Flare, or Ollama server (set optional <code>LOCAL_API_KEY</code> locally if your server requires auth — it never leaves your machine). If your local server exposes a different model ID than the pool name (e.g. a HuggingFace path or casing variant), map it with <code>ALLOWED_MODELS='pool-id=local-id'</code>. The proxy waits cleanly until approved, and pressing <code>Ctrl-C</code> stops donations immediately.</p>
   <details class="contrib-details">
     <summary>Copyable setup brief for your coding agent</summary>
     <div class="contrib-block-head spaced">
@@ -154,9 +154,9 @@
       </label>
 
       <label class="contrib-field">
-        <span>Max concurrent requests <span class="muted">(1–32; Autobot strictly respects this cap)</span></span>
+        <span>Max concurrent requests <span class="muted">(1–64; Autobot strictly respects this cap)</span></span>
         {{$mc := "2"}}{{if .Form}}{{if .Form.Get "max_concurrent"}}{{$mc = .Form.Get "max_concurrent"}}{{end}}{{end}}
-        <input type="number" name="max_concurrent" min="1" max="32" value="{{$mc}}" required>
+        <input type="number" name="max_concurrent" min="1" max="64" value="{{$mc}}" required>
       </label>
 
       {{if .PublicWorkspaces}}

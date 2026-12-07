@@ -30,8 +30,9 @@ type ProxyConfig struct {
 	Token          string
 	LocalEndpoint  string
 	LocalAPIKey    string
-	AllowedModels  map[string]bool // empty = allow all models exposed by LocalEndpoint
-	AllowDecisions bool            // opt-in for /decisions and /systemone routes (false = chat + /models only)
+	AllowedModels  map[string]bool   // empty = allow all models exposed by LocalEndpoint
+	ModelAliases   map[string]string // optional public-model -> local-model rewrite map (from ALLOWED_MODELS public=local)
+	AllowDecisions bool              // opt-in for /decisions and /systemone routes (false = chat + /models only)
 	MaxConcurrent  int
 }
 
@@ -94,9 +95,27 @@ func ProxyConfigFromEnv() (ProxyConfig, error) {
 	if raw, set := os.LookupEnv("ALLOWED_MODELS"); set && strings.TrimSpace(raw) != "" {
 		cfg.AllowedModels = map[string]bool{}
 		for _, part := range strings.Split(raw, ",") {
-			if m := strings.TrimSpace(part); m != "" {
-				cfg.AllowedModels[m] = true
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
 			}
+			if strings.Contains(part, "=") {
+				pub, loc, _ := strings.Cut(part, "=")
+				pub = strings.TrimSpace(pub)
+				loc = strings.TrimSpace(loc)
+				if pub == "" || loc == "" {
+					return cfg, fmt.Errorf("invalid ALLOWED_MODELS mapping %q (expected public=local)", part)
+				}
+				cfg.AllowedModels[pub] = true
+				if loc != pub {
+					if cfg.ModelAliases == nil {
+						cfg.ModelAliases = map[string]string{}
+					}
+					cfg.ModelAliases[pub] = loc
+				}
+				continue
+			}
+			cfg.AllowedModels[part] = true
 		}
 		if len(cfg.AllowedModels) == 0 {
 			return cfg, errors.New("ALLOWED_MODELS was set but contained no valid model IDs (refusing to fail open)")
@@ -107,8 +126,8 @@ func ProxyConfigFromEnv() (ProxyConfig, error) {
 	}
 	if raw := strings.TrimSpace(os.Getenv("MAX_CONCURRENT")); raw != "" {
 		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 || n > 32 {
-			return cfg, errors.New("MAX_CONCURRENT must be between 1 and 32")
+		if err != nil || n < 1 || n > 64 {
+			return cfg, errors.New("MAX_CONCURRENT must be between 1 and 64")
 		}
 		cfg.MaxConcurrent = n
 	}
@@ -253,8 +272,24 @@ func extractExactModel(body []byte) (string, error) {
 	return found, nil
 }
 
-// filterModelsResponse filters an OpenAI /v1/models JSON response to only models in allowed.
-func filterModelsResponse(body []byte, allowed map[string]bool) []byte {
+// rewriteModelField replaces the canonical "model" key in a JSON object body while preserving all
+// other request fields verbatim.
+func rewriteModelField(body []byte, targetModel string) ([]byte, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return nil, err
+	}
+	enc, err := json.Marshal(targetModel)
+	if err != nil {
+		return nil, err
+	}
+	obj["model"] = enc
+	return json.Marshal(obj)
+}
+
+// filterModelsResponse filters an OpenAI /v1/models JSON response to only models in allowed,
+// mapping local backend IDs back to their public pool aliases (preserving max_model_len and other metadata).
+func filterModelsResponse(body []byte, allowed map[string]bool, aliases map[string]string) []byte {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(body, &top); err != nil {
 		return body
@@ -267,13 +302,41 @@ func filterModelsResponse(body []byte, allowed map[string]bool) []byte {
 	if err := json.Unmarshal(rawData, &items); err != nil {
 		return body
 	}
+	byLocal := map[string][]string{}
+	for pub, loc := range aliases {
+		if allowed[pub] && loc != "" {
+			byLocal[loc] = append(byLocal[loc], pub)
+		}
+	}
 	kept := make([]json.RawMessage, 0, len(items))
+	emitted := map[string]bool{}
 	for _, it := range items {
 		var meta struct {
 			ID string `json:"id"`
 		}
-		if json.Unmarshal(it, &meta) == nil && allowed[strings.TrimSpace(meta.ID)] {
+		if json.Unmarshal(it, &meta) != nil {
+			continue
+		}
+		id := strings.TrimSpace(meta.ID)
+		if allowed[id] && aliases[id] == "" && !emitted[id] {
 			kept = append(kept, it)
+			emitted[id] = true
+		}
+		for _, pub := range byLocal[id] {
+			if emitted[pub] {
+				continue
+			}
+			var obj map[string]json.RawMessage
+			if json.Unmarshal(it, &obj) != nil {
+				continue
+			}
+			if enc, err := json.Marshal(pub); err == nil {
+				obj["id"] = enc
+				if reb, err := json.Marshal(obj); err == nil {
+					kept = append(kept, reb)
+					emitted[pub] = true
+				}
+			}
 		}
 	}
 	b, err := json.Marshal(kept)
@@ -298,19 +361,27 @@ func executeLocalProxyJob(ctx context.Context, cfg ProxyConfig, localClient *htt
 	if job.Method != http.MethodGet && job.Method != http.MethodPost {
 		return http.StatusMethodNotAllowed, "application/json", []byte(`{"error":"method not allowed"}`)
 	}
-	if len(cfg.AllowedModels) > 0 && job.Method == http.MethodPost {
+	forwardBody := job.Body
+	if (len(cfg.AllowedModels) > 0 || len(cfg.ModelAliases) > 0) && job.Method == http.MethodPost {
 		model, err := extractExactModel(job.Body)
 		if err != nil {
 			return http.StatusBadRequest, "application/json", []byte(`{"error":"` + err.Error() + `"}`)
 		}
-		if !cfg.AllowedModels[model] {
+		if len(cfg.AllowedModels) > 0 && !cfg.AllowedModels[model] {
 			return http.StatusForbidden, "application/json", []byte(`{"error":"model not in local ALLOWED_MODELS allowlist"}`)
+		}
+		if localModel := strings.TrimSpace(cfg.ModelAliases[model]); localModel != "" && localModel != model {
+			rewritten, rerr := rewriteModelField(job.Body, localModel)
+			if rerr != nil {
+				return http.StatusBadRequest, "application/json", []byte(`{"error":"failed rewriting aliased model field"}`)
+			}
+			forwardBody = rewritten
 		}
 	}
 	target := cfg.LocalEndpoint + job.Path
 	var bodyReader io.Reader
-	if len(job.Body) > 0 {
-		bodyReader = bytes.NewReader(job.Body)
+	if len(forwardBody) > 0 {
+		bodyReader = bytes.NewReader(forwardBody)
 	}
 	req, err := http.NewRequestWithContext(ctx, job.Method, target, bodyReader)
 	if err != nil {
@@ -343,8 +414,8 @@ func executeLocalProxyJob(ctx context.Context, cfg ProxyConfig, localClient *htt
 	if ct == "" {
 		ct = "application/json"
 	}
-	if job.Method == http.MethodGet && job.Path == "/models" && resp.StatusCode == http.StatusOK && len(cfg.AllowedModels) > 0 {
-		b = filterModelsResponse(b, cfg.AllowedModels)
+	if job.Method == http.MethodGet && job.Path == "/models" && resp.StatusCode == http.StatusOK && (len(cfg.AllowedModels) > 0 || len(cfg.ModelAliases) > 0) {
+		b = filterModelsResponse(b, cfg.AllowedModels, cfg.ModelAliases)
 	}
 	return resp.StatusCode, ct, b
 }

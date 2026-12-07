@@ -786,9 +786,9 @@ func (s *Server) submitContributeInference(w http.ResponseWriter, r *http.Reques
 	maxConc := 2
 	if raw := strings.TrimSpace(f.Get("max_concurrent")); raw != "" {
 		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 || n > 32 {
+		if err != nil || n < 1 || n > 64 {
 			s.renderContributeInference(w, r, http.StatusBadRequest, map[string]any{
-				"Error":        "Max concurrent requests must be between 1 and 32.",
+				"Error":        "Max concurrent requests must be between 1 and 64.",
 				"Form":         f,
 				"Mode":         mode,
 				"CreditPublic": creditPublic,

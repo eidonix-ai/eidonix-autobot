@@ -200,8 +200,8 @@ func (s *Store) CreateInferenceRequestWithCredit(mode string, wsIDs []int64, dis
 	if maxConcurrent <= 0 {
 		maxConcurrent = 2
 	}
-	if maxConcurrent > 32 {
-		return nil, "", invalid("Max concurrent requests must be between 1 and 32.")
+	if maxConcurrent > 64 {
+		return nil, "", invalid("Max concurrent requests must be between 1 and 64.")
 	}
 	note = strings.TrimSpace(note)
 	if utf8.RuneCountInString(note) > 200 || strings.ContainsFunc(note, unicode.IsControl) {

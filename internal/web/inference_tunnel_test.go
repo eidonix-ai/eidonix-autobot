@@ -548,3 +548,49 @@ func TestPooledInferenceSkipsOfflineTunnelProvider(t *testing.T) {
 		t.Fatalf("expected failover back to direct provider %d after tunnel stop, got %+v", directProv.ID, candsAfter)
 	}
 }
+
+// TestInferenceTunnelAutoDiscoversAliasedModelWindow proves that when a tunnel worker connects
+// with a public=local model alias (such as deepseek-4.1-flash-1017=DeepSeek-V4.1-Flash-1017),
+// Autobot automatically discovers and persists max_model_len on first connect.
+func TestInferenceTunnelAutoDiscoversAliasedModelWindow(t *testing.T) {
+	e := newEnv(t)
+	admin := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("org/repo", admin, "bot", "gh-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, rawTok, err := e.st.CreateInferenceRequestWithCredit("tunnel", []int64{ws.ID}, "donor", "cn5", "", "", "deepseek-4.1-flash-1017", 64, "", true)
+	if err != nil {
+		t.Fatalf("CreateInferenceRequestWithCredit(max=64): %v", err)
+	}
+	tunProv, err := e.st.ApproveInferenceRequest(req.ID, admin, []int64{ws.ID}, 64)
+	if err != nil {
+		t.Fatalf("ApproveInferenceRequest(max=64): %v", err)
+	}
+	if tunProv.MaxConcurrent != 64 {
+		t.Fatalf("expected MaxConcurrent=64, got %d", tunProv.MaxConcurrent)
+	}
+
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"DeepSeek-V4.1-Flash-1017","max_model_len":1048576}]}`))
+	}))
+	defer localSrv.Close()
+
+	proxyCtx, cancelProxy := context.WithCancel(t.Context())
+	defer cancelProxy()
+	go func() {
+		_ = connector.RunProxy(proxyCtx, connector.ProxyConfig{
+			AutobotURL:    e.srv.URL,
+			Token:         rawTok,
+			LocalEndpoint: localSrv.URL + "/v1",
+			AllowedModels: map[string]bool{"deepseek-4.1-flash-1017": true},
+			ModelAliases:  map[string]string{"deepseek-4.1-flash-1017": "DeepSeek-V4.1-Flash-1017"},
+			MaxConcurrent: 2,
+		})
+	}()
+
+	waitFor(t, "auto-discovered 1M context window", func() bool {
+		return e.st.ModelWindow(tunProv.ID, "deepseek-4.1-flash-1017") == 1048576
+	})
+}
