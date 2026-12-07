@@ -1,13 +1,16 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/eidonix-ai/autobot/internal/github"
 	"github.com/eidonix-ai/autobot/internal/store"
 	"github.com/eidonix-ai/autobot/internal/workflow"
 )
@@ -331,5 +334,75 @@ func TestBacklogIncludesDraftLabelOnlyPRs(t *testing.T) {
 	}
 	if len(customCands) != 2 || customCands[0].Number != 302 || customCands[1].Number != 301 {
 		t.Fatalf("custom backlog candidates = %+v, want [302, 301]", customCands)
+	}
+}
+
+type countingBacklogGH struct {
+	fakeGitHub
+	prCalls atomic.Int32
+}
+
+func (g *countingBacklogGH) PullRequest(ctx context.Context, token, name string, number int) (*github.PullRequest, error) {
+	g.prCalls.Add(1)
+	return g.fakeGitHub.PullRequest(ctx, token, name, number)
+}
+
+func TestBacklogReviewedHeadCachesSkipWithoutRequeryingGitHub(t *testing.T) {
+	e := newEnv(t)
+	cg := &countingBacklogGH{}
+	e.ui.gh = cg
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+	prEv := workflow.DefaultEvent(workflow.PRBacklog)
+	prEv.WaitCI = "no"
+	prEv.BacklogOrder = "newest"
+	prEv.IdleSlots = 2
+	prG := workflow.Graph{
+		Nodes: []workflow.Node{
+			{ID: "evpr", Type: workflow.PRBacklog, Settings: raw(prEv)},
+			{ID: "cepr", Type: workflow.CaseEntry, Name: "Note", Settings: raw(workflow.CaseEntrySettings{Entry: "Reviewed #{pr:number}", Finalize: true})},
+		},
+		Links: []workflow.Link{{From: "evpr", Out: "out", To: "cepr", In: "in"}},
+	}
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(raw(prG)), derek); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetWorkflowLive(ws.ID, workflow.PR, true, derek); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.IndexSet(ws.ID, "backfill_phase", "done"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := e.st.SaveItem(ws.ID, store.Item{
+		Number: 7, Kind: workflow.PR, Title: "Already has head_sha run", State: "open", Author: "alice", Base: "main", Updated: now,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	prInfo, err := cg.fakeGitHub.PullRequest(t.Context(), "tok-good", "o/r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Prior non-backlog done run on the same HeadSHA (e.g., draft classifier) makes HasReviewedHead return true.
+	if _, err := e.st.StartWorkflowRun(store.WorkflowRun{
+		WorkspaceID: ws.ID, Kind: workflow.PR, EventNode: "opt2prdrft01", Item: 7, HeadSHA: prInfo.HeadSHA, Graph: "{}", Status: "done",
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// First tick fetches #42 once and records it in backlog skipped cache.
+	e.ui.backlogRound(t.Context())
+	if got := cg.prCalls.Load(); got != 1 {
+		t.Fatalf("first backlogRound made %d PullRequest calls, want 1", got)
+	}
+	// Second and third ticks must NOT re-query GitHub while UpdatedAt has not changed.
+	e.ui.backlogRound(t.Context())
+	e.ui.backlogRound(t.Context())
+	if got := cg.prCalls.Load(); got != 1 {
+		t.Fatalf("subsequent backlogRounds re-queried GitHub (total %d PullRequest calls, want 1)", got)
 	}
 }

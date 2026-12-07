@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/eidonix-ai/autobot/internal/github"
 	"github.com/eidonix-ai/autobot/internal/index"
 	"github.com/eidonix-ai/autobot/internal/store"
 	"github.com/eidonix-ai/autobot/internal/workflow"
@@ -20,8 +21,29 @@ const backlogPrefix = "Backlog catch-up (no case file yet)"
 // backlogState caches recently skipped candidates in memory so filtered items (opt-out, size limit,
 // bot author, etc.) do not repeatedly query GitHub every tick unless the item is updated.
 type backlogState struct {
-	mu      sync.Mutex
-	skipped map[string]backlogSkip // "ws:kind:node:num" -> skip record
+	mu           sync.Mutex
+	skipped      map[string]backlogSkip // "ws:kind:node:num" -> skip record
+	backoffUntil time.Time
+}
+
+func (b *backlogState) inBackoff() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return time.Now().Before(b.backoffUntil)
+}
+
+func (b *backlogState) setBackoff(d time.Duration) {
+	if b == nil || d <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if until := time.Now().Add(d); until.After(b.backoffUntil) {
+		b.backoffUntil = until
+	}
 }
 
 type backlogSkip struct {
@@ -80,6 +102,9 @@ func (b *backlogState) clearWorkspace(wsID int64, kind string) {
 // event block on their canvas and starts at most one catch-up run per idle workspace (strictly lower
 // priority than queued runs and approval slot waiters).
 func (s *Server) backlogRound(ctx context.Context) {
+	if s.backlog.inBackoff() {
+		return
+	}
 	live, err := s.st.LiveWorkflows()
 	if err != nil {
 		log.Printf("backlog: %v", err)
@@ -129,6 +154,10 @@ func (s *Server) backlogRound(ctx context.Context) {
 			started, err := s.tryBacklogNode(ctx, ws, w.Kind, g, n, ev, maxSlots)
 			if err != nil {
 				log.Printf("backlog (%s %s): %v", ws.Name, w.Kind, err)
+				if github.IsTransient(err) {
+					s.backlog.setBackoff(2 * time.Minute)
+					return
+				}
 				continue
 			}
 			if started {
@@ -189,6 +218,9 @@ func (s *Server) tryBacklogNode(ctx context.Context, ws *store.Workspace, kind s
 		}
 		if !backlogLocalMatch(evNode.Type, ev, c) {
 			s.backlog.markSkipped(ws.ID, kind, evNode.ID, c.Number, c.UpdatedAt, 0)
+			continue
+		}
+		if active, err := s.st.ItemHasActiveRun(ws.ID, kind, c.Number); err == nil && active {
 			continue
 		}
 		lctx, cancel := context.WithTimeout(ctx, time.Minute)
@@ -267,6 +299,7 @@ func (s *Server) tryBacklogNode(ctx context.Context, ws *store.Workspace, kind s
 		}
 		if kind == workflow.PR && it.pr != nil {
 			if reviewed, err := s.st.HasReviewedHead(ws.ID, c.Number, it.pr.HeadSHA); err == nil && reviewed {
+				s.backlog.markSkipped(ws.ID, kind, evNode.ID, c.Number, c.UpdatedAt, 0)
 				continue
 			}
 		}
