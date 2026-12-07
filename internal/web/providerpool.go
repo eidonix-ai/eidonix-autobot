@@ -269,6 +269,19 @@ func (s *Server) eligibleModels(ws *store.Workspace, ref workflow.ModelRef, deci
 		}
 		return nil, errors.New("choose one of this workspace's text models")
 	}
+	// When pooling across multiple providers, skip outbound tunnel providers whose connector is
+	// currently offline so stopping a donor server fails over instantaneously with zero 503s.
+	if ref.Pooled() && s.infTunnel != nil && len(out) > 1 {
+		var online []store.AvailableModel
+		for _, a := range out {
+			if !a.IsTunnel || s.infTunnel.OnlineWorkers(a.ProviderID) > 0 {
+				online = append(online, a)
+			}
+		}
+		if len(online) > 0 {
+			out = online
+		}
+	}
 	return out, nil
 }
 

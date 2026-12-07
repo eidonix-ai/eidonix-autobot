@@ -460,3 +460,91 @@ func TestAstraSecurityAndCreditHardening(t *testing.T) {
 		t.Fatalf("expected remote http:// AUTOBOT_URL to be rejected")
 	}
 }
+
+// TestPooledInferenceSkipsOfflineTunnelProvider verifies that when a workspace has both a direct
+// provider and an approved outbound tunnel provider for the same model, pooled selection skips the
+// tunnel provider whenever its connector is offline (zero 503 failover errors), and includes it
+// immediately once an outbound connector worker is polling.
+func TestPooledInferenceSkipsOfflineTunnelProvider(t *testing.T) {
+	e := newEnv(t)
+	admin := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("org/repo", admin, "bot", "gh-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	directProv, err := e.st.CreateProvider(store.ProviderEdit{
+		Name: "Eidonix", Kind: store.KindOpenAI, Endpoint: "https://llm.eidonix.com/v1", Key: "k", MaxConcurrent: 4,
+	}, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetProviderModels(directProv.ID, []string{"deepseek-4.1-flash-1017"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.LendProvider(directProv, []int64{ws.ID}, admin); err != nil {
+		t.Fatal(err)
+	}
+
+	req, rawTok, err := e.st.CreateInferenceRequestWithCredit("tunnel", []int64{ws.ID}, "donor", "cn5", "", "", "deepseek-4.1-flash-1017", 4, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunProv, err := e.st.ApproveInferenceRequest(req.ID, admin, []int64{ws.ID}, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pooled := workflow.ModelRef{Provider: 0, Model: "deepseek-4.1-flash-1017"}
+
+	// 1. Tunnel connector is offline -> eligibleModels must return ONLY the online direct provider.
+	cands, err := e.ui.eligibleModels(ws, pooled, false)
+	if err != nil {
+		t.Fatalf("eligibleModels (offline tunnel): %v", err)
+	}
+	if len(cands) != 1 || cands[0].ProviderID != directProv.ID {
+		t.Fatalf("expected only direct provider %d while tunnel offline, got %+v", directProv.ID, cands)
+	}
+
+	// 2. Start a connector worker polling against the server -> eligibleModels must include BOTH providers!
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"deepseek-4.1-flash-1017"}]}`))
+	}))
+	defer localSrv.Close()
+
+	proxyCtx, cancelProxy := context.WithCancel(t.Context())
+	defer cancelProxy()
+	go func() {
+		_ = connector.RunProxy(proxyCtx, connector.ProxyConfig{
+			AutobotURL:    e.srv.URL,
+			Token:         rawTok,
+			LocalEndpoint: localSrv.URL + "/v1",
+			AllowedModels: map[string]bool{"deepseek-4.1-flash-1017": true},
+			MaxConcurrent: 1,
+		})
+	}()
+	waitFor(t, "tunnel worker online", func() bool {
+		return e.ui.infTunnel.OnlineWorkers(tunProv.ID) >= 1
+	})
+
+	candsOnline, err := e.ui.eligibleModels(ws, pooled, false)
+	if err != nil {
+		t.Fatalf("eligibleModels (online tunnel): %v", err)
+	}
+	if len(candsOnline) != 2 {
+		t.Fatalf("expected 2 pooled providers while tunnel online, got %+v", candsOnline)
+	}
+
+	// 3. Stop connector -> tunnel drops offline -> eligibleModels immediately reverts to direct provider only.
+	cancelProxy()
+	waitFor(t, "tunnel worker offline", func() bool {
+		return e.ui.infTunnel.OnlineWorkers(tunProv.ID) == 0
+	})
+	candsAfter, err := e.ui.eligibleModels(ws, pooled, false)
+	if err != nil {
+		t.Fatalf("eligibleModels (after stop): %v", err)
+	}
+	if len(candsAfter) != 1 || candsAfter[0].ProviderID != directProv.ID {
+		t.Fatalf("expected failover back to direct provider %d after tunnel stop, got %+v", directProv.ID, candsAfter)
+	}
+}

@@ -471,6 +471,7 @@ type AvailableModel struct {
 	Text          bool   // it answers chat requests
 	DecisionAPI   string // the protocol it answers decisions with, or ""
 	MaxConcurrent int    // optional per-provider concurrency cap; 0 = unlimited
+	IsTunnel      bool   // backed by an outbound autobot-connector inference tunnel
 }
 
 // Use says what the model can be used for: "text", "decisions" or both.
@@ -518,7 +519,7 @@ func (s *Store) SearchProviders(workspaceID int64) ([]AvailableModel, error) {
 // model of every provider lent to it whose owner is still enabled and still assigned to the
 // workspace (or an admin). A provider with no permitted models, or lent nowhere, contributes nothing.
 func (s *Store) AvailableModels(workspaceID int64) ([]AvailableModel, error) {
-	rows, err := s.ro().Query(`SELECT p.id, p.name, p.owner_id, `+authorName+`, p.kind, m.model_id, p.decisions_route, p.systemone_route, p.max_concurrent`+
+	rows, err := s.ro().Query(`SELECT p.id, p.name, p.owner_id, `+authorName+`, p.kind, m.model_id, p.decisions_route, p.systemone_route, p.max_concurrent, length(p.tunnel_token_hash) > 0`+
 		lentFrom+` JOIN provider_models m ON m.provider_id = p.id`+lentWhere+` AND p.kind NOT IN ('`+KindTavily+`', '`+KindBrave+`')
 		ORDER BY p.name, m.model_id`, workspaceID)
 	if err != nil {
@@ -529,7 +530,7 @@ func (s *Store) AvailableModels(workspaceID int64) ([]AvailableModel, error) {
 	for rows.Next() {
 		var a AvailableModel
 		var decisions, systemone bool
-		if err := rows.Scan(&a.ProviderID, &a.ProviderName, &a.OwnerID, &a.Owner, &a.Kind, &a.Model, &decisions, &systemone, &a.MaxConcurrent); err != nil {
+		if err := rows.Scan(&a.ProviderID, &a.ProviderName, &a.OwnerID, &a.Owner, &a.Kind, &a.Model, &decisions, &systemone, &a.MaxConcurrent, &a.IsTunnel); err != nil {
 			return nil, err
 		}
 		a.Text, a.DecisionAPI = textKind(a.Kind), decisionAPI(a.Kind, decisions, systemone)

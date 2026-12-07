@@ -696,13 +696,18 @@ func (s *Server) contributeInferencePage(w http.ResponseWriter, r *http.Request)
 }
 
 func inferenceProxySnippet(autobotURL, rawToken, models string, maxConc int) string {
-	return fmt.Sprintf(`# Run autobot-connector in outbound inference proxy mode (no Docker or open ports needed):
+	return fmt.Sprintf(`# 1. Download the static autobot-connector binary (no Go or Docker required):
+OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+curl -fsSL "https://github.com/eidonix-ai/eidonix-autobot/releases/latest/download/autobot-connector-${OS}-${ARCH}" -o ./autobot-connector && chmod +x ./autobot-connector
+
+# 2. Start the outbound inference tunnel (zero open ports; point LOCAL_ENDPOINT at your /v1 server):
 AUTOBOT_URL=%s \
 INFERENCE_TOKEN=%s \
 LOCAL_ENDPOINT='http://127.0.0.1:8080/v1' \
 ALLOWED_MODELS=%s \
 MAX_CONCURRENT=%d \
-autobot-connector proxy`, shellSingleQuote(autobotURL), shellSingleQuote(rawToken), shellSingleQuote(models), maxConc)
+./autobot-connector proxy`, shellSingleQuote(autobotURL), shellSingleQuote(rawToken), shellSingleQuote(models), maxConc)
 }
 
 func (s *Server) submitContributeInference(w http.ResponseWriter, r *http.Request) {

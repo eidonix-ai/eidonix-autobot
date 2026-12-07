@@ -18,7 +18,7 @@ import (
 const (
 	tunnelPollTimeout   = 25 * time.Second
 	tunnelReplyGrace    = 3 * time.Second  // brief reconnect grace while a worker re-enters /poll after replying
-	tunnelWorkerLease   = 2 * time.Minute  // max silence for a taken job before worker is no longer counted alive
+	tunnelWorkerLease   = 10 * time.Minute // matches connector proxy localClient timeout so long reasoning turns stay online
 	tunnelMaxReqBytes   = 12 << 20         // 12 MiB raw request body (~16 MiB base64 JSON envelope)
 	tunnelMaxReplyBytes = 32 << 20         // 32 MiB max inference reply body
 	tunnelQueueCap      = 16               // bounded per-provider pending queue
@@ -389,6 +389,9 @@ func (s *Server) inferenceTunnelPoll(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Extend per-request write deadline beyond the 25s long-poll timeout so the HTTP server's
+	// global 30s WriteTimeout never aborts an active connector poll under load.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(45 * time.Second))
 	h := s.infTunnel
 	h.mu.Lock()
 	st := h.stateLocked(key)
@@ -469,6 +472,8 @@ func (s *Server) inferenceTunnelReply(w http.ResponseWriter, r *http.Request) {
 	inf.replying = true
 	h.mu.Unlock()
 
+	// Allow up to 2 minutes to upload large inference replies over WAN links.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(2 * time.Minute))
 	r.Body = http.MaxBytesReader(w, r.Body, tunnelMaxReplyBytes)
 	body, err := io.ReadAll(r.Body)
 

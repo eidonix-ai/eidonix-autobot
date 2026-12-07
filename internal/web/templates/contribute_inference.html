@@ -79,8 +79,11 @@
       <span class="muted">Paste this into your local agent to install and run <code>autobot-connector proxy</code> cleanly (e.g. as a systemd service).</span>
       <button type="button" class="secondary contrib-copy" data-copy="inf-agent-brief">Copy agent brief</button>
     </div>
-    <pre id="inf-agent-brief" class="code">Set up an outbound Autobot inference tunnel using autobot-connector proxy (no open ports):
-1. Build or install autobot-connector from https://github.com/eidonix-ai/eidonix-autobot (`go build ./cmd/autobot-connector`).
+    <pre id="inf-agent-brief" class="code">Set up an outbound Autobot inference tunnel using autobot-connector proxy (no open ports, no Go or Docker required):
+1. Download the prebuilt static binary for this host (or build from source via `go build ./cmd/autobot-connector` from https://github.com/eidonix-ai/eidonix-autobot):
+   OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+   ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+   curl -fsSL "https://github.com/eidonix-ai/eidonix-autobot/releases/latest/download/autobot-connector-${OS}-${ARCH}" -o /usr/local/bin/autobot-connector && chmod +x /usr/local/bin/autobot-connector
 2. Store INFERENCE_TOKEN=&lt;MY_TOKEN&gt; (and optional LOCAL_API_KEY if your local server requires auth) in a chmod 600 env file.
 3. Configure AUTOBOT_URL={{.AutobotURL}}, LOCAL_ENDPOINT=http://127.0.0.1:8000/v1 (pointing at my local OpenAI-compatible server), ALLOWED_MODELS={{.CreatedInference.Models}}, MAX_CONCURRENT={{.CreatedInference.MaxConcurrent}}.
 4. Run `autobot-connector proxy` (optionally as a systemd unit). It will wait safely for administrator approval and forward only /models and /chat/completions for the allowed models.</pre>
