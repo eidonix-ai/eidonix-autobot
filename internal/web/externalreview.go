@@ -57,6 +57,13 @@ func (s *Server) externalReviewStep(ctx context.Context, rs *runState, n workflo
 	if lease <= 0 {
 		lease = 20
 	}
+	allowedModels := er.AllowedModels
+	if reqModel := strings.TrimSpace(rs.builtIn["run:requested_model"]); reqModel != "" {
+		allowedModels = reqModel
+	}
+	if steering := strings.TrimSpace(rs.builtIn["run:question"]); steering != "" && !strings.Contains(er.Instruction, "{run:question}") {
+		instruction = strings.TrimSpace(instruction) + "\n\n## Maintainer Steering\n" + steering
+	}
 	_, err := s.st.OpenReviewJob(store.ReviewJob{
 		WorkspaceID:   rs.ws.ID,
 		RunID:         rs.run.ID,
@@ -68,7 +75,7 @@ func (s *Server) externalReviewStep(ctx context.Context, rs *runState, n workflo
 		Title:         title,
 		Instruction:   instruction,
 		Goal:          goal,
-		AllowedModels: er.AllowedModels,
+		AllowedModels: allowedModels,
 		LeaseMinutes:  lease,
 		ExpiresAt:     time.Now().Add(time.Duration(hours) * time.Hour),
 	})

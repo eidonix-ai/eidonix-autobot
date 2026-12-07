@@ -1647,3 +1647,176 @@ None.
 		t.Fatalf("expected red Blockers:2 stat, got %+v", cardCR.Findings)
 	}
 }
+
+// TestMergeReadyFollowUpModelPinning verifies that /merge-ready exposes active frontier reviewer
+// models (with live online counts) in both the Frontier Review and Ask Frontier Follow-up modals,
+// and that selecting a model pins review_jobs.allowed_models on both PRFollowUp and PRSuperReview
+// ExternalReview runs (and appends steering when not already interpolated).
+func TestMergeReadyFollowUpModelPinning(t *testing.T) {
+	e := newEnv(t)
+	gh := &recordingMergeGH{}
+	e.ui.gh = gh
+
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Register two active frontier reviewer tokens: one online gpt-6.2-astra and one online gemini-4-neon.
+	tokAstra, _, err := e.st.CreateReviewerAPIToken(derek, "astra-worker", ws.ID, "astra_dev", "gpt-6.2-astra", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.UpdateReviewerStatus(tokAstra.ID, store.ReviewerStatusUpdate{State: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	tokNeon, _, err := e.st.CreateReviewerAPIToken(derek, "neon-worker", ws.ID, "neon_dev", "gemini-4-neon", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.UpdateReviewerStatus(tokNeon.ID, store.ReviewerStatusUpdate{State: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+	g := workflow.Graph{
+		Defaults: workflow.ModelDefaults{Super: workflow.ModelRef{Model: "gemini-4-neon"}},
+		Nodes: []workflow.Node{
+			{ID: "ev1", Type: "pr_ready", Name: "PR First Ready"},
+			{ID: "mqmain", Type: workflow.MergeQueue, Name: "Merge Queue", Settings: raw(workflow.MergeQueueSettings{
+				ReviewReport: "{input.report}", Trial: false,
+			})},
+			{ID: "sr1", Type: workflow.PRSuperReview, Name: "PR Super Review"},
+			{ID: "exsr", Type: workflow.ExternalReview, Name: "Frontier Final Review", Settings: raw(workflow.ExternalReviewSettings{
+				AllowedModels: "gemini-4-neon, gpt-6.2-astra",
+				Instruction:   "Perform a full frontier review.",
+				TimeoutHours:  6,
+				LeaseMinutes:  20,
+			})},
+			{ID: "fu1", Type: workflow.PRFollowUp, Name: "PR Follow-up"},
+			{ID: "exfu", Type: workflow.ExternalReview, Name: "Frontier Follow-up", Settings: raw(workflow.ExternalReviewSettings{
+				AllowedModels: "gemini-4-neon, gpt-6.2-astra",
+				Instruction:   "Answer the maintainer follow-up: {run:question}",
+				TimeoutHours:  6,
+				LeaseMinutes:  20,
+			})},
+		},
+		Links: []workflow.Link{
+			{From: "ev1", Out: "out", To: "mqmain", In: "in"},
+			{From: "sr1", Out: "out", To: "exsr", In: "in"},
+			{From: "fu1", Out: "out", To: "exfu", In: "in"},
+		},
+	}
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(raw(g)), derek); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetWorkflowLive(ws.ID, workflow.PR, true, derek); err != nil {
+		t.Fatal(err)
+	}
+
+	// PR #96: already reviewed by gemini-4-neon (shows Ask Frontier Follow-up).
+	seedPRReview(t, e, ws, 96, struct {
+		title, author, association, headSHA, reviewedSHA string
+		draft                                            bool
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
+		finalModel, lensModel, superModel                string
+	}{
+		title: "Optimize ring attention", author: "alice", association: "MEMBER",
+		headSHA: "sha96", reviewedSHA: "sha96",
+		summary:    "### Recommendation: Ready To Merge\n\nClean.",
+		risk:       "Low",
+		finalModel: "gemini-4-neon",
+	})
+	// PR #97: reviewed by local DeepSeek (shows Frontier Review).
+	seedPRReview(t, e, ws, 97, struct {
+		title, author, association, headSHA, reviewedSHA string
+		draft                                            bool
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
+		finalModel, lensModel, superModel                string
+	}{
+		title: "Add FP4 GEMM tile", author: "bob", association: "CONTRIBUTOR",
+		headSHA: "sha97", reviewedSHA: "sha97",
+		summary:    "### Recommendation: Ready To Merge\n\nClean.",
+		risk:       "Medium",
+		finalModel: "deepseek-4.1-flash-1017",
+	})
+	gh.conflicts = []github.OpenPRConflict{
+		{Number: 96, Title: "Optimize ring attention", Author: "alice", HeadSHA: "sha96", BaseRef: "main", Mergeable: "MERGEABLE"},
+		{Number: 97, Title: "Add FP4 GEMM tile", Author: "bob", HeadSHA: "sha97", BaseRef: "main", Mergeable: "MERGEABLE"},
+	}
+
+	c := e.signIn("derek")
+	code, body := c.get("/w/o/r/merge-ready")
+	if code != http.StatusOK {
+		t.Fatalf("GET /merge-ready: %d", code)
+	}
+	for _, want := range []string{
+		`<select name="model">`,
+		`Any available frontier reviewer`,
+		`gpt-6.2-astra (1 online)`,
+		`gemini-4-neon (1 online)`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("GET /merge-ready missing %q", want)
+		}
+	}
+
+	// 1. Follow-up pinned to gpt-6.2-astra opens a review_job restricted to gpt-6.2-astra.
+	pcode, loc, _ := c.post("/w/o/r/merge-ready/96/followup", url.Values{
+		"csrf":     {c.csrf()},
+		"from":     {"/w/o/r/merge-ready"},
+		"model":    {"gpt-6.2-astra"},
+		"question": {"Check ring wrap-around boundary."},
+	})
+	if pcode != http.StatusSeeOther || !strings.Contains(loc, "/w/o/r/workflow-runs/") {
+		t.Fatalf("POST followup: code=%d loc=%q", pcode, loc)
+	}
+	var fuJob store.ReviewJob
+	waitFor(t, "followup review job opened", func() bool {
+		jobs, _ := e.st.ListReviewJobs(ws.ID, "open", 10)
+		for _, j := range jobs {
+			if j.ItemNumber == 96 {
+				fuJob = j
+				return true
+			}
+		}
+		return false
+	})
+	if fuJob.AllowedModels != "gpt-6.2-astra" {
+		t.Fatalf("followup job AllowedModels = %q, want %q", fuJob.AllowedModels, "gpt-6.2-astra")
+	}
+	if !strings.Contains(fuJob.Instruction, "Check ring wrap-around boundary.") {
+		t.Fatalf("followup job instruction missing question: %q", fuJob.Instruction)
+	}
+
+	// 2. Steered Frontier Review pinned to gpt-6.2-astra opens an ExternalReview job with AllowedModels + steering.
+	scode, sloc, _ := c.post("/w/o/r/merge-ready/97/super-review", url.Values{
+		"csrf":     {c.csrf()},
+		"from":     {"/w/o/r/merge-ready"},
+		"model":    {"gpt-6.2-astra"},
+		"steering": {"Audit warp divergence on tail K."},
+	})
+	if scode != http.StatusSeeOther || !strings.Contains(sloc, "/w/o/r/workflow-runs/") {
+		t.Fatalf("POST super-review: code=%d loc=%q", scode, sloc)
+	}
+	var srJob store.ReviewJob
+	waitFor(t, "super-review job opened", func() bool {
+		jobs, _ := e.st.ListReviewJobs(ws.ID, "open", 10)
+		for _, j := range jobs {
+			if j.ItemNumber == 97 {
+				srJob = j
+				return true
+			}
+		}
+		return false
+	})
+	if srJob.AllowedModels != "gpt-6.2-astra" {
+		t.Fatalf("super-review job AllowedModels = %q, want %q", srJob.AllowedModels, "gpt-6.2-astra")
+	}
+	if !strings.Contains(srJob.Instruction, "## Maintainer Steering\nAudit warp divergence on tail K.") {
+		t.Fatalf("super-review job instruction missing Maintainer Steering: %q", srJob.Instruction)
+	}
+}

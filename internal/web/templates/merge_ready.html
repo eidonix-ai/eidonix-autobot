@@ -466,6 +466,17 @@
     </header>
     <div class="mr-modal-body">
       <p class="hint">Optionally add steering instructions to focus the Frontier Review on specific risks, files, or questions (or leave blank for a standard deep re-adjudication). Autobot will append your guidance directly to the reviewer's prompt and run it fresh.</p>
+      {{if .FrontierModelOptions}}
+      <label class="mr-modal-field">
+        <span>Frontier reviewer model</span>
+        <select name="model">
+          <option value="">Any available frontier reviewer</option>
+          {{range .FrontierModelOptions}}
+          <option value="{{.Model}}">{{.Model}} ({{.Status}})</option>
+          {{end}}
+        </select>
+      </label>
+      {{end}}
       <div class="mr-modal-presets" aria-label="Quick steering">
         <button type="button" data-frontier-preset="Verify memory safety, pointer lifetimes, and edge cases.">Memory safety &amp; edge cases</button>
         <button type="button" data-frontier-preset="Check hot-path performance regressions and allocation overhead.">Hot-path performance</button>
@@ -491,6 +502,17 @@
     </header>
     <div class="mr-modal-body">
       <p class="hint">Ask a targeted follow-up question for your Pull Request canvas's <strong>PR Follow-up</strong> chain to investigate against this PR and the codebase. The answer is appended as a new collapsible drawer on this card without overwriting the existing review or posting to GitHub.</p>
+      {{if .FrontierModelOptions}}
+      <label class="mr-modal-field">
+        <span>Frontier reviewer model</span>
+        <select name="model">
+          <option value="">Any available frontier reviewer</option>
+          {{range .FrontierModelOptions}}
+          <option value="{{.Model}}">{{.Model}} ({{.Status}})</option>
+          {{end}}
+        </select>
+      </label>
+      {{end}}
       <div class="mr-modal-presets" aria-label="Quick follow-up prompts">
         <button type="button" data-followup-preset="Investigate interactions with adjacent subsystems and callers across the repository.">Cross-subsystem impact</button>
         <button type="button" data-followup-preset="Trace edge cases, concurrency races, and failure/shutdown paths.">Edge cases &amp; races</button>

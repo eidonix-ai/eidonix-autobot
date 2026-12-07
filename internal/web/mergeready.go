@@ -2100,6 +2100,56 @@ func (s *Server) runMergeReadyRefresh(w http.ResponseWriter, r *http.Request, de
 	http.Redirect(w, r, back+sep+"notice="+url.QueryEscape(msg), http.StatusSeeOther)
 }
 
+type frontierModelOpt struct {
+	Model  string
+	Online int
+	Total  int
+	Status string
+}
+
+// frontierModelOptions returns the distinct frontier reviewer models configured for workspaces
+// allIDs, annotated with how many reviewers are currently online/accepting jobs vs configured.
+func (s *Server) frontierModelOptions(allIDs []int64) []frontierModelOpt {
+	toks, err := s.st.ActiveReviewerTokens(allIDs)
+	if err != nil || len(toks) == 0 {
+		return nil
+	}
+	nowT := s.clockNow()
+	byModel := map[string]*frontierModelOpt{}
+	for _, tok := range toks {
+		m := strings.TrimSpace(tok.ReviewerModel)
+		if m == "" {
+			continue
+		}
+		opt := byModel[m]
+		if opt == nil {
+			opt = &frontierModelOpt{Model: m}
+			byModel[m] = opt
+		}
+		opt.Total++
+		st := formatReviewerStatus(tok, 0, nowT)
+		if st.Tone == "ok" || st.Tone == "busy" {
+			opt.Online++
+		}
+	}
+	out := make([]frontierModelOpt, 0, len(byModel))
+	for _, opt := range byModel {
+		if opt.Online > 0 {
+			opt.Status = fmt.Sprintf("%d online", opt.Online)
+		} else {
+			opt.Status = fmt.Sprintf("%d configured, offline", opt.Total)
+		}
+		out = append(out, *opt)
+	}
+	slices.SortFunc(out, func(a, b frontierModelOpt) int {
+		if a.Online != b.Online {
+			return b.Online - a.Online
+		}
+		return strings.Compare(strings.ToLower(a.Model), strings.ToLower(b.Model))
+	})
+	return out
+}
+
 func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single *store.Workspace, allWSS []store.Workspace) {
 	q := r.URL.Query()
 	filterWS := strings.TrimSpace(q.Get("ws"))
@@ -2453,10 +2503,11 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		"AllTabURL":              mergeFilterURL(basePath, "all", filterWS, filterLabel),
 		"AllReposURL":            mergeFilterURL(basePath, show, "", filterLabel),
 		"ClearFiltersURL":        mergeFilterURL(basePath, show, "", ""),
-		"RepoChips":              repoChips,
-		"TagChips":               tagChips,
-		"Notice":                 q.Get("notice"),
-		"Error":                  q.Get("error"),
+		"RepoChips":            repoChips,
+		"TagChips":             tagChips,
+		"FrontierModelOptions": s.frontierModelOptions(allIDs),
+		"Notice":               q.Get("notice"),
+		"Error":                q.Get("error"),
 	}
 	s.render(w, r, http.StatusOK, "merge_ready.html", data)
 }
@@ -2945,7 +2996,8 @@ func (s *Server) triggerMergeReadySuperReview(w http.ResponseWriter, r *http.Req
 		http.Redirect(w, r, back+sep+"error="+url.QueryEscape(msg), http.StatusSeeOther)
 	}
 	steering := strings.TrimSpace(r.PostForm.Get("steering"))
-	newRunID, err := s.startSuperReviewForPR(r.Context(), ws, num, me(r).Username, steering)
+	reqModel := strings.TrimSpace(r.PostForm.Get("model"))
+	newRunID, err := s.startSuperReviewForPR(r.Context(), ws, num, me(r).Username, steering, reqModel)
 	if err != nil {
 		redirectErr(err.Error())
 		return
@@ -2995,18 +3047,23 @@ func (s *Server) triggerMergeReadyFollowUp(w http.ResponseWriter, r *http.Reques
 		redirectWith("error", "No linked PR Follow-up block is configured on this workspace's live Pull Request workflow canvas.")
 		return
 	}
-	newRunID, err := s.startPRFollowUpWorkflow(r.Context(), ws, eventNode, num, question, me(r).Username, me(r))
+	reqModel := strings.TrimSpace(r.PostForm.Get("model"))
+	newRunID, err := s.startPRFollowUpWorkflow(r.Context(), ws, eventNode, num, question, me(r).Username, reqModel, me(r))
 	if err != nil {
 		redirectWith("error", err.Error())
 		return
 	}
 	if c, cerr := s.st.CaseByNumber(ws.ID, num); cerr == nil && c != nil {
 		superRef, _ := s.workspaceSuperModel(ws)
+		displayModel := reqModel
+		if displayModel == "" {
+			displayModel = superRef.Model
+		}
 		_ = s.upsertFollowUp(c.UUID, eventNode, frontierFollowUp{
 			RunID:     newRunID,
 			Question:  question,
 			AskedBy:   me(r).Username,
-			Model:     superRef.Model,
+			Model:     displayModel,
 			Status:    "running",
 			CreatedAt: s.clockNow().UTC(),
 		})
@@ -3016,8 +3073,34 @@ func (s *Server) triggerMergeReadyFollowUp(w http.ResponseWriter, r *http.Reques
 }
 
 // startSuperReviewForPR finds the latest completed PR review run on (ws, num) and triggers a fast
-// Super Agent re-adjudication using the workflow's configured Super Agent model and optional steering.
-func (s *Server) startSuperReviewForPR(ctx context.Context, ws *store.Workspace, num int, requestedBy, steering string) (int64, error) {
+// Super Agent re-adjudication using the workflow's configured Super Agent model (or requested
+// external frontier reviewer model when PRSuperReview routes into ExternalReview) and optional steering.
+func (s *Server) startSuperReviewForPR(ctx context.Context, ws *store.Workspace, num int, requestedBy, steering, requestedModel string) (int64, error) {
+	// If the workspace's live PR canvas routes PRSuperReview into an ExternalReview block (community
+	// frontier reviewers), launch it directly on the live canvas with optional steering & model pin.
+	if wf, curG, lerr := s.loadWorkflow(ws, workflow.PR); lerr == nil && wf != nil && wf.Live {
+		escID := ""
+		for _, n := range curG.Nodes {
+			if n.Type == workflow.PRSuperReview {
+				escID = n.ID
+				break
+			}
+		}
+		if escID != "" {
+			hasExt := false
+			for rid := range curG.ReachableFrom(escID) {
+				for _, n := range curG.Nodes {
+					if n.ID == rid && n.Type == workflow.ExternalReview {
+						hasExt = true
+						break
+					}
+				}
+			}
+			if hasExt {
+				return s.startExternalSuperReview(ctx, ws, curG, escID, num, requestedBy, steering, requestedModel)
+			}
+		}
+	}
 	it, err := s.st.MergeReadyPR(ws.ID, num)
 	if err != nil || it.LatestRunID == 0 {
 		return 0, fmt.Errorf("no completed review run found for PR #%d to escalate", num)
@@ -3124,6 +3207,73 @@ func (s *Server) startSuperReviewForPR(ctx context.Context, ws *store.Workspace,
 		return 0, fmt.Errorf("could not locate the review step on run #%d to escalate", src.ID)
 	}
 	return s.launchSuperReviewSteered(ctx, ws, src, g, escID, targetID, superRef, requestedBy, steering)
+}
+
+func (s *Server) startExternalSuperReview(ctx context.Context, ws *store.Workspace, g workflow.Graph, escID string, number int, requestedBy, steering, requestedModel string) (int64, error) {
+	it, err := s.loadItem(ctx, ws, workflow.PR, number)
+	if err != nil {
+		return 0, err
+	}
+	s.refreshIndexedItem(ctx, ws, it)
+	rs := &runState{ws: ws, g: g, it: it, builtIn: it.values(ws), tags: map[string]string{}}
+	rs.builtIn["repo:opt_out"] = s.optOut(ws)
+	if steering != "" {
+		rs.builtIn["run:question"] = steering
+	}
+	rs.builtIn["run:requested_by"] = requestedBy
+	if requestedModel != "" {
+		rs.builtIn["run:requested_model"] = requestedModel
+	}
+	if c, cerr := s.st.CaseByNumber(ws.ID, number); cerr == nil {
+		if rs.tags, err = s.st.CaseValues(c.UUID); err != nil {
+			return 0, err
+		}
+		restoreRunPatch(rs)
+	}
+	if c, cerr := s.st.Charter(ws.ID, 0); cerr == nil {
+		rs.builtIn["charter"] = c.Body
+	}
+	rs.builtIn["machines"] = s.machinesSummary(ws)
+	graphBytes, _ := json.Marshal(g)
+	ids := make([]string, 0, len(g.Nodes))
+	for _, n := range g.Nodes {
+		ids = append(ids, n.ID)
+	}
+	trigBytes, _ := json.Marshal(followUpTrigger{Question: steering, RequestedBy: requestedBy, RequestedModel: requestedModel})
+	headSHA := ""
+	if it.pr != nil {
+		headSHA = it.pr.HeadSHA
+	}
+	note := fmt.Sprintf("Frontier review requested by %s", requestedBy)
+	if requestedModel != "" {
+		note += fmt.Sprintf(" (model: %s)", requestedModel)
+	}
+	r := store.WorkflowRun{
+		WorkspaceID: ws.ID,
+		Kind:        workflow.PR,
+		EventNode:   escID,
+		Item:        number,
+		HeadSHA:     headSHA,
+		TriggerData: string(trigBytes),
+		Graph:       string(graphBytes),
+		Note:        note,
+	}
+	id, queued, err := s.admit(r, ids, nil)
+	if err != nil {
+		return 0, err
+	}
+	if queued {
+		return id, nil
+	}
+	run, err := s.st.WorkflowRun(id)
+	if err != nil {
+		s.st.FinishWorkflowRun(id, "failed")
+		s.releaseSlot(id)
+		return 0, err
+	}
+	rs.run = run
+	s.launch(rs)
+	return id, nil
 }
 
 const (

@@ -532,9 +532,12 @@ func (s *Server) drive(rs *runState) {
 	rs.builtIn["run:has_value_prop"] = hasCompletedValueProp(rs.tags)
 	if rs.run.TriggerData != "" {
 		var ft followUpTrigger
-		if json.Unmarshal([]byte(rs.run.TriggerData), &ft) == nil && (ft.Question != "" || ft.RequestedBy != "") {
+		if json.Unmarshal([]byte(rs.run.TriggerData), &ft) == nil && (ft.Question != "" || ft.RequestedBy != "" || ft.RequestedModel != "") {
 			rs.builtIn["run:question"] = ft.Question
 			rs.builtIn["run:requested_by"] = ft.RequestedBy
+			if ft.RequestedModel != "" {
+				rs.builtIn["run:requested_model"] = ft.RequestedModel
+			}
 		}
 	}
 	if rs.builtIn["test:recommendation"] == "" {

@@ -15,6 +15,8 @@
         if (titleEl) titleEl.textContent = btn.dataset.heading || opts.defaultTitle;
         if (subEl) subEl.textContent = btn.dataset.prTitle || '';
         if (inputEl) inputEl.value = '';
+        const modelSel = form.querySelector('select[name="model"]');
+        if (modelSel) modelSel.value = '';
         if (submitBtn) {
           submitBtn.disabled = false;
           submitBtn.textContent = opts.submitLabel;

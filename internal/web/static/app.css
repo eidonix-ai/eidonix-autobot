@@ -777,6 +777,8 @@ dialog.mr-modal::backdrop { background: rgba(0, 0, 0, 0.58); backdrop-filter: bl
 .mr-modal-head p { margin: 0.2rem 0 0; font-size: 0.85rem; color: var(--muted); }
 .mr-modal-body { padding: 1rem 1.15rem; display: grid; gap: 0.75rem; }
 .mr-modal-body p.hint { margin: 0; font-size: 0.88rem; line-height: 1.45; }
+.mr-modal-field { display: grid; gap: 0.3rem; font-size: 0.85rem; }
+.mr-modal-field span { font-weight: 600; color: var(--muted); }
 .mr-modal-presets { display: flex; flex-wrap: wrap; gap: 0.4rem; }
 .mr-modal-presets button { padding: 0.22rem 0.6rem; font-size: 0.8rem; border-radius: 999px; background: var(--bg); color: var(--text); border: 1px solid var(--line); }
 .mr-modal-presets button:hover { border-color: var(--accent); color: var(--accent); }

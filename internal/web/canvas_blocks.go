@@ -48,8 +48,9 @@ func (s *Server) discordChannelsForWorkspace(ctx context.Context, ws *store.Work
 // followUpTrigger is stored in workflow_runs.trigger_data for PR Follow-up runs started from the
 // Merge Ready "Ask Frontier Follow-up" modal so {run:question} and {run:requested_by} survive queueing/retries.
 type followUpTrigger struct {
-	Question    string `json:"question,omitempty"`
-	RequestedBy string `json:"requested_by,omitempty"`
+	Question       string `json:"question,omitempty"`
+	RequestedBy    string `json:"requested_by,omitempty"`
+	RequestedModel string `json:"requested_model,omitempty"`
 }
 
 // frontierFollowUp is one additive follow-up Q&A entry stored in case_values['merge_ready:followups'].
@@ -145,8 +146,9 @@ func (s *Server) findFollowUpEventNode(ws *store.Workspace) string {
 }
 
 // startPRFollowUpWorkflow starts a live PR workflow run from a canvas PR Follow-up event block,
-// passing the maintainer's question via trigger_data ({run:question}, {run:requested_by}).
-func (s *Server) startPRFollowUpWorkflow(ctx context.Context, ws *store.Workspace, eventNode string, number int, question, requestedBy string, by *store.User) (int64, error) {
+// passing the maintainer's question via trigger_data ({run:question}, {run:requested_by},
+// {run:requested_model}).
+func (s *Server) startPRFollowUpWorkflow(ctx context.Context, ws *store.Workspace, eventNode string, number int, question, requestedBy, requestedModel string, by *store.User) (int64, error) {
 	_, g, err := s.loadWorkflow(ws, workflow.PR)
 	if err != nil {
 		return 0, err
@@ -170,6 +172,9 @@ func (s *Server) startPRFollowUpWorkflow(ctx context.Context, ws *store.Workspac
 	rs.builtIn["repo:opt_out"] = s.optOut(ws)
 	rs.builtIn["run:question"] = question
 	rs.builtIn["run:requested_by"] = requestedBy
+	if requestedModel != "" {
+		rs.builtIn["run:requested_model"] = requestedModel
+	}
 	if c, cerr := s.st.CaseByNumber(ws.ID, number); cerr == nil {
 		if rs.tags, err = s.st.CaseValues(c.UUID); err != nil {
 			return 0, err
@@ -185,7 +190,7 @@ func (s *Server) startPRFollowUpWorkflow(ctx context.Context, ws *store.Workspac
 	for _, n := range g.Nodes {
 		ids = append(ids, n.ID)
 	}
-	trigBytes, _ := json.Marshal(followUpTrigger{Question: question, RequestedBy: requestedBy})
+	trigBytes, _ := json.Marshal(followUpTrigger{Question: question, RequestedBy: requestedBy, RequestedModel: requestedModel})
 	excerpt := strings.Join(strings.Fields(question), " ")
 	if len(excerpt) > 120 {
 		excerpt = excerpt[:117] + "…"
