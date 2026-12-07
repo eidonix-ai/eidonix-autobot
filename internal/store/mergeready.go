@@ -325,7 +325,7 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 		SUBSTR(q.test_report, 1, 320), q.test_report_sha, q.test_outcome, q.post_test_risk,
 		(lower(q.review_report) LIKE '%maintainer sign-off%' OR lower(q.review_report) LIKE '%owner sign-off%'
 		 OR lower(q.review_report) LIKE '%maintainer decision%' OR lower(q.review_report) LIKE '%owner decision%'
-		 OR (lower(q.review_report) LIKE '%charter%' AND lower(q.review_report) LIKE '%exception%'))
+		 OR lower(q.review_report) LIKE '%maintainer design decision%' OR lower(q.review_report) LIKE '%charter exception%')
 		FROM pr_queue_state q
 		JOIN items i ON i.workspace_id = q.workspace_id AND i.number = q.number
 		WHERE q.workspace_id IN (`+placeholders+`) AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0`, args...)

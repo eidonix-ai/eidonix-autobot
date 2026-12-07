@@ -50,7 +50,9 @@ type ownerDecisionCard struct {
 	MergeRisk     string
 	MergeRiskTone string
 	Excerpt       string
+	SummaryHTML   template.HTML
 	PRURL         string
+	ValuePropURL  string
 	CaseURL       string
 	RunURL        string
 	DecisionURL   string
@@ -189,26 +191,114 @@ func truncateText(s string, maxLen int) string {
 	return strings.TrimRight(cut, ".,;:- ") + "…"
 }
 
-// extractOwnerDecisionExcerpt pulls the most relevant sentence/bullet from a review report explaining
-// why maintainer/owner sign-off or a charter exception was requested.
+// extractOwnerDecisionExcerpt extracts the exact plain-text sentence(s) from a review report
+// stating what the owner/maintainer is being asked to decide (preferring actionable Blockers /
+// Should Fix / Fix bullets over opening boilerplate). Returns "" if no explicit owner-decision
+// sentence is present so false positives are dropped cleanly.
 func extractOwnerDecisionExcerpt(report string) string {
-	needles := []string{"maintainer sign-off", "owner sign-off", "maintainer decision", "owner decision", "charter exception", "charter"}
-	for _, raw := range strings.Split(report, "\n") {
-		line := cleanInlineMD(strings.TrimLeft(strings.TrimSpace(raw), "#-*•> "))
-		if len(line) < 15 {
-			continue
-		}
-		low := strings.ToLower(line)
+	needles := []string{
+		"maintainer sign-off",
+		"owner sign-off",
+		"maintainer decision",
+		"owner decision",
+		"maintainer design decision",
+		"charter exception",
+	}
+	matchesNeedle := func(s string) bool {
+		low := strings.ToLower(s)
 		for _, nd := range needles {
 			if strings.Contains(low, nd) {
-				if nd == "charter" && !strings.Contains(low, "exception") && !strings.Contains(low, "sign-off") {
+				return true
+			}
+		}
+		return false
+	}
+	splitSentences := func(line string) []string {
+		var out []string
+		start := 0
+		for i := 0; i < len(line); i++ {
+			if (line[i] == '.' || line[i] == '?' || line[i] == '!') && (i+1 == len(line) || line[i+1] == ' ') {
+				// Avoid splitting inside file extensions/paths like "schema.rs" or "docs/cli-design.md".
+				if i+1 < len(line) && line[i+1] != ' ' {
 					continue
 				}
-				return truncateText(line, 320)
+				seg := strings.TrimSpace(line[start : i+1])
+				if seg != "" {
+					out = append(out, seg)
+				}
+				start = i + 1
+			}
+		}
+		if rest := strings.TrimSpace(line[start:]); rest != "" {
+			out = append(out, rest)
+		}
+		return out
+	}
+
+	var preferred, fallback []string
+	seen := map[string]bool{}
+	inDetailSection := false
+	for _, raw := range strings.Split(report, "\n") {
+		trim := strings.TrimSpace(raw)
+		if trim == "" {
+			continue
+		}
+		if strings.HasPrefix(trim, "#") {
+			hdr := strings.ToLower(trim)
+			if strings.Contains(hdr, "blocker") || strings.Contains(hdr, "should fix") || strings.Contains(hdr, "decision") || strings.Contains(hdr, "sign-off") {
+				inDetailSection = true
+			} else if strings.Contains(hdr, "recommendation") {
+				inDetailSection = false
+			}
+			continue
+		}
+		cleaned := cleanInlineMD(strings.TrimLeft(trim, "-*•> "))
+		if len(cleaned) < 15 || !matchesNeedle(cleaned) {
+			continue
+		}
+		// Strip leading numbered list marker ("1. ", "2. ") and leading "Fix: " label for cleaner reading.
+		if dot := strings.Index(cleaned, ". "); dot > 0 && dot <= 3 {
+			allDigits := true
+			for _, r := range cleaned[:dot] {
+				if r < '0' || r > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				cleaned = strings.TrimSpace(cleaned[dot+2:])
+			}
+		}
+		for _, sent := range splitSentences(cleaned) {
+			if !matchesNeedle(sent) || len(sent) < 15 {
+				continue
+			}
+			sent = strings.TrimPrefix(sent, "Fix: ")
+			sent = strings.TrimPrefix(sent, "[WARN] ")
+			sent = strings.TrimPrefix(sent, "[FAIL] ")
+			key := strings.ToLower(sent)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			if inDetailSection || strings.HasPrefix(trim, "-") || strings.HasPrefix(trim, "*") {
+				preferred = append(preferred, sent)
+			} else {
+				fallback = append(fallback, sent)
 			}
 		}
 	}
-	return truncateText(cleanInlineMD(report), 260)
+	chosen := preferred
+	if len(chosen) == 0 {
+		chosen = fallback
+	}
+	if len(chosen) == 0 {
+		return ""
+	}
+	if len(chosen) > 2 {
+		chosen = chosen[:2]
+	}
+	return truncateText(strings.Join(chosen, " "), 420)
 }
 
 func formatExpiresIn(exp, nowT time.Time) string {

@@ -75,13 +75,25 @@
 {{end}}
 
 {{if and (eq .Show "decisions") (not .FilterQuery)}}
-  {{if and (not .PendingApprovals) (not .OwnerDecisions) (not .PendingTests)}}
+  <div class="mr-filter-row dec-subfilter" aria-label="Decision type filter">
+    <span class="mr-filter-lbl">Decision</span>
+    <a class="mr-chip{{if eq .DecisionType ""}} active{{end}}" href="{{.DecisionAllURL}}">All decisions <span class="cnt">{{.DecisionsCount}}</span></a>
+    <a class="mr-chip{{if eq .DecisionType "approvals"}} active{{end}}" href="{{.DecisionApprovalsURL}}">Workflow approvals <span class="cnt">{{.DecisionApprovalCount}}</span></a>
+    <a class="mr-chip{{if eq .DecisionType "owner"}} active{{end}}" href="{{.DecisionOwnerURL}}">Owner adjudications <span class="cnt">{{.DecisionOwnerCount}}</span></a>
+    <a class="mr-chip{{if eq .DecisionType "testing"}} active{{end}}" href="{{.DecisionTestingURL}}">Hardware testing <span class="cnt">{{.DecisionTestCount}}</span></a>
+  </div>
+
+  {{$showApprovals := and (or (eq .DecisionType "") (eq .DecisionType "approvals")) (gt (len .PendingApprovals) 0)}}
+  {{$showOwner := and (or (eq .DecisionType "") (eq .DecisionType "owner")) (gt (len .OwnerDecisions) 0)}}
+  {{$showTests := and (or (eq .DecisionType "") (eq .DecisionType "testing")) (gt (len .PendingTests) 0)}}
+
+  {{if and (not $showApprovals) (not $showOwner) (not $showTests)}}
   <section class="panel">
-    <p class="muted">All clear — no pending workflow approvals, owner adjudications, or optional hardware test recommendations{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}.</p>
+    <p class="muted">All clear — no pending {{if eq .DecisionType "approvals"}}workflow approvals{{else if eq .DecisionType "owner"}}owner adjudications{{else if eq .DecisionType "testing"}}hardware test recommendations{{else}}workflow approvals, owner adjudications, or optional hardware test recommendations{{end}}{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}.</p>
   </section>
   {{end}}
 
-  {{if .PendingApprovals}}
+  {{if $showApprovals}}
   <section class="dec-section" aria-label="Workflow approvals">
     <h2 class="dec-section-title">Workflow Approvals &amp; Escalations <span class="count">({{len .PendingApprovals}})</span></h2>
     {{range .PendingApprovals}}
@@ -122,7 +134,7 @@
   </section>
   {{end}}
 
-  {{if .OwnerDecisions}}
+  {{if $showOwner}}
   <section class="dec-section" aria-label="Owner sign-off decisions">
     <h2 class="dec-section-title">Owner Sign-Off &amp; Scope Adjudications <span class="count">({{len .OwnerDecisions}})</span></h2>
     {{range .OwnerDecisions}}
@@ -135,12 +147,19 @@
         <div class="dec-card-meta">
           {{if .MergeRisk}}<span class="sc-pill {{.MergeRiskTone}}">{{.MergeRisk}}</span>{{end}}
           {{if .VerdictLabel}}<span class="muted">{{.VerdictLabel}}</span>{{end}}
+          {{if .ValuePropURL}}<a href="{{.ValuePropURL}}">Value Prop</a>{{end}}
           <a href="{{.CaseURL}}">Case File</a>
-          {{if .RunURL}}<a href="{{.RunURL}}">Run</a>{{end}}
+          {{if .RunURL}}<a href="{{.RunURL}}">Review Run</a>{{end}}
         </div>
       </header>
       <div class="dec-card-body">
-        <p class="dec-excerpt">{{.Excerpt}}</p>
+        <p class="dec-excerpt"><strong>Decision needed:</strong> {{.Excerpt}}</p>
+        {{if .SummaryHTML}}
+        <details class="dec-details">
+          <summary>Full review summary</summary>
+          <div class="dec-details-body">{{.SummaryHTML}}</div>
+        </details>
+        {{end}}
       </div>
       <form method="post" action="{{.DecisionURL}}" class="dec-form">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
@@ -161,7 +180,7 @@
   </section>
   {{end}}
 
-  {{if .PendingTests}}
+  {{if $showTests}}
   <section class="dec-section" aria-label="Recommended hardware tests">
     <h2 class="dec-section-title">Recommended Hardware Tests <span class="count">({{len .PendingTests}})</span></h2>
     {{range .PendingTests}}

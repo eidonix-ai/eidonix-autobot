@@ -814,6 +814,7 @@ dialog.mr-modal::backdrop { background: rgba(0, 0, 0, 0.58); backdrop-filter: bl
 .mr-search-input { flex: 1 1 240px; max-width: 420px; padding: 0.42rem 0.7rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font-size: 0.9rem; }
 .mr-search-banner { margin: 0.5rem 0 0.85rem; padding: 0.5rem 0.85rem; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); font-size: 0.9rem; color: var(--muted); }
 .dec-section { margin: 0.85rem 0 1.4rem; }
+.dec-subfilter { margin: 0.65rem 0 0.85rem; }
 .dec-section-title { font-size: 1rem; margin: 0 0 0.65rem; display: flex; align-items: center; gap: 0.4rem; }
 .dec-section-title .count { color: var(--muted); font-weight: 400; font-size: 0.9rem; }
 .dec-card { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 0.95rem 1.05rem; margin-bottom: 0.75rem; }

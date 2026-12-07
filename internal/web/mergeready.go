@@ -2161,6 +2161,10 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 	filterWS := strings.TrimSpace(q.Get("ws"))
 	filterLabel := strings.TrimSpace(q.Get("label"))
 	searchQ := strings.TrimSpace(q.Get("q"))
+	decisionType := strings.TrimSpace(q.Get("dtype"))
+	if decisionType != "approvals" && decisionType != "owner" && decisionType != "testing" {
+		decisionType = ""
+	}
 	show := strings.TrimSpace(q.Get("show"))
 	if show != "all" && show != "changes" && show != "stale" && show != "blocked" && show != "awaiting_ci" && show != "decisions" {
 		show = "ready"
@@ -2452,6 +2456,10 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 				continue
 			}
 			_ = s.st.EnrichMergeReadyItem(&it)
+			excerpt := extractOwnerDecisionExcerpt(it.ReviewReport)
+			if excerpt == "" {
+				continue
+			}
 			_, vlabel := effectiveMergeVerdict(it)
 			rLabel, rTone := formatMergeRisk(it.MergeRisk)
 			if pr := parsePostReviewRisk(it.ReviewSummary, it.ReviewReport); pr != "" {
@@ -2464,6 +2472,14 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			runURL := ""
 			if it.LatestRunID > 0 {
 				runURL = fmt.Sprintf("%s/workflow-runs/%d", ws.Path(), it.LatestRunID)
+			}
+			vpURL := ""
+			if strings.TrimSpace(it.ValueProp) != "" {
+				vpURL = fmt.Sprintf("%s/cases/%d/value-proposition", ws.Path(), it.Number)
+			}
+			summaryMD := strings.TrimSpace(it.ReviewSummary)
+			if summaryMD == "" {
+				summaryMD = it.ReviewReport
 			}
 			ownerDecisionCards = append(ownerDecisionCards, ownerDecisionCard{
 				WorkspaceID:   it.WorkspaceID,
@@ -2478,8 +2494,10 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 				VerdictLabel:  vlabel,
 				MergeRisk:     rLabel,
 				MergeRiskTone: rTone,
-				Excerpt:       extractOwnerDecisionExcerpt(it.ReviewReport),
+				Excerpt:       excerpt,
+				SummaryHTML:   s.renderMarkdownSafe(summaryMD),
 				PRURL:         fmt.Sprintf("https://github.com/%s/pull/%d", it.WorkspaceName, it.Number),
+				ValuePropURL:  vpURL,
 				CaseURL:       fmt.Sprintf("%s/cases/%d", ws.Path(), it.Number),
 				RunURL:        runURL,
 				DecisionURL:   fmt.Sprintf("%s/merge-ready/%d/decision", ws.Path(), it.Number),
@@ -2648,14 +2666,37 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		tagChips = kept
 	}
 
+	decApprovalCount := len(filteredApprovals)
+	decOwnerCount := len(ownerDecisionItems)
+	decTestCount := len(pendingTestItems)
+	if show == "decisions" && searchQ == "" {
+		decOwnerCount = len(ownerDecisionCards)
+		decisionsCount = decApprovalCount + decOwnerCount + decTestCount
+	}
+	decisionTypeURL := func(dt string) string {
+		u := mergeFilterURL(basePath, "decisions", filterWS, filterLabel, "")
+		if dt != "" {
+			u = appendQueryParam(u, "dtype", dt)
+		}
+		return u
+	}
+
 	data := map[string]any{
-		"Title":                title,
-		"WS":                   single,
-		"Workspaces":           allWSS,
-		"FilterWS":             filterWS,
-		"FilterLabel":          filterLabel,
-		"FilterQuery":          searchQ,
-		"BasePath":             basePath,
+		"Title":                  title,
+		"WS":                     single,
+		"Workspaces":             allWSS,
+		"FilterWS":               filterWS,
+		"FilterLabel":            filterLabel,
+		"FilterQuery":            searchQ,
+		"DecisionType":           decisionType,
+		"DecisionAllURL":         decisionTypeURL(""),
+		"DecisionApprovalsURL":   decisionTypeURL("approvals"),
+		"DecisionOwnerURL":       decisionTypeURL("owner"),
+		"DecisionTestingURL":     decisionTypeURL("testing"),
+		"DecisionApprovalCount":  decApprovalCount,
+		"DecisionOwnerCount":     decOwnerCount,
+		"DecisionTestCount":      decTestCount,
+		"BasePath":               basePath,
 		"RefreshURL":           basePath + "/refresh",
 		"CurrentURL":           r.URL.RequestURI(),
 		"Show":                 show,

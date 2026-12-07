@@ -1861,14 +1861,33 @@ func TestMergeReadySearchAndPendingDecisions(t *testing.T) {
 		ReviewedSHA:   "971f50ef2487b6db58ef0d61acd7986befc9e6f7",
 		RunID:         run829,
 		ReviewedAt:    time.Now().UTC(),
-		ReviewSummary: "### Recommendation: Changes Requested\n\nMissing maintainer sign-off for reversing #262.",
-		ReviewReport:  "### Recommendation: Changes Requested\n\nMissing maintainer sign-off for reversing #262 and live GPU measurements.",
+		ReviewSummary: "### Recommendation: Changes Requested\n\nRound 3 at 166b5b0 cleanly resolved every CPU-addressable Round-2 issue across schema.rs, packed_initializers.rs, and capture.py.",
+		ReviewReport:  "### Recommendation: Changes Requested\n\nRound 3 at 166b5b0 cleanly resolved every CPU-addressable Round-2 issue across schema.rs, packed_initializers.rs, and capture.py with lots of detail that should NOT be used as the decision prompt.\n\n## Blockers\n1. **Record explicit maintainer sign-off for reversing #262 (3919c1db) and bumping format_version to 3.**\n   - **Fix:** Obtain explicit maintainer sign-off on both the #262 retention reversal and v3 format bump before merge.",
 		HasMergeRisk:  true,
 		MergeRisk:     "high",
 		Model:         "gemini-4-neon",
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Seed PR #37 whose review mentions "Charter" and Python "Exception" in unrelated sections — must NOT show as Owner Sign-Off!
+	c37, run37, _ := seedPRReview(t, e, ws, 37, struct {
+		title, author, association, headSHA, reviewedSHA string
+		draft                                            bool
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
+		finalModel, lensModel, superModel                string
+	}{
+		title: "Wire situ_moe into Inkling", author: "bob", association: "CONTRIBUTOR",
+		headSHA: "37373737", reviewedSHA: "37373737",
+		summary: "### Recommendation: Changes Requested\n\nCharter & value fit passed. Fix Python RuntimeException in helper.",
+		risk:    "medium", finalModel: "gemini-4-neon",
+	})
+	_ = e.st.UpsertPRQueueReview(ws.ID, 37, store.PRQueueReviewUpdate{
+		CaseUUID: c37.UUID, ReviewedSHA: "37373737", RunID: run37, ReviewedAt: time.Now().UTC(),
+		ReviewSummary: "### Recommendation: Changes Requested\n\nCharter fit clean.",
+		ReviewReport:  "### Recommendation: Changes Requested\n\n- [PASS] Charter & value fit: aligned.\n\n## Blockers\n1. Avoid broad Exception catch.",
+		Model:         "gemini-4-neon",
+	})
 	if err := e.st.SetPRQueueTestRecommendation(ws.ID, 829, c829.UUID, "166b5b08225c9ceb39354a9938bdb7189130ebc0",
 		"**Optional Test Recommendation — PR #829**\n\n**What to cover (risk hypotheses)**\n- Live ignition export to flare run replay.\n\n**Estimated time**\n~45-75 min\n\n**Hardware required**\n- cn7 only (GB10)"); err != nil {
 		t.Fatal(err)
@@ -1915,7 +1934,7 @@ func TestMergeReadySearchAndPendingDecisions(t *testing.T) {
 		"Bypass Low Value Review",
 		"Add sparse attention helper",
 		"Owner Sign-Off",
-		"Missing maintainer sign-off for reversing #262",
+		"Record explicit maintainer sign-off for reversing #262",
 		"Recommended Hardware Tests",
 		"Live ignition export to flare run replay.",
 		"~45-75 min",
@@ -1925,6 +1944,22 @@ func TestMergeReadySearchAndPendingDecisions(t *testing.T) {
 		if !strings.Contains(decBody, want) {
 			t.Fatalf("?show=decisions missing %q", want)
 		}
+	}
+	if strings.Contains(decBody, "Wire situ_moe into Inkling") {
+		t.Fatalf("PR #37 with unrelated Charter + Exception must NOT appear in Pending decisions")
+	}
+	if strings.Contains(decBody, "Decision needed:</strong> Round 3 at 166b5b0") {
+		t.Fatalf("Owner decision excerpt must show the actionable question, not intro boilerplate")
+	}
+
+	// 2b. Decision sub-filters (?dtype=testing and ?dtype=owner) isolate only the requested section.
+	_, testOnly := c.get("/w/o/r/merge-ready?show=decisions&dtype=testing")
+	if !strings.Contains(testOnly, "Recommended Hardware Tests") || strings.Contains(testOnly, "Owner Sign-Off &amp; Scope Adjudications") || strings.Contains(testOnly, "Workflow Approvals &amp; Escalations") {
+		t.Fatalf("dtype=testing should render only Recommended Hardware Tests")
+	}
+	_, ownerOnly := c.get("/w/o/r/merge-ready?show=decisions&dtype=owner")
+	if !strings.Contains(ownerOnly, "Owner Sign-Off &amp; Scope Adjudications") || strings.Contains(ownerOnly, "Recommended Hardware Tests") {
+		t.Fatalf("dtype=owner should render only Owner Sign-Off & Scope Adjudications")
 	}
 
 	// 3. Record owner decision + amend Charter -> saves to Case File + Charter rev 2 + clears Owner Sign-Off.
