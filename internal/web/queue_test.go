@@ -641,3 +641,39 @@ func TestQueuedRunAdoptsLatestLiveCanvasAndMCPStopRun(t *testing.T) {
 		t.Fatalf("expected updated node ag2 to execute on r2, got steps: %+v", steps2)
 	}
 }
+
+// Resuming a failed run after fixing a broken block on the live canvas must adopt the updated live
+// settings for the failed/reset nodes instead of replaying the old broken snapshot.
+func TestResumeFailedRunAdoptsFixedLiveNodeSettings(t *testing.T) {
+	e := newGateEnv(t, 2)
+	e.gate.openAll()
+
+	// Save v1 with an intentionally broken Agent node (missing rerun setting).
+	brokenAgent := e.agentNode("ag", "Test Rec", func(a *workflow.AgentSettings) {
+		a.Model = workflow.ModelRef{Provider: e.prov.ID, Model: "m"}
+		a.Rerun = "" // invalid -> fails Check() with "choose what a re-run does"
+	})
+	e.saveGraph([]workflow.Node{events[0], brokenAgent}, [2]string{"ev1", "ag"})
+	if err := e.st.SetWorkflowLive(e.ws.ID, workflow.PR, true, e.admin); err != nil {
+		t.Fatal(err)
+	}
+	id := e.startItem("ev1", false)
+	e.waitStatus(id, "failed")
+	if steps, _ := e.st.WorkflowSteps(id); !strings.Contains(steps["ag"].Error, "choose what a re-run does") {
+		t.Fatalf("expected rerun validation failure, got %+v", steps["ag"])
+	}
+
+	// Fix the node on the live canvas.
+	fixedAgent := e.agentNode("ag", "Test Rec", func(a *workflow.AgentSettings) {
+		a.Model = workflow.ModelRef{Provider: e.prov.ID, Model: "m"}
+		a.Rerun = "fresh"
+	})
+	e.saveGraph([]workflow.Node{events[0], fixedAgent}, [2]string{"ev1", "ag"})
+
+	// Click Resume on the failed run: it must adopt fixedAgent's settings and complete!
+	code, _, body := e.b.post("/w/o/r/workflow-runs/"+itoa(id)+"/resume", url.Values{"csrf": {e.b.csrf()}, "from": {"list"}})
+	if code != http.StatusSeeOther {
+		t.Fatalf("POST resume = %d %s", code, body)
+	}
+	e.waitStatus(id, "done")
+}

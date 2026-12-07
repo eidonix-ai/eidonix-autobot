@@ -223,15 +223,31 @@ func (s *Store) RequeueStartRetry(id int64, eventNode string, retryCount int, re
 
 // ResumeFailedRun puts a failed or stopped non-dry run back into the queue, resetting only the
 // named unfinished/failed/downstream-skipped steps to pending so completed work is preserved.
+// ResumeFailedRun resets a failed or stopped non-dry-run workflow run back to queued and clears
+// the specified failed/stopped/downstream-skipped steps so they re-run from the point of failure.
 func (s *Store) ResumeFailedRun(id int64, resetNodes []string) (bool, error) {
+	return s.ResumeFailedRunWithGraph(id, resetNodes, "")
+}
+
+// ResumeFailedRunWithGraph behaves like ResumeFailedRun and, when updatedGraph is non-empty,
+// refreshes the run's stored graph JSON (e.g., adopting fixed settings from the live workflow
+// for the failed/reset nodes so resuming after a canvas fix doesn't replay the old broken snapshot).
+func (s *Store) ResumeFailedRunWithGraph(id int64, resetNodes []string, updatedGraph string) (bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`UPDATE workflow_runs
-		SET status = 'queued', finished_at = 0, stopped_by = '', stopped_at = 0, retry_count = 0, retry_after = 0
-		WHERE id = ? AND status IN ('failed', 'stopped') AND dry_run = 0`, id)
+	var res sql.Result
+	if updatedGraph != "" {
+		res, err = tx.Exec(`UPDATE workflow_runs
+			SET status = 'queued', finished_at = 0, stopped_by = '', stopped_at = 0, retry_count = 0, retry_after = 0, graph = ?
+			WHERE id = ? AND status IN ('failed', 'stopped') AND dry_run = 0`, updatedGraph, id)
+	} else {
+		res, err = tx.Exec(`UPDATE workflow_runs
+			SET status = 'queued', finished_at = 0, stopped_by = '', stopped_at = 0, retry_count = 0, retry_after = 0
+			WHERE id = ? AND status IN ('failed', 'stopped') AND dry_run = 0`, id)
+	}
 	if err != nil {
 		return false, err
 	}

@@ -615,7 +615,32 @@ func (s *Server) resumeWorkflowRun(w http.ResponseWriter, r *http.Request) {
 		for nid := range resetSet {
 			resetNodes = append(resetNodes, nid)
 		}
-		resumed, rerr := s.st.ResumeFailedRun(run.ID, resetNodes)
+		updatedGraph := ""
+		if wf, liveG, lerr := s.loadWorkflow(ws, run.Kind); lerr == nil && wf != nil && wf.Live && len(resetSet) > 0 {
+			liveNodes := make(map[string]workflow.Node, len(liveG.Nodes))
+			for _, ln := range liveG.Nodes {
+				liveNodes[ln.ID] = ln
+			}
+			changed := false
+			for i, n := range g.Nodes {
+				if !resetSet[n.ID] {
+					continue
+				}
+				if ln, ok := liveNodes[n.ID]; ok && ln.Type == n.Type {
+					if string(ln.Settings) != string(n.Settings) || ln.Name != n.Name {
+						g.Nodes[i].Settings = ln.Settings
+						g.Nodes[i].Name = ln.Name
+						changed = true
+					}
+				}
+			}
+			if changed {
+				if b, merr := json.Marshal(g); merr == nil {
+					updatedGraph = string(b)
+				}
+			}
+		}
+		resumed, rerr := s.st.ResumeFailedRunWithGraph(run.ID, resetNodes, updatedGraph)
 		if rerr != nil {
 			s.fail(w, rerr)
 			return
