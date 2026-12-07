@@ -24,17 +24,33 @@ UNINSTALL="0"
 SANDBOX="${AUTOBOT_SANDBOX:-$HOME/autobot-sandbox}"
 TOKEN="${AUTOBOT_TOKEN:-}"
 
+require_arg() {
+  if [[ $# -lt 2 || -z "${2:-}" ]]; then
+    echo "Error: $1 requires a value." >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --client)    CLIENT="$2"; shift 2 ;;
-    --model)     MODEL="$2"; shift 2 ;;
-    --url)       MCP_URL="$2"; shift 2 ;;
-    --interval)  INTERVAL="$2"; shift 2 ;;
-    --sandbox)   SANDBOX="$2"; shift 2 ;;
-    --token)     TOKEN="$2"; shift 2 ;;
+    --client)    require_arg "$@"; CLIENT="$2"; shift 2 ;;
+    --model)     require_arg "$@"; MODEL="$2"; shift 2 ;;
+    --url)       require_arg "$@"; MCP_URL="$2"; shift 2 ;;
+    --interval)  require_arg "$@"; INTERVAL="$2"; shift 2 ;;
+    --sandbox)   require_arg "$@"; SANDBOX="$2"; shift 2 ;;
+    --token)     require_arg "$@"; TOKEN="$2"; shift 2 ;;
     --uninstall) UNINSTALL="1"; shift ;;
     -h|--help)
-      sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+      cat <<'HELP'
+Autobot Community Frontier Reviewer — One-Command Hardened Setup
+Usage: setup-reviewer.sh [--client agy|codex] [--model MODEL] [--url MCP_URL] [--interval SEC] [--sandbox DIR] [--token TOKEN] [--uninstall]
+  1. Creates an isolated empty sandbox directory (~/autobot-sandbox) with an empty .git dir.
+  2. (agy) Installs a fail-closed default-deny PreToolUse hook allowing only Autobot MCP reviewer tools.
+  3. Registers the Autobot MCP endpoint (or reuses an existing config if AUTOBOT_TOKEN is unset).
+  4. Writes ~/autobot-sandbox/run-reviewer.sh (0 LLM tokens when idle, fresh session per PR).
+  5. Installs a background timer (macOS launchd, Linux systemd --user, or crontab fallback).
+Uninstall: curl -fsSL https://autobot.eidonix.com/static/setup-reviewer.sh | bash -s -- --uninstall
+HELP
       exit 0
       ;;
     *)
@@ -77,6 +93,15 @@ if [[ -z "$CLIENT" ]]; then
   fi
 fi
 
+if ! [[ "$MODEL" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+  echo "Error: invalid --model value '$MODEL'." >&2
+  exit 2
+fi
+if ! [[ "$INTERVAL" =~ ^[0-9]+$ ]] || [[ "$INTERVAL" -lt 30 ]]; then
+  echo "Error: --interval must be an integer >= 30 seconds (got '$INTERVAL')." >&2
+  exit 2
+fi
+
 if [[ "$CLIENT" != "agy" && "$CLIENT" != "codex" ]]; then
   echo "Error: --client must be 'agy' or 'codex' (got '$CLIENT')." >&2
   exit 2
@@ -115,10 +140,16 @@ if [[ "$CLIENT" == "agy" ]]; then
 import json, os, sys
 for p in ("~/.gemini/config/mcp_config.json", "~/.gemini/antigravity-cli/mcp_config.json"):
     fp = os.path.expanduser(p)
-    if os.path.exists(fp):
-        srv = (json.load(open(fp)).get("mcpServers") or {}).get("autobot") or {}
-        if (srv.get("headers") or {}).get("Authorization"):
-            sys.exit(0)
+    if not os.path.exists(fp):
+        continue
+    try:
+        with open(fp) as f:
+            data = json.load(f)
+    except Exception:
+        continue
+    srv = (data.get("mcpServers") or {}).get("autobot") or {}
+    if (srv.get("headers") or {}).get("Authorization"):
+        sys.exit(0)
 sys.exit(1)
 PY
     then
@@ -230,7 +261,12 @@ for p in ("~/.gemini/config/mcp_config.json", "~/.gemini/antigravity-cli/mcp_con
     fp = os.path.expanduser(p)
     if not os.path.exists(fp):
         continue
-    srv = (json.load(open(fp)).get("mcpServers") or {}).get("autobot") or {}
+    try:
+        with open(fp) as f:
+            data = json.load(f)
+    except Exception:
+        continue
+    srv = (data.get("mcpServers") or {}).get("autobot") or {}
     auth = (srv.get("headers") or {}).get("Authorization", "")
     url = srv.get("url") or srv.get("serverUrl") or default_url
     if auth:
@@ -251,8 +287,10 @@ def mcp(tool, args):
     return json.loads(txt) if txt.strip().startswith("{") else {}
 
 # Check remaining quota via 'agy usage --json' (0 LLM tokens); pause cleanly if <= 5%.
+reported = False
 try:
-    prefix = "3p" if "claude" in model.lower() else "gemini"
+    ml = model.lower()
+    prefix = "3p" if ("claude" in ml or "gpt" in ml) else "gemini"
     raw = subprocess.check_output([agy_bin, "usage", "--json"], stderr=subprocess.DEVNULL, timeout=15).decode()
     u = json.loads(raw)
     sp, wp, sr, wr = -1, -1, "", ""
@@ -276,13 +314,19 @@ try:
         if wr: st["weekly_reset_at"] = wr
         if low:
             st["note"] = f"Auto-paused at <=5% quota (5h={sp}%, weekly={wp}%)"
-        try: mcp("report_worker_status", st)
-        except Exception: pass
+        try:
+            mcp("report_worker_status", st)
+            reported = True
+        except Exception:
+            pass
         if low:
             print(0)
             sys.exit(0)
 except Exception:
     pass
+if not reported:
+    try: mcp("report_worker_status", {"state": "ready"})
+    except Exception: pass
 
 try:
     res = mcp("list_review_jobs", {"status": "open"})
@@ -340,16 +384,25 @@ set -a && source "$ENV_FILE" && set +a
 
 OPEN=\$(python3 - <<'PY'
 import json, os, urllib.request
-try:
+
+def mcp(tool, args):
     req = urllib.request.Request(
         "$MCP_URL",
         data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                         "params": {"name": "list_review_jobs", "arguments": {"status": "open"}}}).encode(),
+                         "params": {"name": tool, "arguments": args}}).encode(),
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["AUTOBOT_CODEX_TOKEN"]},
     )
     body = json.loads(urllib.request.urlopen(req, timeout=15).read())
     txt = next((c.get("text", "") for c in (body.get("result") or {}).get("content") or [] if c.get("type") == "text"), "{}")
-    jobs = [j for j in (json.loads(txt).get("jobs") or []) if j.get("eligible_for_my_model", True)]
+    return json.loads(txt) if txt.strip().startswith("{") else {}
+
+try:
+    mcp("report_worker_status", {"state": "ready"})
+except Exception:
+    pass
+try:
+    res = mcp("list_review_jobs", {"status": "open"})
+    jobs = [j for j in (res.get("jobs") or []) if j.get("eligible_for_my_model", True)]
     print(len(jobs))
 except Exception:
     print(0)
@@ -432,16 +485,30 @@ EOF
   else
     MINS=$(( (INTERVAL + 59) / 60 ))
     [[ "$MINS" -lt 1 ]] && MINS=1
-    echo "==> Installing crontab entry (every ${MINS}m; survives SSH logout without systemd linger)"
-    ( (crontab -l 2>/dev/null | grep -v '# autobot-reviewer$' || true); echo "*/${MINS} * * * * $SANDBOX/run-reviewer.sh >> $LOG_FILE 2>&1 # autobot-reviewer" ) | crontab -
-    SCHED_DESC="crontab (every ${MINS}m)"
+    if [[ "$MINS" -ge 60 ]]; then
+      CRON_SCHED="0 * * * *"
+      CRON_LABEL="hourly"
+    else
+      CRON_SCHED="*/${MINS} * * * *"
+      CRON_LABEL="every ${MINS}m"
+    fi
+    echo "==> Installing crontab entry (${CRON_LABEL}; survives SSH logout without systemd linger)"
+    ( (crontab -l 2>/dev/null | grep -v '# autobot-reviewer$' || true); echo "$CRON_SCHED $SANDBOX/run-reviewer.sh >> $LOG_FILE 2>&1 # autobot-reviewer" ) | crontab -
+    SCHED_DESC="crontab (${CRON_LABEL})"
   fi
 else
   MINS=$(( (INTERVAL + 59) / 60 ))
   [[ "$MINS" -lt 1 ]] && MINS=1
-  echo "==> Installing crontab entry (every ${MINS}m)"
-  ( (crontab -l 2>/dev/null | grep -v '# autobot-reviewer$' || true); echo "*/${MINS} * * * * $SANDBOX/run-reviewer.sh >> $LOG_FILE 2>&1 # autobot-reviewer" ) | crontab -
-  SCHED_DESC="crontab (every ${MINS}m)"
+  if [[ "$MINS" -ge 60 ]]; then
+    CRON_SCHED="0 * * * *"
+    CRON_LABEL="hourly"
+  else
+    CRON_SCHED="*/${MINS} * * * *"
+    CRON_LABEL="every ${MINS}m"
+  fi
+  echo "==> Installing crontab entry (${CRON_LABEL})"
+  ( (crontab -l 2>/dev/null | grep -v '# autobot-reviewer$' || true); echo "$CRON_SCHED $SANDBOX/run-reviewer.sh >> $LOG_FILE 2>&1 # autobot-reviewer" ) | crontab -
+  SCHED_DESC="crontab (${CRON_LABEL})"
 fi
 
 echo ""
