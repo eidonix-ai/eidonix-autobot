@@ -149,6 +149,7 @@ type PendingApprovalItem struct {
 	ItemNumber    int
 	ItemKind      string // "pr" or "issue"
 	ItemTitle     string
+	ItemAuthor    string
 	NodeID        string
 	NodeName      string
 	Request       string
@@ -171,7 +172,7 @@ func (s *Store) PendingApprovalsForWorkspaces(workspaceIDs []int64) ([]PendingAp
 		args = append(args, id)
 	}
 	rows, err := s.ro().Query(`SELECT a.id, a.run_id, r.workspace_id, w.name, r.item, r.kind,
-		COALESCE(i.title, ''), a.node_id, r.graph, a.request, a.question, COALESCE(c.uuid, ''), a.expires_at
+		COALESCE(i.title, ''), COALESCE(i.author, ''), a.node_id, r.graph, a.request, a.question, COALESCE(c.uuid, ''), a.expires_at
 		FROM approvals a
 		JOIN workflow_runs r ON r.id = a.run_id
 		JOIN workspaces w ON w.id = r.workspace_id
@@ -190,7 +191,7 @@ func (s *Store) PendingApprovalsForWorkspaces(workspaceIDs []int64) ([]PendingAp
 		var graphRaw string
 		var exp int64
 		if err := rows.Scan(&it.ApprovalID, &it.RunID, &it.WorkspaceID, &it.WorkspaceName, &it.ItemNumber, &it.ItemKind,
-			&it.ItemTitle, &it.NodeID, &graphRaw, &it.Request, &it.Question, &it.CaseUUID, &exp); err != nil {
+			&it.ItemTitle, &it.ItemAuthor, &it.NodeID, &graphRaw, &it.Request, &it.Question, &it.CaseUUID, &exp); err != nil {
 			return nil, err
 		}
 		if exp != 0 {

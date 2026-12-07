@@ -105,6 +105,7 @@
           <a class="pr-link" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">#{{.ItemNumber}} {{if .ItemTitle}}{{.ItemTitle}}{{else}}{{.ItemKind}} #{{.ItemNumber}}{{end}} ↗</a>
         </div>
         <div class="dec-card-meta">
+          {{if .Author}}<a class="sc-author-name" href="https://github.com/{{.Author}}" target="_blank" rel="noopener noreferrer">{{.Author}}</a>{{end}}
           {{if .ExpiresIn}}<span class="muted">{{.ExpiresIn}}</span>{{end}}
           <a href="{{.CaseURL}}">Case File</a>
           <a href="{{.RunURL}}">Run #{{.RunID}}</a>
@@ -152,8 +153,23 @@
           {{if .RunURL}}<a href="{{.RunURL}}">Review Run</a>{{end}}
         </div>
       </header>
+      <div class="dec-author-row">
+        <span class="muted">Author:</span>
+        <a class="sc-author-name" href="https://github.com/{{.Author}}" target="_blank" rel="noopener noreferrer">{{.Author}}</a>
+        {{with .AuthorDiscord}}<span class="sc-standing">Discord: {{.}}</span>{{end}}
+        {{with .AuthorStanding}}<span class="sc-standing">{{.}}</span>{{end}}
+        {{with .ShortSHA}}<span class="muted">· <code>{{.}}</code></span>{{end}}
+      </div>
       <div class="dec-card-body">
-        <p class="dec-excerpt"><strong>Decision needed:</strong> {{.Excerpt}}</p>
+        <div class="dec-brief">{{.DecisionHTML}}</div>
+        {{if .RefLinks}}
+        <div class="dec-refs" aria-label="Referenced issues and code">
+          <span class="muted">Review nuance:</span>
+          {{range .RefLinks}}
+          <a class="dec-ref-chip {{.Kind}}" href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Label}} ↗</a>
+          {{end}}
+        </div>
+        {{end}}
         {{if .SummaryHTML}}
         <details class="dec-details">
           <summary>Full review summary</summary>
@@ -171,7 +187,8 @@
             <label><input type="checkbox" name="amend_charter"> Also append to Workspace Charter (<code>## Owner Adjudications</code>)</label>
           </div>
           <div class="dec-actions">
-            <button type="submit" class="btn-blue">Record Decision</button>
+            <button type="submit" name="action" value="record" class="btn-blue">Record Decision</button>
+            <button type="submit" name="action" value="dismiss" class="btn-subtle" formnovalidate title="Dismiss or decline to weigh in on this item for the current commit">Decline / Dismiss</button>
           </div>
         </div>
       </form>
@@ -191,17 +208,26 @@
           <a class="pr-link" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">#{{.Number}} {{.Title}} ↗</a>
         </div>
         <div class="dec-card-meta">
+          {{if .VerdictLabel}}<span class="sc-pill {{if .IsReady}}ok{{else}}risk-med{{end}}">{{.VerdictLabel}}</span>{{end}}
           {{if .Stale}}<span class="sc-pill risk-med">Newer commit</span>{{end}}
           {{if .MergeRisk}}<span class="sc-pill {{.MergeRiskTone}}">{{.MergeRisk}}</span>{{end}}
+          {{if .ValuePropURL}}<a href="{{.ValuePropURL}}">Value Prop</a>{{end}}
           <a href="{{.CaseURL}}">Case File</a>
         </div>
       </header>
+      <div class="dec-author-row">
+        <span class="muted">Author:</span>
+        <a class="sc-author-name" href="https://github.com/{{.Author}}" target="_blank" rel="noopener noreferrer">{{.Author}}</a>
+        {{with .AuthorDiscord}}<span class="sc-standing">Discord: {{.}}</span>{{end}}
+        {{with .AuthorStanding}}<span class="sc-standing">{{.}}</span>{{end}}
+        {{with .ShortSHA}}<span class="muted">· <code>{{.}}</code></span>{{end}}
+      </div>
       <div class="dec-card-body">
         {{if .WhatNeeded}}<p class="dec-summary"><strong>What’s needed:</strong> {{.WhatNeeded}}</p>{{end}}
-        <div class="dec-facts">
-          {{if .EstTime}}<span class="dec-fact"><strong>Est. time:</strong> {{.EstTime}}</span>{{end}}
-          {{if .Hardware}}<span class="dec-fact"><strong>Hardware:</strong> {{.Hardware}}</span>{{end}}
-          {{if .OnlineHW}}<span class="dec-fact ok"><strong>Online:</strong> {{.OnlineHW}}</span>{{end}}
+        <div class="dec-spec-grid">
+          <div class="dec-spec-cell"><span class="dec-spec-lbl">Est. time</span><span class="dec-spec-val">{{if .EstTime}}{{.EstTime}}{{else}}—{{end}}</span></div>
+          <div class="dec-spec-cell"><span class="dec-spec-lbl">Hardware</span><span class="dec-spec-val">{{if .Hardware}}{{.Hardware}}{{else}}—{{end}}</span></div>
+          <div class="dec-spec-cell{{if .OnlineHW}} ok{{end}}"><span class="dec-spec-lbl">Online now</span><span class="dec-spec-val">{{if .OnlineHW}}{{.OnlineHW}}{{else}}None online{{end}}</span></div>
         </div>
         <details class="dec-details">
           <summary>Full test recommendation</summary>
@@ -209,7 +235,7 @@
         </details>
       </div>
       <div class="dec-form-foot">
-        <span class="muted">Author: {{.Author}} · <code>{{.ShortSHA}}</code></span>
+        <span class="muted">{{if .IsReady}}Code review ready to merge{{else}}Code review still has changes requested{{end}}</span>
         <div class="dec-actions">
           {{if .CanSendToTest}}
           <form method="post" action="{{.TestURL}}" class="sc-inline-form">

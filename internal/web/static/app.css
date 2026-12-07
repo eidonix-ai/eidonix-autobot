@@ -819,14 +819,28 @@ dialog.mr-modal::backdrop { background: rgba(0, 0, 0, 0.58); backdrop-filter: bl
 .dec-section-title .count { color: var(--muted); font-weight: 400; font-size: 0.9rem; }
 .dec-card { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 0.95rem 1.05rem; margin-bottom: 0.75rem; }
 .dec-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0.5rem 1rem; margin-bottom: 0.55rem; }
-.dec-card-title { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; font-weight: 600; }
-.dec-card-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; font-size: 0.85rem; }
+.dec-card-title { flex: 1 1 340px; display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; font-weight: 600; }
+.dec-card-meta { flex-shrink: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; font-size: 0.84rem; }
 .dec-card-body { font-size: 0.92rem; line-height: 1.48; margin-bottom: 0.65rem; }
 .dec-card-body p { margin: 0.25rem 0; }
+.dec-author-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; font-size: 0.84rem; margin: -0.2rem 0 0.6rem; }
+.dec-brief { padding: 0.65rem 0.8rem; border-left: 3px solid color-mix(in srgb, var(--accent, #60a5fa) 65%, var(--line)); border-radius: 4px; background: var(--bg); margin-bottom: 0.55rem; }
+.dec-brief ul { margin: 0.35rem 0 0.15rem 1.2rem; padding: 0; }
+.dec-brief li { margin: 0.25rem 0; }
+.dec-refs { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin: 0.45rem 0; font-size: 0.82rem; }
+.dec-ref-chip { display: inline-flex; align-items: center; padding: 0.14rem 0.5rem; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--fg); text-decoration: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; }
+.dec-ref-chip:hover { border-color: var(--accent, #60a5fa); }
 .dec-summary, .dec-excerpt { margin: 0.2rem 0 0.45rem; }
 .dec-facts { display: flex; flex-wrap: wrap; gap: 0.45rem 0.75rem; margin: 0.45rem 0; font-size: 0.84rem; }
 .dec-fact { padding: 0.18rem 0.55rem; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); }
 .dec-fact.ok { border-color: color-mix(in srgb, #22c55e 45%, var(--line)); }
+.dec-spec-grid { display: grid; grid-template-columns: minmax(140px, 1fr) minmax(200px, 1.6fr) minmax(120px, 0.8fr); gap: 0.5rem; margin: 0.55rem 0; }
+@media (max-width: 720px) { .dec-spec-grid { grid-template-columns: 1fr; } }
+.dec-spec-cell { display: flex; flex-direction: column; gap: 0.15rem; padding: 0.45rem 0.65rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 0.84rem; }
+.dec-spec-cell.ok { border-color: color-mix(in srgb, #22c55e 45%, var(--line)); }
+.dec-spec-lbl { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.dec-spec-val { color: var(--fg); line-height: 1.35; }
+.sc-pill.ok { background: color-mix(in srgb, #22c55e 16%, transparent); border-color: color-mix(in srgb, #22c55e 45%, var(--line)); color: #4ade80; }
 .dec-details { margin-top: 0.45rem; }
 .dec-details summary { cursor: pointer; font-size: 0.85rem; color: var(--muted); }
 .dec-details-body { margin-top: 0.45rem; padding: 0.6rem 0.75rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 0.86rem; }

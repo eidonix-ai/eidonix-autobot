@@ -2440,6 +2440,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 				ItemNumber:    ap.ItemNumber,
 				ItemKind:      ap.ItemKind,
 				ItemTitle:     ap.ItemTitle,
+				Author:        ap.ItemAuthor,
 				NodeName:      ap.NodeName,
 				RequestHTML:   s.renderMarkdownSafe(ap.Request),
 				Question:      ap.Question,
@@ -2456,9 +2457,29 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 				continue
 			}
 			_ = s.st.EnrichMergeReadyItem(&it)
-			excerpt := extractOwnerDecisionExcerpt(it.ReviewReport)
-			if excerpt == "" {
-				continue
+			// Check per-commit cached DeepSeek distillation first: if DeepSeek already confirmed
+			// this PR has NO genuine blocking owner decision (e.g. a "[PASS]" nice-to-have note),
+			// suppress the false positive cleanly.
+			var decisionMD string
+			var decisionTitle string
+			var refLinks []decisionRefLink
+			if cb, ok := parseCachedOwnerBrief(it.OwnerBriefRaw, it.HeadSHA); ok {
+				if !cb.Needed {
+					continue
+				}
+				decisionMD = cb.Markdown
+				refLinks = extractOwnerDecisionBrief(cb.Markdown+"\n"+it.ReviewReport, it.WorkspaceName, it.HeadSHA, it.Number).RefLinks
+			} else {
+				brief := extractOwnerDecisionBrief(it.ReviewReport, it.WorkspaceName, it.HeadSHA, it.Number)
+				if brief.BodyMD == "" {
+					continue
+				}
+				decisionTitle = brief.Title
+				decisionMD = brief.BodyMD
+				refLinks = brief.RefLinks
+				// Kick off non-blocking DeepSeek distillation once per (PR, head_sha) so the card
+				// gets a clean, executive bulleted brief (or gets filtered out if non-blocking).
+				s.distillOwnerBriefAsync(ws, it)
 			}
 			_, vlabel := effectiveMergeVerdict(it)
 			rLabel, rTone := formatMergeRisk(it.MergeRisk)
@@ -2482,25 +2503,30 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 				summaryMD = it.ReviewReport
 			}
 			ownerDecisionCards = append(ownerDecisionCards, ownerDecisionCard{
-				WorkspaceID:   it.WorkspaceID,
-				WorkspaceName: it.WorkspaceName,
-				WorkspacePath: ws.Path(),
-				RepoShort:     discordRepoPrefix(it.WorkspaceName),
-				Number:        it.Number,
-				Title:         it.Title,
-				Author:        it.Author,
-				ShortSHA:      shortSHA,
-				HeadSHA:       it.HeadSHA,
-				VerdictLabel:  vlabel,
-				MergeRisk:     rLabel,
-				MergeRiskTone: rTone,
-				Excerpt:       excerpt,
-				SummaryHTML:   s.renderMarkdownSafe(summaryMD),
-				PRURL:         fmt.Sprintf("https://github.com/%s/pull/%d", it.WorkspaceName, it.Number),
-				ValuePropURL:  vpURL,
-				CaseURL:       fmt.Sprintf("%s/cases/%d", ws.Path(), it.Number),
-				RunURL:        runURL,
-				DecisionURL:   fmt.Sprintf("%s/merge-ready/%d/decision", ws.Path(), it.Number),
+				WorkspaceID:    it.WorkspaceID,
+				WorkspaceName:  it.WorkspaceName,
+				WorkspacePath:  ws.Path(),
+				RepoShort:      discordRepoPrefix(it.WorkspaceName),
+				Number:         it.Number,
+				Title:          it.Title,
+				Author:         it.Author,
+				AuthorDiscord:  it.AuthorDiscord,
+				AuthorStanding: formatAuthorStanding(it.Association),
+				ShortSHA:       shortSHA,
+				HeadSHA:        it.HeadSHA,
+				VerdictLabel:   vlabel,
+				MergeRisk:      rLabel,
+				MergeRiskTone:  rTone,
+				DecisionTitle:  decisionTitle,
+				DecisionHTML:   s.renderMarkdownSafe(decisionMD),
+				Excerpt:        decisionMD,
+				RefLinks:       refLinks,
+				SummaryHTML:    s.renderMarkdownSafe(summaryMD),
+				PRURL:          fmt.Sprintf("https://github.com/%s/pull/%d", it.WorkspaceName, it.Number),
+				ValuePropURL:   vpURL,
+				CaseURL:        fmt.Sprintf("%s/cases/%d", ws.Path(), it.Number),
+				RunURL:         runURL,
+				DecisionURL:    fmt.Sprintf("%s/merge-ready/%d/decision", ws.Path(), it.Number),
 			})
 		}
 		for _, it := range pendingTestItems {
@@ -2509,7 +2535,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 				continue
 			}
 			_ = s.st.EnrichMergeReadyItem(&it)
-			_, vlabel := effectiveMergeVerdict(it)
+			verdict, vlabel := effectiveMergeVerdict(it)
 			rLabel, rTone := formatMergeRisk(it.MergeRisk)
 			if pr := parsePostReviewRisk(it.ReviewSummary, it.ReviewReport); pr != "" {
 				rLabel, rTone = formatMergeRisk(pr)
@@ -2518,34 +2544,60 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			if len(shortSHA) > 7 {
 				shortSHA = shortSHA[:7]
 			}
+			vpURL := ""
+			if strings.TrimSpace(it.ValueProp) != "" {
+				vpURL = fmt.Sprintf("%s/cases/%d/value-proposition", ws.Path(), it.Number)
+			}
 			parsed := parseTestRecSummary(it.TestRecommendation)
 			ti := testByWS[ws.ID]
 			pendingTestCards = append(pendingTestCards, pendingTestCard{
-				WorkspaceID:   it.WorkspaceID,
-				WorkspaceName: it.WorkspaceName,
-				WorkspacePath: ws.Path(),
-				RepoShort:     discordRepoPrefix(it.WorkspaceName),
-				Number:        it.Number,
-				Title:         it.Title,
-				Author:        it.Author,
-				ShortSHA:      shortSHA,
-				HeadSHA:       it.HeadSHA,
-				Stale:         prIsStale(it.HeadSHA, it.TestRecommendationSHA),
-				VerdictLabel:  vlabel,
-				MergeRisk:     rLabel,
-				MergeRiskTone: rTone,
-				WhatNeeded:    parsed.WhatNeeded,
-				EstTime:       parsed.EstTime,
-				Hardware:      parsed.Hardware,
-				OnlineHW:      ti.hardwareHint,
-				CanSendToTest: ti.canTest && it.LatestRunID > 0,
-				FullHTML:      s.renderMarkdownSafe(it.TestRecommendation),
-				PRURL:         fmt.Sprintf("https://github.com/%s/pull/%d", it.WorkspaceName, it.Number),
-				CaseURL:       fmt.Sprintf("%s/cases/%d", ws.Path(), it.Number),
-				TestURL:       fmt.Sprintf("%s/merge-ready/%d/test", ws.Path(), it.Number),
-				DeclineURL:    fmt.Sprintf("%s/merge-ready/%d/test-decline", ws.Path(), it.Number),
+				WorkspaceID:    it.WorkspaceID,
+				WorkspaceName:  it.WorkspaceName,
+				WorkspacePath:  ws.Path(),
+				RepoShort:      discordRepoPrefix(it.WorkspaceName),
+				Number:         it.Number,
+				Title:          it.Title,
+				Author:         it.Author,
+				AuthorDiscord:  it.AuthorDiscord,
+				AuthorStanding: formatAuthorStanding(it.Association),
+				ShortSHA:       shortSHA,
+				HeadSHA:        it.HeadSHA,
+				Stale:          prIsStale(it.HeadSHA, it.TestRecommendationSHA),
+				Verdict:        verdict,
+				IsReady:        verdict == "ready" && !prIsStale(it.HeadSHA, it.ReviewedSHA),
+				VerdictLabel:   vlabel,
+				MergeRisk:      rLabel,
+				MergeRiskTone:  rTone,
+				WhatNeeded:     parsed.WhatNeeded,
+				EstTime:        parsed.EstTime,
+				Hardware:       parsed.Hardware,
+				OnlineHW:       ti.hardwareHint,
+				CanSendToTest:  ti.canTest && it.LatestRunID > 0,
+				FullHTML:       s.renderMarkdownSafe(it.TestRecommendation),
+				PRURL:          fmt.Sprintf("https://github.com/%s/pull/%d", it.WorkspaceName, it.Number),
+				ValuePropURL:   vpURL,
+				CaseURL:        fmt.Sprintf("%s/cases/%d", ws.Path(), it.Number),
+				TestURL:        fmt.Sprintf("%s/merge-ready/%d/test", ws.Path(), it.Number),
+				DeclineURL:     fmt.Sprintf("%s/merge-ready/%d/test-decline", ws.Path(), it.Number),
 			})
 		}
+		// Put code-review Ready-to-merge PRs first in Recommended Hardware Tests so maintainers
+		// prioritize testing PRs without outstanding code changes needed.
+		slices.SortStableFunc(pendingTestCards, func(a, b pendingTestCard) int {
+			if a.IsReady != b.IsReady {
+				if a.IsReady {
+					return -1
+				}
+				return 1
+			}
+			if a.Stale != b.Stale {
+				if !a.Stale {
+					return -1
+				}
+				return 1
+			}
+			return b.Number - a.Number
+		})
 	}
 
 	// Sort: Priority (P0->P3->none), then fresh before stale, then verdict, then newest updated.

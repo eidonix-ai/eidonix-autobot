@@ -61,6 +61,7 @@ type MergeReadyItem struct {
 	RebaseRequestedSHA    string // head_sha on which Autobot already asked the author to rebase
 	FollowUpsRaw          string // JSON array in case_values['merge_ready:followups']
 	OwnerDecisionSHA      string // head_sha on which a maintainer recorded an explicit owner decision
+	OwnerBriefRaw         string // JSON cache in case_values['merge_ready:owner_brief']
 	NeedsOwnerDecision    bool   // true when the latest review report flags missing owner/maintainer sign-off
 }
 
@@ -239,7 +240,7 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 		JOIN cases c ON c.uuid = cv.case_uuid AND c.dry_run_of = 0
 		JOIN items i ON i.workspace_id = c.workspace_id AND i.number = c.number
 		WHERE c.workspace_id IN (`+placeholders+`) AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0
-		  AND cv.name IN ('merge_queue:review_summary','merge_queue:review_report','merge_queue:reviewed_sha','merge_queue:run_id','merge_queue:reviewed_at','merge_ready:owner_decision_sha','re_review_summary','post_summary','re_review.summary','final_review.summary','re_review.report','final_review.report','re_review','final_review')`, args...)
+		  AND cv.name IN ('merge_queue:review_summary','merge_queue:review_report','merge_queue:reviewed_sha','merge_queue:run_id','merge_queue:reviewed_at','merge_ready:owner_decision_sha','merge_ready:owner_brief','re_review_summary','post_summary','re_review.summary','final_review.summary','re_review.report','final_review.report','re_review','final_review')`, args...)
 	if err == nil {
 		verdictMap := map[int]map[string]string{}
 		for vrows.Next() {
@@ -260,6 +261,7 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 			items[idx].ReviewSummary = firstNonEmpty(vals["merge_queue:review_summary"], vals["re_review_summary"], vals["post_summary"], vals["re_review.summary"], vals["final_review.summary"])
 			items[idx].ReviewReport = firstNonEmpty(vals["merge_queue:review_report"], vals["re_review.report"], vals["final_review.report"], vals["re_review"], vals["final_review"])
 			items[idx].OwnerDecisionSHA = strings.TrimSpace(vals["merge_ready:owner_decision_sha"])
+			items[idx].OwnerBriefRaw = strings.TrimSpace(vals["merge_ready:owner_brief"])
 			if sha := strings.TrimSpace(vals["merge_queue:reviewed_sha"]); sha != "" {
 				var f mqFreshness
 				f.sha = sha
@@ -492,6 +494,8 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 	it.TestEngineerReport = firstNonEmpty(vals["merge_queue:test_report"], vals["test_engineer.report"], vals["test_engineer.summary"], vals["test_engineer"])
 	it.RebaseRequestedSHA = strings.TrimSpace(vals["rebase_requested_sha"])
 	it.FollowUpsRaw = strings.TrimSpace(vals["merge_ready:followups"])
+	it.OwnerDecisionSHA = strings.TrimSpace(vals["merge_ready:owner_decision_sha"])
+	it.OwnerBriefRaw = strings.TrimSpace(vals["merge_ready:owner_brief"])
 
 	// 3. Matching completed non-session test_runs row on head_sha (excludes session=1 agent sandboxes
 	// and in-flight retries so a queued retest never hides a prior failure) plus any active Testing
