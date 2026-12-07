@@ -438,8 +438,14 @@ CREATE INDEX reviewer_requests_status ON reviewer_requests (status, created_at D
 CREATE UNIQUE INDEX reviewer_requests_token_hash ON reviewer_requests (token_hash) WHERE token_hash != '';
 `
 
+// schemaReviewerLeaderboardUnranked lets workspace admins mark host/operator reviewer tokens as
+// unranked so they still appear at the bottom of public standings without taking podium medals.
+const schemaReviewerLeaderboardUnranked = `
+ALTER TABLE api_tokens ADD COLUMN leaderboard_unranked INTEGER NOT NULL DEFAULT 0;
+`
+
 // migrations[i] takes the schema from version i to i+1. Append only; never edit a released entry.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens, schemaMergeReadyIndexes, schemaPerfIndexes, schemaDiscordBots, schemaPRQueueState, schemaPRQueuePostTestRisk, schemaExternalReviews, schemaReviewerStatus, schemaReviewerHardeningAndContribute, schemaReviewerWorkspaceList, schemaInferenceRequests, schemaContributeHardening, schemaReviewerRequestTokenHashPartialUnique}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens, schemaMergeReadyIndexes, schemaPerfIndexes, schemaDiscordBots, schemaPRQueueState, schemaPRQueuePostTestRisk, schemaExternalReviews, schemaReviewerStatus, schemaReviewerHardeningAndContribute, schemaReviewerWorkspaceList, schemaInferenceRequests, schemaContributeHardening, schemaReviewerRequestTokenHashPartialUnique, schemaReviewerLeaderboardUnranked}
 
 const schemaV1 = `
 CREATE TABLE users (

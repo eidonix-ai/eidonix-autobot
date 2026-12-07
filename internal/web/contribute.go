@@ -268,12 +268,18 @@ func (s *Server) contributeLeaderboardPage(w http.ResponseWriter, r *http.Reques
 			s.fail(w, err)
 			return
 		}
-		if len(lb.Entries) > 0 {
-			n := len(lb.Entries)
-			if n > 3 {
-				n = 3
+		var podium []store.LeaderboardEntry
+		for _, ent := range lb.Entries {
+			if ent.Unranked {
+				continue
 			}
-			data["Podium"] = lb.Entries[:n]
+			podium = append(podium, ent)
+			if len(podium) == 3 {
+				break
+			}
+		}
+		if len(podium) > 0 {
+			data["Podium"] = podium
 		}
 	}
 	attachInviteData(data, inv)

@@ -830,6 +830,7 @@ type LeaderboardEntry struct {
 	LastReviewAt time.Time
 	Tier         string // Frontier Legend, Code Guardian, Bug Hunter, First Review, On Deck
 	TierTone     string // gold, ok, info, muted
+	Unranked     bool   // host/operator contributor appended after ranked community standings (excluded from podium)
 }
 
 // Leaderboard is the public community review scoreboard scoped to an invite link's repositories.
@@ -881,7 +882,7 @@ func (s *Store) ContributorLeaderboard(workspaceIDs []int64, nowT time.Time) (*L
 		qs[i] = "?"
 		args = append(args, id)
 	}
-	rows, err := s.ro().Query(`SELECT j.submitted_discord, j.submitted_model, j.finished_at, COALESCE(t.credit_public, 1)
+	rows, err := s.ro().Query(`SELECT j.submitted_discord, j.submitted_model, j.finished_at, COALESCE(t.credit_public, 1), COALESCE(t.leaderboard_unranked, 0)
 		FROM review_jobs j LEFT JOIN api_tokens t ON t.id = j.claimed_token
 		WHERE j.status = 'completed' AND j.workspace_id IN (`+strings.Join(qs, ",")+`)`, args...)
 	if err != nil {
@@ -896,13 +897,14 @@ func (s *Store) ContributorLeaderboard(workspaceIDs []int64, nowT time.Time) (*L
 		models   map[string]bool
 		claims   int
 		online   bool
+		unranked bool
 	}
 	byKey := map[string]*agg{}
 	for rows.Next() {
 		var disc, model string
 		var finishedAt int64
-		var creditPub bool
-		if err := rows.Scan(&disc, &model, &finishedAt, &creditPub); err != nil {
+		var creditPub, unranked bool
+		if err := rows.Scan(&disc, &model, &finishedAt, &creditPub, &unranked); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -925,6 +927,9 @@ func (s *Store) ContributorLeaderboard(workspaceIDs []int64, nowT time.Time) (*L
 		if a == nil {
 			a = &agg{discord: disc, models: map[string]bool{}}
 			byKey[key] = a
+		}
+		if unranked {
+			a.unranked = true
 		}
 		a.total++
 		if is7d {
@@ -978,6 +983,9 @@ func (s *Store) ContributorLeaderboard(workspaceIDs []int64, nowT time.Time) (*L
 		if online {
 			a.online = true
 		}
+		if t.LeaderboardUnranked {
+			a.unranked = true
+		}
 		if m := strings.TrimSpace(t.ReviewerModel); m != "" {
 			a.models[m] = true
 		}
@@ -1000,6 +1008,7 @@ func (s *Store) ContributorLeaderboard(workspaceIDs []int64, nowT time.Time) (*L
 			Online:       a.online,
 			Tier:         tier,
 			TierTone:     tone,
+			Unranked:     a.unranked,
 		}
 		if a.lastAt > 0 {
 			ent.LastReviewAt = time.Unix(a.lastAt, 0)
@@ -1011,6 +1020,9 @@ func (s *Store) ContributorLeaderboard(workspaceIDs []int64, nowT time.Time) (*L
 		}
 	}
 	sort.Slice(lb.Entries, func(i, j int) bool {
+		if lb.Entries[i].Unranked != lb.Entries[j].Unranked {
+			return !lb.Entries[i].Unranked
+		}
 		if lb.Entries[i].TotalReviews != lb.Entries[j].TotalReviews {
 			return lb.Entries[i].TotalReviews > lb.Entries[j].TotalReviews
 		}
@@ -1022,8 +1034,14 @@ func (s *Store) ContributorLeaderboard(workspaceIDs []int64, nowT time.Time) (*L
 		}
 		return strings.ToLower(lb.Entries[i].Discord) < strings.ToLower(lb.Entries[j].Discord)
 	})
+	rank := 0
 	for i := range lb.Entries {
-		lb.Entries[i].Rank = i + 1
+		if lb.Entries[i].Unranked {
+			lb.Entries[i].Rank = 0
+			continue
+		}
+		rank++
+		lb.Entries[i].Rank = rank
 	}
 	sort.Slice(lb.OnDeck, func(i, j int) bool {
 		if lb.OnDeck[i].Online != lb.OnDeck[j].Online {

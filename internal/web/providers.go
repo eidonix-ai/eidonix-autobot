@@ -106,6 +106,25 @@ func (s *Server) revokeReviewerToken(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/providers?revoked_reviewer=1#reviewers", http.StatusSeeOther)
 }
 
+func (s *Server) toggleReviewerUnranked(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	unranked := r.PostForm.Get("unranked") == "1"
+	err = s.st.SetReviewerLeaderboardUnranked(me(r), id, unranked)
+	if msg, ok := inputError(err); ok {
+		s.providersPage(w, r, http.StatusForbidden, map[string]any{"Error": msg})
+		return
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.fail(w, err)
+		return
+	}
+	http.Redirect(w, r, "/providers?updated_reviewer=1#reviewers", http.StatusSeeOther)
+}
+
 type providerRowView struct {
 	*store.Provider
 	Models        []string
@@ -183,9 +202,10 @@ type reviewerTokenAdminView struct {
 	Reviews7d       int
 	Reviews24h      int
 	LastCompletedAt time.Time
-	CreatedAt       time.Time
-	ExpiresAt       time.Time
-	CanRevoke       bool
+	CreatedAt           time.Time
+	ExpiresAt           time.Time
+	LeaderboardUnranked bool
+	CanRevoke           bool
 }
 
 type contributorSummaryView struct {
@@ -588,9 +608,10 @@ func (s *Server) providersPage(w http.ResponseWriter, r *http.Request, status in
 			Reviews7d:       st.Recent7d,
 			Reviews24h:      st.Recent24h,
 			LastCompletedAt: st.LastCompletedAt,
-			CreatedAt:       t.CreatedAt,
-			ExpiresAt:       t.ExpiresAt,
-			CanRevoke:       store.CanManageReviewerToken(me(r), &t, memberWS),
+			CreatedAt:           t.CreatedAt,
+			ExpiresAt:           t.ExpiresAt,
+			LeaderboardUnranked: t.LeaderboardUnranked,
+			CanRevoke:           store.CanManageReviewerToken(me(r), &t, memberWS),
 		}
 		revTokenViews = append(revTokenViews, rv)
 		totalCompletedReviews += st.TotalCompleted

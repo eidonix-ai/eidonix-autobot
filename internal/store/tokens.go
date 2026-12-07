@@ -37,9 +37,10 @@ type APIToken struct {
 	WorkspaceID      int64    // 0 means all workspaces (unless WorkspaceIDs is non-empty)
 	WorkspaceIDs     []int64  // optional explicit multi-repo allowlist
 	WorkspaceName    string   // display label for single or multi-repo scope
-	ReviewerDiscord  string   // Discord username bound to a reviewer-scoped token
-	ReviewerModel    string   // agreed frontier model bound to a reviewer-scoped token
-	CreditPublic     bool     // whether to credit ReviewerDiscord publicly on GitHub/dashboard (false = anonymous community contributor)
+	ReviewerDiscord     string   // Discord username bound to a reviewer-scoped token
+	ReviewerModel       string   // agreed frontier model bound to a reviewer-scoped token
+	CreditPublic        bool     // whether to credit ReviewerDiscord publicly on GitHub/dashboard (false = anonymous community contributor)
+	LeaderboardUnranked bool     // when true, shown at bottom of public leaderboard as Host without taking podium medals
 	WorkerState      string   // ready, busy, exhausted, cooldown, or ""
 	QuotaShortPct    int    // 0..100 remaining in short/5h window, or -1 if unknown
 	QuotaShortReset  time.Time
@@ -258,7 +259,7 @@ func scanAPIToken(row scanner) (*APIToken, error) {
 	var wsIDsRaw string
 	err := row.Scan(
 		&t.ID, &t.UserID, &t.Name, &t.Prefix, &t.Scope, &t.WorkspaceID, &wsIDsRaw, &wsName,
-		&t.ReviewerDiscord, &t.ReviewerModel, &t.CreditPublic,
+		&t.ReviewerDiscord, &t.ReviewerModel, &t.CreditPublic, &t.LeaderboardUnranked,
 		&t.WorkerState, &t.QuotaShortPct, &shortReset, &t.QuotaWeeklyPct, &weeklyReset, &cooldownUntil, &t.WorkerClient, &t.WorkerNote, &workerUpd,
 		&created, &expires, &lastUsed, &revoked,
 	)
@@ -296,7 +297,7 @@ func scanAPIToken(row scanner) (*APIToken, error) {
 }
 
 const apiTokenSelect = `SELECT t.id, t.user_id, t.name, t.prefix, t.scope, t.workspace_id, t.workspace_ids, w.name,
-	t.reviewer_discord, t.reviewer_model, t.credit_public,
+	t.reviewer_discord, t.reviewer_model, t.credit_public, t.leaderboard_unranked,
 	t.worker_state, t.quota_short_pct, t.quota_short_reset, t.quota_weekly_pct, t.quota_weekly_reset, t.cooldown_until, t.worker_client, t.worker_note, t.worker_updated_at,
 	t.created_at, t.expires_at, t.last_used_at, t.revoked_at
 	FROM api_tokens t LEFT JOIN workspaces w ON w.id = t.workspace_id`
@@ -456,6 +457,50 @@ func (s *Store) RevokeReviewerToken(actor *User, tokenID int64) error {
 		SET status = 'open', claim_id = '', claimed_by = NULL, claimed_token = NULL,
 		    claimed_discord = '', claimed_model = '', claimed_at = 0, lease_expires = 0
 		WHERE status = 'claimed' AND claimed_token = ?`, tokenID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SetReviewerLeaderboardUnranked marks or unmarks an active reviewer token as an unranked host
+// contributor (shown at the bottom of the public leaderboard without taking Gold/Silver/Bronze).
+func (s *Store) SetReviewerLeaderboardUnranked(actor *User, tokenID int64, unranked bool) error {
+	if actor == nil {
+		return invalid("Sign in to update reviewer tokens.")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	tok, err := scanAPIToken(tx.QueryRow(apiTokenSelect+` WHERE t.id = ?`, tokenID))
+	if err != nil {
+		return err
+	}
+	if !tok.IsReviewer() || !tok.RevokedAt.IsZero() {
+		return ErrNotFound
+	}
+	if !actor.IsAdmin && tok.UserID != actor.ID {
+		ids := tok.EffectiveWorkspaceIDs()
+		if len(ids) == 0 {
+			return invalid("Only an admin can update a global reviewer token.")
+		}
+		for _, wsID := range ids {
+			var member bool
+			if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = ? AND user_id = ?)`, wsID, actor.ID).Scan(&member); err != nil {
+				return err
+			}
+			if !member {
+				return invalid("You do not have access to all workspaces assigned to this reviewer token.")
+			}
+		}
+	}
+	flag := 0
+	if unranked {
+		flag = 1
+	}
+	if _, err := tx.Exec(`UPDATE api_tokens SET leaderboard_unranked = ? WHERE id = ? AND scope = 'reviewer' AND revoked_at = 0`, flag, tokenID); err != nil {
 		return err
 	}
 	return tx.Commit()

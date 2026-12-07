@@ -84,7 +84,7 @@
     <tbody>
     {{range .Leaderboard.Entries}}
     <tr>
-      <td><strong class="lb-rank-num">#{{.Rank}}</strong></td>
+      <td>{{if .Unranked}}<span class="rev-pill muted">Host</span>{{else}}<strong class="lb-rank-num">#{{.Rank}}</strong>{{end}}</td>
       <td><strong><code>@{{.Discord}}</code></strong></td>
       <td><span class="rev-pill {{.TierTone}}">{{.Tier}}</span></td>
       <td><strong>{{.TotalReviews}}</strong></td>

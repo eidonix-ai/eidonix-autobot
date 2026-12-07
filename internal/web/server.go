@@ -208,6 +208,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /contribute/inference", s.submitContributeInference)
 	s.mux.HandleFunc("GET /contribute/leaderboard", s.contributeLeaderboardPage)
 	s.mux.Handle("POST /providers/reviewers/{id}/revoke", s.auth(s.revokeReviewerToken))
+	s.mux.Handle("POST /providers/reviewers/{id}/unrank", s.auth(s.toggleReviewerUnranked))
 	s.mux.Handle("POST /logout", s.auth(s.logout))
 	s.mux.Handle("GET /account", s.auth(s.account))
 	s.mux.Handle("POST /account/password", s.auth(s.changePassword))

@@ -139,6 +139,25 @@ func TestProvidersContributorManagementAndJoinLinkLeaderboard(t *testing.T) {
 			t.Fatalf("expected %q on admin /providers page", want)
 		}
 	}
+	// 5b. Marking a host reviewer unranked keeps them at the bottom of Standings (with Host pill)
+	// and excludes them from Gold/Silver/Bronze podium medals.
+	unrankCode, unrankLoc, _ := cAdmin.post(fmt.Sprintf("/providers/reviewers/%d/unrank", tokPub.ID), url.Values{
+		"csrf":     {cAdmin.csrf()},
+		"unranked": {"1"},
+	})
+	if unrankCode != http.StatusSeeOther || unrankLoc != "/providers?updated_reviewer=1#reviewers" {
+		t.Fatalf("expected 303 redirect after unranking reviewer token, got code=%d loc=%q", unrankCode, unrankLoc)
+	}
+	code, lbUnranked := anon.get("/contribute/leaderboard?invite=" + inv.Slug)
+	if code != http.StatusOK {
+		t.Fatalf("leaderboard GET after unrank failed: %d", code)
+	}
+	if strings.Contains(lbUnranked, "#1 Gold") {
+		t.Fatalf("unranked host reviewer should not appear on the podium")
+	}
+	if !strings.Contains(lbUnranked, "@public_hero") || !strings.Contains(lbUnranked, ">Host<") {
+		t.Fatalf("expected unranked host reviewer to remain in Standings with Host label")
+	}
 	revCode, revLoc, _ := cAdmin.post(fmt.Sprintf("/providers/reviewers/%d/revoke", tokPub.ID), url.Values{
 		"csrf": {cAdmin.csrf()},
 	})

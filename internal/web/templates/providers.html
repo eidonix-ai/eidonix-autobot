@@ -290,6 +290,7 @@
       <td>
         <strong><code>@{{.Discord}}</code></strong>
         {{if not .CreditPublic}}<div class="prov-sub"><span class="rev-pill muted">Anonymous publicly</span></div>{{end}}
+        {{if .LeaderboardUnranked}}<div class="prov-sub"><span class="rev-pill muted">Host (unranked)</span></div>{{end}}
       </td>
       <td>
         <code>{{.Model}}</code>
@@ -311,10 +312,17 @@
       </td>
       <td>
         {{if .CanRevoke}}
-        <form method="post" action="/providers/reviewers/{{.TokenID}}/revoke">
-          <input type="hidden" name="csrf" value="{{$.CSRF}}">
-          <button class="danger prov-btn-sm">Revoke</button>
-        </form>
+        <div class="prov-chip-row">
+          <form method="post" action="/providers/reviewers/{{.TokenID}}/unrank">
+            <input type="hidden" name="csrf" value="{{$.CSRF}}">
+            <input type="hidden" name="unranked" value="{{if .LeaderboardUnranked}}0{{else}}1{{end}}">
+            <button class="secondary prov-btn-sm">{{if .LeaderboardUnranked}}Rank{{else}}Host{{end}}</button>
+          </form>
+          <form method="post" action="/providers/reviewers/{{.TokenID}}/revoke">
+            <input type="hidden" name="csrf" value="{{$.CSRF}}">
+            <button class="danger prov-btn-sm">Revoke</button>
+          </form>
+        </div>
         {{else}}
         <span class="muted">—</span>
         {{end}}
