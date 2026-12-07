@@ -325,7 +325,7 @@ func (s *Server) decide(ctx context.Context, ws *store.Workspace, d workflow.Dec
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("the decision failed: %v", err)
+		return nil, fmt.Errorf("the decision failed: %w", err)
 	}
 	out := &decisionAnswer{Choice: as[0].Choice}
 	for _, c := range d.Choices {

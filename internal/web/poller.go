@@ -495,6 +495,9 @@ func (pw *pollWS) see(ctx context.Context, l github.Listed) error {
 	if it.HeadSHA != prev.HeadSHA {
 		news = append(news, "pushes")
 		_ = st.UpdateItemHeadSHA(pw.ws.ID, l.Number, it.HeadSHA)
+		if n, serr := st.SupersedeQueuedRunsForHead(pw.ws.ID, l.Number, it.HeadSHA); serr == nil && n > 0 {
+			log.Printf("poller: %s #%d: superseded %d stale queued run(s) for older commit", pw.ws.Name, l.Number, n)
+		}
 	}
 	if it.EditSig != prev.EditSig {
 		news = append(news, "edits")

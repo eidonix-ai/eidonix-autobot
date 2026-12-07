@@ -4,7 +4,7 @@
 <div class="titlebar">
   <h1>Runs</h1>
   <div class="maint-actions">
-    <span class="live-count" id="runs-live-count" data-live><span class="dot {{if gt .LiveJobs.Active 0}}busy{{else}}on{{end}}"></span> {{.LiveJobs.Active}} active job{{if ne .LiveJobs.Active 1}}s{{end}}{{if gt .LiveJobs.Queued 0}} · {{.LiveJobs.Queued}} queued{{end}}</span>
+    <span class="live-count" id="runs-live-count" data-live><span class="dot {{if gt .LiveJobs.Active 0}}busy{{else}}on{{end}}"></span> {{.SlotUsed}}/{{.SlotLimit}} compute slots{{if gt .SlotWaiting 0}} · {{.SlotWaiting}} waiting{{end}}{{if gt .LiveJobs.Active 0}} · {{.LiveJobs.Active}} active job{{if ne .LiveJobs.Active 1}}s{{end}}{{end}}{{if gt .LiveJobs.Queued 0}} · {{.LiveJobs.Queued}} queued{{end}}</span>
     <form method="post" action="{{.WS.Path}}/maintenance">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <input type="hidden" name="from" value="{{.WS.Path}}/workflow-runs">
@@ -51,6 +51,7 @@
   <div class="l1">{{if eq .Kind "discord"}}{{if .ItemURL}}<a href="{{.ItemURL}}">Discord</a>{{else}}<span>Discord</span>{{end}}{{else}}<a href="{{.ItemURL}}">#{{.Item}}</a>{{end}} <span class="title">{{.Title}}</span>{{if .Dry}} <span class="tag">dry run</span>{{end}}{{if and (eq .Kind "pull request") .ItemClosed}} <span class="tag">{{.ItemState}}</span>{{end}}
     <span class="end"><span class="nowrap"><span class="dot {{.Dot}}"></span> {{.Status}}</span>{{if eq .State "queued"}}<form method="post" action="{{$.WS.Path}}/workflow-runs/{{.ID}}/bypass"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="from" value="list"><button class="link">Bypass queue</button></form>{{else if and (not .Dry) (or (eq .State "failed") (eq .State "stopped"))}}<form method="post" action="{{$.WS.Path}}/workflow-runs/{{.ID}}/resume"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="from" value="list"><button class="link">Resume</button></form>{{end}} <a href="{{$.WS.Path}}/workflow-runs/{{.ID}}">Run</a></span></div>
   <div class="l2 muted">{{if .Author}}{{if eq .Kind "discord"}}From{{else}}Author{{end}} {{.Author}} · {{end}}{{.Block}} · Started <span title="{{ts .Started}}">{{tsShort .Started}}</span> by {{.By}}{{if .Took}} · {{.Took}}{{end}}</div>
+  {{if .Detail}}<div class="l2 {{if eq .DetailTone "error"}}error{{else}}muted{{end}}">{{.Detail}}</div>{{end}}
 </li>{{else}}<li class="muted">{{if .Filtered}}Nothing matches.{{else}}No runs yet.{{end}}</li>{{end}}
 </ul>
 <p class="muted">Those in progress first, then the {{.Recent}} most recent.</p>

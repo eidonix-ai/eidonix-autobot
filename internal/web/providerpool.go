@@ -22,7 +22,7 @@ var providerCooldowns = []time.Duration{
 	5 * time.Minute,
 }
 
-const defaultPoolWaitCap = 30 * time.Second
+const defaultPoolWaitCap = 0 // 0 = wait until a concurrency slot frees or ctx is canceled (strict MaxConcurrent)
 
 type providerState struct {
 	inFlight  int
@@ -125,14 +125,7 @@ func (p *providerPool) acquire(ctx context.Context, candidates []store.Available
 		waitCap := p.waitCap
 		p.mu.Unlock()
 
-		if deadline == nil {
-			if waitCap <= 0 {
-				p.mu.Lock()
-				chosen, _ := p.pickLocked(eligible, true)
-				release := p.claimLocked(chosen.ProviderID, chosen.Model)
-				p.mu.Unlock()
-				return chosen, release, nil
-			}
+		if deadline == nil && waitCap > 0 {
 			timer := time.NewTimer(waitCap)
 			defer timer.Stop()
 			deadline = timer.C
@@ -312,6 +305,28 @@ func (s *Server) acquireStepModel(ctx context.Context, ws *store.Workspace, ref 
 		return nil, "", nil, len(candidates), err
 	}
 	return p, key, release, len(candidates), nil
+}
+
+// pooledAgentModel wraps an agent.Model so every individual LLM HTTP request (main agent turns,
+// closing writer turns, and sub-agent turns) acquires and releases a concurrency slot in pool
+// strictly for the duration of the HTTP request — never while idle on GitHub reads, sandboxes, or tools.
+type pooledAgentModel struct {
+	pool  *providerPool
+	cand  store.AvailableModel
+	inner agent.Model
+}
+
+func (m *pooledAgentModel) Complete(ctx context.Context, msgs []agent.Message, tools []agent.ToolSpec) (agent.Message, agent.Usage, error) {
+	if m.pool == nil {
+		return m.inner.Complete(ctx, msgs, tools)
+	}
+	_, release, err := m.pool.acquire(ctx, []store.AvailableModel{m.cand}, nil)
+	if err != nil {
+		return agent.Message{}, agent.Usage{}, err
+	}
+	reply, use, err := m.inner.Complete(ctx, msgs, tools)
+	release(err)
+	return reply, use, err
 }
 
 // runDecisionWithFailover executes a decision/classify/verify call against ref, automatically

@@ -1554,7 +1554,7 @@ func buildModelChips(models []store.ReviewedModel, finalModel, superModel string
 		chips = append(chips, modelChip{
 			Model:   m.Model,
 			Role:    roleText,
-			IsSuper: superModel != "" && strings.EqualFold(m.Model, superModel),
+			IsSuper: m.Frontier || (superModel != "" && strings.EqualFold(m.Model, superModel)),
 		})
 		if roleText != "" {
 			parts = append(parts, fmt.Sprintf("%s (%s)", m.Model, roleText))

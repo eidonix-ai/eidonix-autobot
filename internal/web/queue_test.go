@@ -230,14 +230,12 @@ func TestQueuedRunsStartInOrder(t *testing.T) {
 	}
 }
 
-// approvalGraph is ev1 into a Human Approval and then a case entry, and ev2 into an agent that waits at the gate.
+// approvalGraph is ev1 into a Human Approval and then a heavy agent (after), and ev2 into a gated agent.
 func (e *gateEnv) approvalGraph() {
 	e.t.Helper()
-	entry := workflow.CaseEntrySettings{Entry: "Approved.", Finalize: true}
-	g := workflow.Graph{Nodes: []workflow.Node{events[0], events[1], e.gateAgent("ag", "Gated review"),
-		{ID: "ap", Type: workflow.Approval, Name: "Hardware", Settings: rawJSON(workflow.ApprovalSettings{Request: "Go?", Hours: 1})},
-		{ID: "ce", Type: workflow.CaseEntry, Name: "After", Settings: rawJSON(entry)}},
-		Links: []workflow.Link{{From: "ev1", Out: "out", To: "ap", In: "in"}, {From: "ap", Out: "approved", To: "ce", In: "in"}, {From: "ev2", Out: "out", To: "ag", In: "in"}}}
+	g := workflow.Graph{Nodes: []workflow.Node{events[0], events[1], e.gateAgent("ag", "Gated review"), e.gateAgent("after", "After approval"),
+		{ID: "ap", Type: workflow.Approval, Name: "Hardware", Settings: rawJSON(workflow.ApprovalSettings{Request: "Go?", Hours: 1})}},
+		Links: []workflow.Link{{From: "ev1", Out: "out", To: "ap", In: "in"}, {From: "ap", Out: "approved", To: "after", In: "in"}, {From: "ev2", Out: "out", To: "ag", In: "in"}}}
 	w, _ := e.st.Workflow(e.ws.ID, workflow.PR)
 	if _, err := e.st.SaveWorkflow(e.ws.ID, workflow.PR, w.Version, string(rawJSON(g)), e.admin); err != nil {
 		e.t.Fatal(err)
@@ -245,7 +243,7 @@ func (e *gateEnv) approvalGraph() {
 }
 
 // A run that is only waiting for an approval does not count: others run meanwhile, even with a limit
-// of 1. Once it is answered, the run waits for a slot like any other before its next step.
+// of 1. Once it is answered, a heavy tool-using agent after the approval waits for a slot.
 func TestApprovalWaitFreesItsSlot(t *testing.T) {
 	e := newGateEnv(t, 1)
 	e.approvalGraph()
@@ -261,7 +259,7 @@ func TestApprovalWaitFreesItsSlot(t *testing.T) {
 	e.gate.letOne(t)
 	e.waitStatus(b, "done")
 
-	// A third run takes the only slot; the answer to the approval must wait for it.
+	// A third run takes the only slot; the heavy agent after approval must wait for it.
 	c := e.startItem("ev2", false)
 	e.gate.waitEntered(t, 1)
 	ap, err := e.st.ApprovalFor(a, "ap")
@@ -273,15 +271,51 @@ func TestApprovalWaitFreesItsSlot(t *testing.T) {
 	}
 	waitFor(t, "the approval step to end", func() bool { s, _ := e.st.WorkflowSteps(a); return s["ap"].Status == "done" })
 	time.Sleep(300 * time.Millisecond)
-	if s, _ := e.st.WorkflowSteps(a); s["ce"].Status != "pending" || e.status(a) != "running" {
-		t.Fatalf("the answered run went on past the limit: %+v", s["ce"])
+	if s, _ := e.st.WorkflowSteps(a); s["after"].Status != "pending" || e.status(a) != "running" {
+		t.Fatalf("the answered run went on past the limit: %+v", s["after"])
 	}
-	e.gate.letOne(t) // the third run ends: the answered run gets the slot
+	e.gate.openAll() // the third run ends: the answered run gets the slot
 	e.waitStatus(c, "done")
 	e.waitStatus(a, "done")
-	if s, _ := e.st.WorkflowSteps(a); s["ce"].Status != "done" {
-		t.Fatalf("the case entry after the approval: %+v", s["ce"])
+	if s, _ := e.st.WorkflowSteps(a); s["after"].Status != "done" {
+		t.Fatalf("the agent after the approval: %+v", s["after"])
 	}
+}
+
+// Non-agent blocks (Junction, Condition, CaseEntry, Classify, no-tools summaries) and lightweight
+// runs with no heavy tool-using agents never wait behind workspace compute slots.
+func TestNonAgentBlocksRunSlotFree(t *testing.T) {
+	e := newGateEnv(t, 1)
+	entry := workflow.CaseEntrySettings{Entry: "Instant note.", Finalize: true}
+	g := workflow.Graph{
+		Nodes: []workflow.Node{
+			events[0], events[1],
+			e.gateAgent("ag", "Heavy agent"),
+			{ID: "j1", Type: workflow.Junction, Name: "Wire"},
+			{ID: "ce", Type: workflow.CaseEntry, Name: "Instant", Settings: rawJSON(entry)},
+		},
+		Links: []workflow.Link{
+			{From: "ev1", Out: "out", To: "ag", In: "in"},
+			{From: "ev2", Out: "out", To: "j1", In: "in"},
+			{From: "j1", Out: "out", To: "ce", In: "in"},
+		},
+	}
+	w, _ := e.st.Workflow(e.ws.ID, workflow.PR)
+	if _, err := e.st.SaveWorkflow(e.ws.ID, workflow.PR, w.Version, string(rawJSON(g)), e.admin); err != nil {
+		t.Fatal(err)
+	}
+	// Heavy run occupies the workspace's single compute slot.
+	heavy := e.startItem("ev1", false)
+	e.gate.waitEntered(t, 1)
+
+	// Lightweight zero-slot run (ev2 -> Junction -> CaseEntry) completes immediately while heavy holds the slot.
+	fast := e.startItem("ev2", false)
+	e.waitStatus(fast, "done")
+	if e.status(heavy) != "running" {
+		t.Fatalf("heavy run should still be holding its slot, got %s", e.status(heavy))
+	}
+	e.gate.openAll()
+	e.waitStatus(heavy, "done")
 }
 
 // A queued run can be stopped: it becomes stopped, never starts, and the runs behind it move up.

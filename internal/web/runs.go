@@ -36,10 +36,12 @@ type runRow struct {
 	Status    string // State as the page says it: a queued run says its place in line
 	Dot       string // busy, on or off
 	Dry       bool
-	Started   time.Time
-	By        string // who started it: a person's name, or "Live" for the poller
-	Took      string
-	StoppedBy string
+	Started    time.Time
+	By         string // who started it: a person's name, or "Live" for the poller
+	Took       string
+	StoppedBy  string
+	Detail     string // concise status context: failed step error, active step + elapsed, frontier reviewer claim, retry reason, or stopped-by
+	DetailTone string // "error" for failed runs, "" otherwise
 }
 
 // testRow is one canvas test on the Runs page.
@@ -171,15 +173,23 @@ func (s *Server) runRows(ws *store.Workspace, runs []store.WorkflowRun) []runRow
 		if r.Status != "queued" { // a queued run has not started to take any time
 			row.Took = took(r.StartedAt, r.FinishedAt)
 		}
-		row.Dot = map[string]string{"running": "busy", "done": "on"}[r.Status]
+		row.Dot = map[string]string{"running": "busy", "done": "on", "failed": "bad"}[r.Status]
 		if row.Dot == "" {
 			row.Dot = "off"
 		}
-		if r.Status == "running" {
-			// A run whose only unfinished work is a person's answer gives its place to others (see
-			// queue.go): it says so, and is not counted as one of those running.
-			if name := waitingOn(s.st, r.ID, g); name != "" {
-				row.Status, row.Dot, row.Waiting = "waiting: "+name, "wait", true
+		switch r.Status {
+		case "running":
+			row.Detail, row.Status, row.Dot, row.Waiting = describeRunningRun(s.st, r.ID, g, row.Status, row.Dot)
+		case "failed":
+			row.Detail = describeFailedRun(s.st, r.ID, g)
+			if row.Detail != "" {
+				row.DetailTone = "error"
+			}
+		case "queued":
+			row.Detail = describeQueuedRetry(s.st, r.ID, g)
+		case "stopped":
+			if r.StoppedBy != "" {
+				row.Detail = "Stopped by " + r.StoppedBy
 			}
 		}
 		rows = append(rows, row)
@@ -187,27 +197,171 @@ func (s *Server) runRows(ws *store.Workspace, runs []store.WorkflowRun) []runRow
 	return rows
 }
 
-// waitingOn is the name of the step a running run waits on for a person's answer, when no step of it
-// is working; "" otherwise.
-func waitingOn(st *store.Store, run int64, g workflow.Graph) string {
-	steps, err := st.WorkflowSteps(run)
-	if err != nil {
+func formatReviewJobLine(j *store.ReviewJob) string {
+	if j == nil {
 		return ""
 	}
-	name := ""
+	switch j.Status {
+	case "claimed":
+		who := "@" + cmp.Or(j.ClaimedDiscord, "reviewer")
+		model := j.ClaimedModel
+		elapsed := ""
+		if !j.ClaimedAt.IsZero() {
+			elapsed = time.Since(j.ClaimedAt).Round(time.Second).String() + " elapsed"
+		}
+		left := ""
+		if !j.LeaseExpires.IsZero() && j.LeaseExpires.After(time.Now()) {
+			left = time.Until(j.LeaseExpires).Round(time.Minute).String() + " lease left"
+		}
+		parts := []string{"Frontier review claimed by " + who}
+		if model != "" {
+			parts = append(parts, model)
+		}
+		if elapsed != "" {
+			parts = append(parts, elapsed)
+		}
+		if left != "" {
+			parts = append(parts, left)
+		}
+		return strings.Join(parts, " · ")
+	case "open":
+		wait := ""
+		if !j.CreatedAt.IsZero() {
+			wait = " (" + time.Since(j.CreatedAt).Round(time.Second).String() + " waiting)"
+		}
+		return "Frontier review unclaimed in MCP queue" + wait
+	case "completed":
+		who := "@" + cmp.Or(j.SubmittedDiscord, "reviewer")
+		if j.SubmittedModel != "" {
+			return fmt.Sprintf("Frontier review completed by %s (%s)", who, j.SubmittedModel)
+		}
+		return "Frontier review completed by " + who
+	}
+	return ""
+}
+
+func describeRunningRun(st *store.Store, runID int64, g workflow.Graph, status, dot string) (detail, outStatus, outDot string, waiting bool) {
+	steps, err := st.WorkflowSteps(runID)
+	if err != nil {
+		return "", status, dot, false
+	}
+	byID := make(map[string]workflow.Node, len(g.Nodes))
+	for _, n := range g.Nodes {
+		byID[n.ID] = n
+	}
+	var runningParts []string
+	var waitID, waitName string
+	var waitStart time.Time
+	hasPending := false
 	for id, step := range steps {
 		switch step.Status {
 		case "running":
-			return ""
-		case "waiting":
-			for _, n := range g.Nodes {
-				if n.ID == id && (name == "" || g.NameOf(n) < name) {
-					name = g.NameOf(n)
-				}
+			name := id
+			if n, ok := byID[id]; ok {
+				name = g.NameOf(n)
 			}
+			if !step.StartedAt.IsZero() {
+				runningParts = append(runningParts, fmt.Sprintf("%s (%s)", name, time.Since(step.StartedAt).Round(time.Second)))
+			} else {
+				runningParts = append(runningParts, name)
+			}
+		case "waiting":
+			name := id
+			if n, ok := byID[id]; ok {
+				name = g.NameOf(n)
+			}
+			if waitName == "" || name < waitName {
+				waitID, waitName, waitStart = id, name, step.StartedAt
+			}
+		case "pending":
+			hasPending = true
 		}
 	}
-	return name
+	if len(runningParts) > 0 {
+		slices.Sort(runningParts)
+		return "Active step: " + strings.Join(runningParts, ", "), status, dot, false
+	}
+	if waitName != "" {
+		n := byID[waitID]
+		if n.Type == workflow.ExternalReview {
+			if j, jerr := st.ReviewJobFor(runID, waitID); jerr == nil && j != nil {
+				line := formatReviewJobLine(j)
+				if j.Status == "claimed" {
+					who := "@" + cmp.Or(j.ClaimedDiscord, "reviewer")
+					return line, "reviewing: " + who, "wait", true
+				}
+				return line, "waiting: " + waitName + " (unclaimed)", "wait", true
+			}
+		}
+		d := "Waiting on " + waitName
+		if !waitStart.IsZero() {
+			d += " (" + time.Since(waitStart).Round(time.Second).String() + ")"
+		}
+		return d, "waiting: " + waitName, "wait", true
+	}
+	if hasPending {
+		return "Waiting for a workspace compute slot to run next step", "waiting: compute slot", "wait", false
+	}
+	return "", status, dot, false
+}
+
+func describeFailedRun(st *store.Store, runID int64, g workflow.Graph) string {
+	steps, err := st.WorkflowSteps(runID)
+	if err != nil {
+		return ""
+	}
+	byID := make(map[string]workflow.Node, len(g.Nodes))
+	for _, n := range g.Nodes {
+		byID[n.ID] = n
+	}
+	var parts []string
+	for id, step := range steps {
+		if step.Status != "failed" {
+			continue
+		}
+		name := id
+		if n, ok := byID[id]; ok {
+			name = g.NameOf(n)
+		}
+		msg := oneLineOf(step.Error, 140)
+		if msg != "" {
+			parts = append(parts, fmt.Sprintf("%s: %s", name, msg))
+		} else {
+			parts = append(parts, name)
+		}
+	}
+	slices.Sort(parts)
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Failed at " + strings.Join(parts, " · ")
+}
+
+func describeQueuedRetry(st *store.Store, runID int64, g workflow.Graph) string {
+	steps, err := st.WorkflowSteps(runID)
+	if err != nil {
+		return ""
+	}
+	byID := make(map[string]workflow.Node, len(g.Nodes))
+	for _, n := range g.Nodes {
+		byID[n.ID] = n
+	}
+	var parts []string
+	for id, step := range steps {
+		if step.Status != "pending" || strings.TrimSpace(step.Error) == "" {
+			continue
+		}
+		name := id
+		if n, ok := byID[id]; ok {
+			name = g.NameOf(n)
+		}
+		parts = append(parts, fmt.Sprintf("%s: %s", name, oneLineOf(step.Error, 140)))
+	}
+	slices.Sort(parts)
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Last retry: " + strings.Join(parts, " · ")
 }
 
 // runGroup is what the Status filter and sort go by: running (at work), waiting (for a person),
@@ -315,9 +469,11 @@ func (s *Server) runsPage(w http.ResponseWriter, r *http.Request) {
 	}
 	maint := s.st.MaintenanceMode(ws.ID)
 	live := s.liveJobSummary(ws.ID)
+	slotUsed, slotLimit, slotWaiting := s.prSlotUsage(ws.ID)
 	s.render(w, r, http.StatusOK, "runs.html", map[string]any{"Title": "Runs · " + ws.Name, "WS": ws, "Rows": rows, "Tests": trows,
 		"Running": running || maint || live.Active() > 0, "Recent": recentRuns, "Wide": true,
 		"Maintenance": maint, "LiveJobs": live,
+		"SlotUsed": slotUsed, "SlotLimit": slotLimit, "SlotWaiting": slotWaiting,
 		"Q": q, "Show": show, "Sort": order, "HideClosed": hideClosed,
 		"Filtered": q != "" || (show != "" && show != "all") || order != "" || hideClosed})
 }

@@ -8,10 +8,11 @@ import (
 	"time"
 )
 
-// ReviewedModel summarizes one distinct model that executed non-dry agent steps on a PR.
+// ReviewedModel summarizes one distinct model that executed non-dry agent or external review steps on a PR.
 type ReviewedModel struct {
-	Model string
-	Roles []string // e.g. ["Re-review"] or ["Code correctness", "Gates and contracts"]
+	Model    string
+	Roles    []string // e.g. ["External Re-review"] or ["Code correctness", "Gates and contracts"]
+	Frontier bool     // true when this model completed an ExternalReview frontier job on this PR
 }
 
 // MergeReadyItem holds local database facts about an open non-draft PR with a case file, for
@@ -547,35 +548,66 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 		}
 	}
 
-	// 6. All distinct models that ran non-dry completed agent steps on this PR (uses agent_runs_item index).
+	// 6. All distinct models that ran non-dry completed external frontier reviews and local agent steps.
+	byModel := map[string]*ReviewedModel{}
+	var order []string
+	addModel := func(m, node string, frontier bool) {
+		m = strings.TrimSpace(m)
+		if m == "" {
+			return
+		}
+		rm := byModel[m]
+		if rm == nil {
+			rm = &ReviewedModel{Model: m}
+			byModel[m] = rm
+			order = append(order, m)
+		}
+		if frontier {
+			rm.Frontier = true
+		}
+		if node != "" && !slices.Contains(rm.Roles, node) {
+			rm.Roles = append(rm.Roles, node)
+		}
+	}
+	if jrows, jerr := s.db.Query(`SELECT submitted_model, node_name, run_id FROM review_jobs
+		WHERE workspace_id = ? AND item_number = ? AND status = 'completed' AND submitted_model != ''
+		ORDER BY id DESC`, it.WorkspaceID, it.Number); jerr == nil {
+		first := true
+		for jrows.Next() {
+			var m, node string
+			var rID int64
+			if jrows.Scan(&m, &node, &rID) != nil {
+				continue
+			}
+			if node == "" {
+				node = "Frontier review"
+			}
+			addModel(m, node, true)
+			if first && (it.FinalModel == "" || (it.LatestRunID > 0 && rID == it.LatestRunID)) {
+				it.FinalModel = strings.TrimSpace(m)
+			}
+			first = false
+		}
+		jrows.Close()
+	}
 	arows, err := s.db.Query(`SELECT model, node_name FROM agent_runs
 		WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND test = 0 AND status IN ('met', 'done') AND model != ''
 		ORDER BY id DESC`, it.WorkspaceID, it.Number)
 	if err == nil {
-		byModel := map[string]*ReviewedModel{}
-		var order []string
 		for arows.Next() {
 			var m, node string
 			if arows.Scan(&m, &node) != nil {
 				continue
 			}
-			rm := byModel[m]
-			if rm == nil {
-				rm = &ReviewedModel{Model: m}
-				byModel[m] = rm
-				order = append(order, m)
-			}
-			if node != "" && !slices.Contains(rm.Roles, node) {
-				rm.Roles = append(rm.Roles, node)
-			}
+			addModel(m, node, false)
 		}
 		arows.Close()
-		for _, m := range order {
-			it.Models = append(it.Models, *byModel[m])
-		}
-		if it.FinalModel == "" && len(it.Models) > 0 {
-			it.FinalModel = it.Models[0].Model
-		}
+	}
+	for _, m := range order {
+		it.Models = append(it.Models, *byModel[m])
+	}
+	if it.FinalModel == "" && len(it.Models) > 0 {
+		it.FinalModel = it.Models[0].Model
 	}
 
 	// 7. Parse contributor's Discord handle from this PR's description, falling back to their most

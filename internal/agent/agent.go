@@ -339,7 +339,7 @@ func run(ctx context.Context, cfg Config, conv *Conversation) *Transcript {
 		}
 		if err != nil {
 			tr.Outcome, tr.Error = Failed, err.Error()
-			if ctx.Err() != nil {
+			if ctx.Err() != nil && !IsTransientMessage(err.Error()) {
 				tr.Outcome, tr.Error = Budget, "stopped at the time limit without finishing"
 			}
 			if IsStopped(ctx) {
@@ -610,6 +610,9 @@ func complete(ctx context.Context, m Model, msgs []Message, tools []ToolSpec) (M
 		if try > 0 {
 			select {
 			case <-ctx.Done():
+				if err != nil && IsTransientError(err) {
+					return Message{}, Usage{}, err
+				}
 				return Message{}, Usage{}, ctx.Err()
 			case <-time.After(RetryWaits[try-1]):
 			}
@@ -646,9 +649,14 @@ func IsTransientMessage(msg string) bool {
 	}
 	lower := strings.ToLower(msg)
 	for _, token := range []string{
-		" 429 ", " 500 ", " 502 ", " 503 ", " 504 ", " 529 ",
-		"server_is_overloaded", "could not reach", "reading the answer",
-		"unexpected eof", "connection reset", "connection refused", "i/o timeout",
+		" 408 ", " 429 ", " 500 ", " 502 ", " 503 ", " 504 ",
+		" 520 ", " 521 ", " 522 ", " 523 ", " 524 ", " 529 ",
+		"server_is_overloaded", "overloaded", "rate limit", "too many requests",
+		"temporarily unavailable", "could not reach", "reading the answer",
+		"unexpected eof", "connection reset", "connection refused", "broken pipe",
+		"i/o timeout", "tls handshake timeout", "stream error",
+		"answered with something other than a chat completion",
+		"not the expected json",
 	} {
 		if strings.Contains(lower, token) {
 			return true

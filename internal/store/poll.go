@@ -398,8 +398,8 @@ func (s *Store) PruneEvents(before time.Time) error {
 }
 
 // WorkflowRunning reports whether a run from an event node on an item is still actively working or
-// queued. A run whose only active work is waiting on a human approval (even with downstream pending
-// steps gated behind that approval) does not block new activity.
+// queued. A run whose only active work is waiting on a human approval does not block new activity,
+// whereas an active external frontier review (open or claimed review_job) still counts as active.
 func (s *Store) WorkflowRunning(workspaceID int64, kind, node string, item int) (bool, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT count(*) FROM workflow_runs r
@@ -407,12 +407,14 @@ func (s *Store) WorkflowRunning(workspaceID int64, kind, node string, item int) 
 		  AND (r.status = 'queued' OR (r.status = 'running' AND (
 			NOT EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = r.id AND s.status = 'waiting')
 			OR EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = r.id AND s.status = 'running')
+			OR EXISTS (SELECT 1 FROM review_jobs j WHERE j.run_id = r.id AND j.status IN ('open', 'claimed'))
 		  )))`, workspaceID, kind, node, item).Scan(&n)
 	return n > 0, err
 }
 
 // ItemHasActiveRun reports whether any workflow run of kind is currently queued or actively working
-// on item (ignoring runs whose only active work is waiting on a human approval).
+// on item (ignoring runs whose only active work is waiting on a human approval, while keeping
+// active external frontier reviews counted as active).
 func (s *Store) ItemHasActiveRun(workspaceID int64, kind string, item int) (bool, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT count(*) FROM workflow_runs r
@@ -420,8 +422,40 @@ func (s *Store) ItemHasActiveRun(workspaceID int64, kind string, item int) (bool
 		  AND (r.status = 'queued' OR (r.status = 'running' AND (
 			NOT EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = r.id AND s.status = 'waiting')
 			OR EXISTS (SELECT 1 FROM workflow_steps s WHERE s.run_id = r.id AND s.status = 'running')
+			OR EXISTS (SELECT 1 FROM review_jobs j WHERE j.run_id = r.id AND j.status IN ('open', 'claimed'))
 		  )))`, workspaceID, kind, item).Scan(&n)
 	return n > 0, err
+}
+
+// HasOtherReviewedHead reports whether another non-dry-run PR review run (excluding runID) has
+// already queued, started, or completed on item at headSHA.
+func (s *Store) HasOtherReviewedHead(workspaceID int64, item int, headSHA string, excludeRunID int64) (bool, error) {
+	if headSHA == "" {
+		return false, nil
+	}
+	var n int
+	err := s.db.QueryRow(`SELECT count(*) FROM workflow_runs
+		WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0
+		  AND id != ? AND head_sha = ? AND status IN ('queued', 'running', 'done')`,
+		workspaceID, item, excludeRunID, headSHA).Scan(&n)
+	return n > 0, err
+}
+
+// SupersedeQueuedRunsForHead marks still-queued non-dry-run PR review runs for an older commit as
+// stopped when a newer commit arrives on the same PR, preventing duplicate queued work.
+func (s *Store) SupersedeQueuedRunsForHead(workspaceID int64, item int, newHeadSHA string) (int64, error) {
+	if newHeadSHA == "" {
+		return 0, nil
+	}
+	res, err := s.db.Exec(`UPDATE workflow_runs
+		SET status = 'stopped', stopped_by = 'superseded by newer commit', stopped_at = ?, finished_at = ?
+		WHERE workspace_id = ? AND kind = 'pr' AND item = ? AND dry_run = 0
+		  AND status = 'queued' AND head_sha != '' AND head_sha != ?`,
+		now(), now(), workspaceID, item, newHeadSHA)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // HasReviewedHead reports whether a non-dry-run PR review workflow (excluding draft-only runs,

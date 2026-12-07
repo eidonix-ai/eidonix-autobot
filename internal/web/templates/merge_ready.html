@@ -59,33 +59,6 @@
 </section>
 {{end}}
 
-{{if or .ExternalReviewers (gt .ReviewQueueOpen 0) (gt .ReviewQueueClaimed 0) (gt .PendingReviewerCount 0)}}
-<section class="panel rev-bar" aria-label="External frontier reviewers">
-  <div class="rev-bar-head">
-    <strong>Frontier Reviewers</strong>
-    <span class="rev-queue-meta">
-      {{if gt .ReviewQueueOpen 0}}<span class="rev-pill warn">{{.ReviewQueueOpen}} queued</span>{{else}}<span class="muted">0 queued</span>{{end}}
-      {{if gt .ReviewQueueClaimed 0}} · <span class="rev-pill busy">{{.ReviewQueueClaimed}} reviewing</span>{{end}}
-      {{if gt .PendingReviewerCount 0}} · <a href="/account#reviewer-requests" class="rev-pill warn">{{.PendingReviewerCount}} pending approval</a>{{end}}
-    </span>
-    <span class="rev-bar-link"><a href="/contribute">Contributor page</a> · <a href="/account#reviewer-tokens">Manage tokens</a></span>
-  </div>
-  {{if .ExternalReviewers}}
-  <div class="rev-bar-list">
-    {{range .ExternalReviewers}}
-    <div class="rev-worker {{.Tone}}" title="{{if .Client}}Client: {{.Client}}{{if .Note}} · {{.Note}}{{end}}{{if .LastSeen}} · last update {{.LastSeen}}{{end}}{{else if .Note}}{{.Note}}{{if .LastSeen}} · last update {{.LastSeen}}{{end}}{{else if .LastSeen}}Last update {{.LastSeen}}{{end}}">
-      <span class="rev-pill {{.Tone}}">{{.State}}</span>
-      <strong>{{.Model}}</strong>
-      <span class="muted">@{{.Discord}}{{if .Client}} · {{.Client}}{{end}}</span>
-      {{if .QuotaText}}<span class="rev-quota">{{.QuotaText}}</span>{{end}}
-      {{if .ResetText}}<span class="rev-reset">{{.ResetText}}</span>{{end}}
-    </div>
-    {{end}}
-  </div>
-  {{end}}
-</section>
-{{end}}
-
 {{if not .Cards}}
 <section class="panel">
   <p class="muted">

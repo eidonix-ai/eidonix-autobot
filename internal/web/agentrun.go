@@ -134,20 +134,20 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 		return 0, err
 	}
 	ref := a.Model
-	p, key, releaseProvider, _, err := s.acquireStepModel(parent, ws, ref, false, nil, true)
+	p, key, releasePick, _, err := s.acquireStepModel(parent, ws, ref, false, nil, true)
 	if err != nil {
 		return 0, err
 	}
 	started := false
-	defer func() {
-		if !started {
-			releaseProvider(nil)
-		}
-	}()
+	// Release the selection lease immediately; pooledAgentModel enforces MaxConcurrent per HTTP
+	// request across main agent turns, closing writer turns, and all sub-agents.
+	releasePick(nil)
 	if p.Kind != store.KindOpenAI {
 		return 0, errors.New("agents run on OpenAI-compatible providers for now; Anthropic's API comes next")
 	}
-	model := &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: ref.Model}
+	poolCand := store.AvailableModel{ProviderID: p.ID, ProviderName: p.Name, Model: ref.Model, MaxConcurrent: p.MaxConcurrent}
+	rawModel := &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: ref.Model}
+	model := &pooledAgentModel{pool: s.pool, cand: poolCand, inner: rawModel}
 	// The system prompt is only the harness's own preamble; everything about this task is in the
 	// first message, where it can be read on the block: Instruction, Additional instructions, Done when.
 	noTools := a.EffectiveNoTools()
@@ -177,10 +177,10 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 		} else {
 			var err error
 			if info, err = s.gh.PullRequest(ctx, token, ws.Name, num); err != nil {
-				return 0, fmt.Errorf("reading pull request #%d: %v", num, err)
+				return 0, fmt.Errorf("reading pull request #%d: %w", num, err)
 			}
 			if files, err = s.gh.PullRequestFiles(ctx, token, ws.Name, num); err != nil {
-				return 0, fmt.Errorf("reading pull request #%d's files: %v", num, err)
+				return 0, fmt.Errorf("reading pull request #%d's files: %w", num, err)
 			}
 		}
 		item, commit, prTools = num, info.HeadSHA, true
@@ -291,7 +291,7 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 		subTools := subAgentTools(cfg.Tools, a.Internet)
 		subs = &agent.SubAgents{St: s.st, ModelName: ref.Model, Provider: p.ID, System: fmt.Sprintf(subPreamble, ws.Name), Tools: subTools,
 			Model: func(session string) agent.Model {
-				return &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: ref.Model, Session: session}
+				return &pooledAgentModel{pool: s.pool, cand: poolCand, inner: &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: ref.Model, Session: session}}
 			},
 			MaxTurns: a.MaxTurns, Window: cfg.Window, AtOnce: a.SubAgents, PerRun: a.SubAgentsPerRun,
 			Context: subAgentContext(kind, values), NoCitationMarks: cfg.NoCitationMarks}
@@ -304,7 +304,7 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 	} else {
 		conv = agent.NewResearchConversation(ref.Model, p.ID, cfg.System, cfg.Tools, closing)
 	}
-	model.Session = conv.Session
+	rawModel.Session = conv.Session
 	var threadID int64
 	if th != nil {
 		threadID = th.ID
@@ -392,8 +392,6 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 	rctx, stop := context.WithCancelCause(parent)
 	release := s.running.add(liveKey{agent: true, id: id}, stop)
 	go func() {
-		var providerErr error
-		defer func() { releaseProvider(providerErr) }()
 		defer release()
 		defer survive(fmt.Sprintf("agent run %d", id), func(msg string) {
 			// A crash keeps what the run had: the written report if there is one, else the research's,
@@ -481,10 +479,12 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 			tr = agent.RunClosing(ctx, cfg, conv, writer)
 		} else {
 			tr = agent.Run(ctx, cfg, conv)
+			if tr != nil && strings.TrimSpace(tr.Report) == "" && tr.Outcome != agent.Stopped && tr.Outcome != agent.Failed && pad != nil {
+				if notes := strings.TrimSpace(agent.NotesReport(pad)); notes != "" {
+					tr.Report = notes
+				}
+			}
 			captureAndClose(tr)
-		}
-		if tr != nil && tr.Outcome == agent.Failed && agent.IsTransientMessage(tr.Error) {
-			providerErr = errors.New(tr.Error)
 		}
 		finish(tr)
 	}()

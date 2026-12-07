@@ -108,15 +108,83 @@ func (s *Server) poolLimit(p slotPool) int {
 	return s.st.MaxRuns(p.ws)
 }
 
+// nodeNeedsSlot reports whether executing node n requires a workspace compute slot.
+// Only heavy multi-turn tool-using local agents consume a workspace slot; instant routing/action
+// blocks, Classify, Decision, no-tools summaries, ExternalReview, Approval, and machine-bound
+// test steps run slot-free (still bounded by providerPool MaxConcurrent and per-machine queues).
+func nodeNeedsSlot(n workflow.Node, kind string) bool {
+	if n.Type != workflow.Agent {
+		return false
+	}
+	a, err := workflow.AgentSettingsOf(n, kind)
+	if err != nil {
+		return true
+	}
+	return len(a.Machines) == 0 && !a.NoTools
+}
+
+// graphNeedsSlot reports whether any node reachable from eventNode in graphJSON requires a
+// workspace compute slot. Lightweight zero-slot runs (e.g., PR Conflict, PR Draft) skip the
+// heavy-review queue entirely so they never stall behind multi-minute reviews.
+func graphNeedsSlot(graphJSON, eventNode, kind string) bool {
+	if strings.TrimSpace(graphJSON) == "" {
+		return true
+	}
+	var g workflow.Graph
+	if err := json.Unmarshal([]byte(graphJSON), &g); err != nil {
+		return true
+	}
+	byID := make(map[string]workflow.Node, len(g.Nodes))
+	for _, n := range g.Nodes {
+		byID[n.ID] = n
+	}
+	if eventNode == "" {
+		for _, n := range g.Nodes {
+			if nodeNeedsSlot(n, kind) {
+				return true
+			}
+		}
+		return false
+	}
+	adj := map[string][]string{}
+	for _, l := range g.Links {
+		adj[l.From] = append(adj[l.From], l.To)
+	}
+	seen := map[string]bool{eventNode: true}
+	queue := []string{eventNode}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if n, ok := byID[cur]; ok && nodeNeedsSlot(n, kind) {
+			return true
+		}
+		for _, nxt := range adj[cur] {
+			if !seen[nxt] {
+				seen[nxt] = true
+				queue = append(queue, nxt)
+			}
+		}
+	}
+	return false
+}
+
 // admit records a new run: running, with a slot, when its pool has one free and nothing waits
-// for it; otherwise queued.
+// for it; otherwise queued. Runs whose reachable subgraph contains no heavy tool-using agent
+// start immediately without consuming a workspace slot (unless maintenance mode is active).
 func (s *Server) admit(r store.WorkflowRun, nodes []string, by *store.User) (id int64, queued bool, err error) {
 	p := slotPool{ws: r.WorkspaceID, discord: r.Kind == workflow.Discord}
+	needsSlot := graphNeedsSlot(r.Graph, r.EventNode, r.Kind)
 	k := &s.slots
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	ahead, err := s.st.QueuedRunsFor(p.ws, p.discord)
 	paused := s.st.MaintenanceMode(p.ws)
+	if !needsSlot && !paused {
+		if id, err = s.st.StartWorkflowRun(r, nodes, by); err != nil {
+			return 0, false, err
+		}
+		return id, false, nil
+	}
+	ahead, err := s.st.QueuedRunsFor(p.ws, p.discord)
 	free := !paused && err == nil && len(ahead) == 0 && !k.waiting(p) && k.used(p) < s.poolLimit(p)
 	if !free {
 		r.Status = "queued"
@@ -136,6 +204,22 @@ func (s *Server) holdsSlot(run int64) bool {
 	defer s.slots.mu.Unlock()
 	_, ok := s.slots.held[run]
 	return ok
+}
+
+// prSlotUsage returns how many PR/Issue compute slots are held, the workspace cap, and how many
+// resumed runs are currently waiting for a compute slot.
+func (s *Server) prSlotUsage(ws int64) (used, limit, waiting int) {
+	p := slotPool{ws: ws, discord: false}
+	s.slots.mu.Lock()
+	used = s.slots.used(p)
+	for _, w := range s.slots.waiters {
+		if w.pool == p {
+			waiting++
+		}
+	}
+	s.slots.mu.Unlock()
+	limit = s.st.MaxRuns(ws)
+	return used, limit, waiting
 }
 
 // releaseSlot gives a run's slot back, if it holds one, and starts what that lets start.
@@ -294,6 +378,14 @@ func (s *Server) startQueued(id int64) {
 			s.st.StopWorkflowRun(id, by)
 			s.releaseSlot(id)
 			return
+		}
+		if workflow.IsPRKind(rs.run.Kind) && rs.run.HeadSHA != "" && rs.it != nil && rs.it.pr != nil && rs.it.pr.HeadSHA != "" {
+			if dup, derr := s.st.HasOtherReviewedHead(rs.ws.ID, rs.run.Item, rs.it.pr.HeadSHA, id); derr == nil && dup {
+				log.Printf("workflow run %d: stopped before start (already reviewed current commit)", id)
+				s.markStopped(id, "already reviewed current commit")
+				s.releaseSlot(id)
+				return
+			}
 		}
 	}
 	s.launch(rs)

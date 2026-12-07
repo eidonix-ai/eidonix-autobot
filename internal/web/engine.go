@@ -617,23 +617,17 @@ func (s *Server) drive(rs *runState) {
 		id string
 		o  stepOutcome
 	}
-	results := make(chan finished)
+	results := make(chan finished, len(rs.g.Nodes)+1)
 	running := 0
 	transientNodes := map[string]string{} // node id -> error for transient failures eligible for queue retry
-	// A run counts against its workspace's PR/Issue limit (see queue.go) except while everything
-	// going on is steps waiting for a person's answer or machine-bound test steps (which have their
-	// own 1-per-machine queue so hardware tests never wait behind or occupy PR/Issue review slots).
+	// A run counts against its workspace's PR/Issue limit (see queue.go) ONLY while executing a
+	// heavy multi-turn tool-using local agent (nodeNeedsSlot). All instant routing/action blocks
+	// (Junction, Condition, Post, ApplyLabels, MergeQueue, DiscordDM, ClosePR, OpenPR, CaseEntry),
+	// Classify, Decision, no-tools single-shot summaries, ExternalReview, Approval, and machine-bound
+	// test steps run slot-free (bounded by providerPool MaxConcurrent and per-machine queues).
 	holding, slotFree := s.holdsSlot(rs.run.ID), 0
 	isSlotFree := func(n workflow.Node) bool {
-		switch n.Type {
-		case workflow.Approval, workflow.ExternalReview, workflow.TestRun, workflow.Post, workflow.ModelOverride, workflow.MergeQueue:
-			return true
-		case workflow.Agent:
-			if a, err := workflow.AgentSettingsOf(n, rs.run.Kind); err == nil && len(a.Machines) > 0 {
-				return true
-			}
-		}
-		return false
+		return !nodeNeedsSlot(n, rs.run.Kind)
 	}
 	// A resumed run picks up its steps that were waiting for a person or an external reviewer.
 	for _, n := range rs.g.Nodes {
@@ -1937,6 +1931,7 @@ type stepView struct {
 	Model, Provider                          string // internal attribution for agent steps
 	Took                                     string
 	Approval                                 *store.Approval // a Human Approval's request
+	ReviewInfo                               string          // live ExternalReview claim/queue status
 }
 
 // workflowRun is a run's page: live while it runs (the page refreshes itself), then its record.
@@ -1962,15 +1957,18 @@ func (s *Server) workflowRun(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	// In the order they ran, then the ones that did not.
+	// Failed and executed steps first (even fail-start steps with StartedAt == 0), then pending/skipped.
 	order := append([]workflow.Node{}, g.Nodes...)
 	slices.SortStableFunc(order, func(a, b workflow.Node) int {
 		sa, sb := steps[a.ID], steps[b.ID]
 		rank := func(st store.WorkflowStep) int {
-			if st.StartedAt.IsZero() || st.Status == "skipped" {
-				return 1
+			if st.Status == "failed" {
+				return 0
 			}
-			return 0
+			if st.StartedAt.IsZero() || st.Status == "skipped" {
+				return 2
+			}
+			return 1
 		}
 		if d := rank(sa) - rank(sb); d != 0 {
 			return d
@@ -1998,13 +1996,18 @@ func (s *Server) workflowRun(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if !st.FinishedAt.IsZero() && !st.StartedAt.IsZero() && st.Status != "skipped" {
-			v.Took = st.FinishedAt.Sub(st.StartedAt).Round(time.Second).String()
+		if !st.StartedAt.IsZero() && st.Status != "skipped" {
+			v.Took = took(st.StartedAt, st.FinishedAt)
 		}
 		if v.Port == "out" {
 			v.Port = ""
 		}
 		v.Approval = approvals[n.ID]
+		if n.Type == workflow.ExternalReview {
+			if j, jerr := s.st.ReviewJobFor(run.ID, n.ID); jerr == nil && j != nil {
+				v.ReviewInfo = formatReviewJobLine(j)
+			}
+		}
 		views = append(views, v)
 	}
 	what := "pull request"
