@@ -46,7 +46,9 @@ func reviewerCronSnippet(wsName, model string) string {
 	if strings.TrimSpace(scope) == "" {
 		scope = "all authorized workspaces"
 	}
-	return fmt.Sprintf(`Run every 5 minutes (e.g. via /schedule in agy with model %s High):
+	return fmt.Sprintf(`Recommended: run via cron/systemd with a 0-token list_review_jobs pre-check and a fresh agy --print process per PR (see /contribute for the copyable script).
+
+If running interactively via /schedule in agy (%s, Extra High), run /compact immediately after every completed review so idle polls do not carry 300K-500K+ tokens of old PR history:
 
 Check the Autobot MCP server for open external review work across %s:
 1. Call claim_review_job with no arguments.
