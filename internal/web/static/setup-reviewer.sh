@@ -212,33 +212,75 @@ fi
 echo "\$\$" > "\$LOCKDIR/pid"
 trap 'rm -rf "\$LOCKDIR" 2>/dev/null || true' EXIT
 
-# Zero-token queue check BEFORE launching agy:
-OPEN=\$(python3 - <<'PY'
-import json, os, urllib.request
+# Zero-token queue check + quota guard BEFORE launching agy:
+OPEN=\$(python3 - "$CLIENT_BIN" "$MODEL" "$MCP_URL" <<'PY'
+import json, os, subprocess, sys, urllib.request
+
+agy_bin, model, default_url = sys.argv[1], sys.argv[2], sys.argv[3]
+auth, url = "", default_url
 for p in ("~/.gemini/config/mcp_config.json", "~/.gemini/antigravity-cli/mcp_config.json"):
     fp = os.path.expanduser(p)
     if not os.path.exists(fp):
         continue
     srv = (json.load(open(fp)).get("mcpServers") or {}).get("autobot") or {}
     auth = (srv.get("headers") or {}).get("Authorization", "")
-    url = srv.get("url") or srv.get("serverUrl") or "$MCP_URL"
-    if not auth:
-        continue
-    try:
-        req = urllib.request.Request(
-            url,
-            data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                             "params": {"name": "list_review_jobs", "arguments": {"status": "open"}}}).encode(),
-            headers={"Content-Type": "application/json", "Authorization": auth},
-        )
-        body = json.loads(urllib.request.urlopen(req, timeout=15).read())
-        txt = next((c.get("text", "") for c in (body.get("result") or {}).get("content") or [] if c.get("type") == "text"), "{}")
-        jobs = [j for j in (json.loads(txt).get("jobs") or []) if j.get("eligible_for_my_model", True)]
-        print(len(jobs))
-    except Exception:
-        print(0)
-    break
-else:
+    url = srv.get("url") or srv.get("serverUrl") or default_url
+    if auth:
+        break
+if not auth:
+    print(0)
+    sys.exit(0)
+
+def mcp(tool, args):
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": tool, "arguments": args}}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": auth},
+    )
+    body = json.loads(urllib.request.urlopen(req, timeout=15).read())
+    txt = next((c.get("text", "") for c in (body.get("result") or {}).get("content") or [] if c.get("type") == "text"), "{}")
+    return json.loads(txt) if txt.strip().startswith("{") else {}
+
+# Check remaining quota via 'agy usage --json' (0 LLM tokens); pause cleanly if <= 5%.
+try:
+    prefix = "3p" if "claude" in model.lower() else "gemini"
+    raw = subprocess.check_output([agy_bin, "usage", "--json"], stderr=subprocess.DEVNULL, timeout=15).decode()
+    u = json.loads(raw)
+    sp, wp, sr, wr = -1, -1, "", ""
+    for g in (u.get("command") or {}).get("data", {}).get("groups") or []:
+        for b in g.get("buckets") or []:
+            if not (b.get("id") or "").lower().startswith(prefix):
+                continue
+            frac = b.get("remaining_fraction")
+            pct = int(round(float(frac) * 100)) if frac is not None else -1
+            rst = b.get("reset_time") or ""
+            if rst.startswith("1970-01-01"):
+                rst = ""
+            if b.get("window") == "5h":
+                sp, sr = pct, rst
+            elif b.get("window") == "weekly":
+                wp, wr = pct, rst
+    if sp >= 0 or wp >= 0:
+        low = (sp >= 0 and sp <= 5) or (wp >= 0 and wp <= 5)
+        st = {"state": "cooldown" if low else "ready", "short_pct": sp, "weekly_pct": wp}
+        if sr: st["short_reset_at"] = sr
+        if wr: st["weekly_reset_at"] = wr
+        if low:
+            st["note"] = f"Auto-paused at <=5% quota (5h={sp}%, weekly={wp}%)"
+        try: mcp("report_worker_status", st)
+        except Exception: pass
+        if low:
+            print(0)
+            sys.exit(0)
+except Exception:
+    pass
+
+try:
+    res = mcp("list_review_jobs", {"status": "open"})
+    jobs = [j for j in (res.get("jobs") or []) if j.get("eligible_for_my_model", True)]
+    print(len(jobs))
+except Exception:
     print(0)
 PY
 )
@@ -340,9 +382,18 @@ EOF
   launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || launchctl load "$PLIST"
   SCHED_DESC="macOS LaunchAgent ($PLIST)"
 elif command -v systemctl >/dev/null 2>&1 && systemctl --user list-timers >/dev/null 2>&1; then
-  echo "==> Installing Linux systemd --user timer (every ${INTERVAL}s)"
-  mkdir -p "$SYSTEMD_DIR"
-  cat > "$SYSTEMD_DIR/autobot-reviewer.service" <<EOF
+  # Ensure user timers survive SSH logout; fall back to crontab if linger cannot be enabled.
+  LINGER_OK="0"
+  if command -v loginctl >/dev/null 2>&1; then
+    loginctl enable-linger "$USER" >/dev/null 2>&1 || true
+    if [[ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || true)" == "yes" ]]; then
+      LINGER_OK="1"
+    fi
+  fi
+  if [[ "$LINGER_OK" == "1" ]]; then
+    echo "==> Installing Linux systemd --user timer (every ${INTERVAL}s, linger enabled)"
+    mkdir -p "$SYSTEMD_DIR"
+    cat > "$SYSTEMD_DIR/autobot-reviewer.service" <<EOF
 [Unit]
 Description=Autobot External PR Reviewer ($CLIENT / $MODEL)
 
@@ -355,7 +406,7 @@ UMask=0077
 StandardOutput=append:$LOG_FILE
 StandardError=append:$LOG_FILE
 EOF
-  cat > "$SYSTEMD_DIR/autobot-reviewer.timer" <<EOF
+    cat > "$SYSTEMD_DIR/autobot-reviewer.timer" <<EOF
 [Unit]
 Description=Poll Autobot open PR review queue every ${INTERVAL}s
 
@@ -367,9 +418,16 @@ Unit=autobot-reviewer.service
 [Install]
 WantedBy=timers.target
 EOF
-  systemctl --user daemon-reload
-  systemctl --user enable --now autobot-reviewer.timer
-  SCHED_DESC="systemd --user timer (autobot-reviewer.timer)"
+    systemctl --user daemon-reload
+    systemctl --user enable --now autobot-reviewer.timer
+    SCHED_DESC="systemd --user timer (autobot-reviewer.timer)"
+  else
+    MINS=$(( (INTERVAL + 59) / 60 ))
+    [[ "$MINS" -lt 1 ]] && MINS=1
+    echo "==> Installing crontab entry (every ${MINS}m; survives SSH logout without systemd linger)"
+    ( (crontab -l 2>/dev/null | grep -v '# autobot-reviewer$' || true); echo "*/${MINS} * * * * $SANDBOX/run-reviewer.sh >> $LOG_FILE 2>&1 # autobot-reviewer" ) | crontab -
+    SCHED_DESC="crontab (every ${MINS}m)"
+  fi
 else
   MINS=$(( (INTERVAL + 59) / 60 ))
   [[ "$MINS" -lt 1 ]] && MINS=1

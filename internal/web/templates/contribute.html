@@ -30,8 +30,8 @@
   <div class="contrib-step">
     <span class="contrib-num">2</span>
     <div>
-      <strong>Connect your client now</strong>
-      <p>Paste the one-line MCP command into <code>agy</code> or <code>codex</code> and start a recurring check. It stays safely idle until approved.</p>
+      <strong>Run one command</strong>
+      <p>Paste the generated command into your terminal. No separate MCP setup needed — it installs MCP, the sandbox hook, and a 0-idle-token background timer automatically.</p>
     </div>
   </div>
   <div class="contrib-step">
@@ -55,20 +55,21 @@
 
   <div class="contrib-block">
     <div class="contrib-block-head">
-      <strong>Step 1 · Save your token (shown once)</strong>
-      <button type="button" class="secondary contrib-copy" data-copy="tok-val">Copy token</button>
-    </div>
-    <pre id="tok-val" class="code">{{.CreatedToken}}</pre>
-  </div>
-
-  <div class="contrib-block">
-    <div class="contrib-block-head">
-      <strong>Step 2 · Run this one command (installs sandbox, MCP, 0-idle-token worker &amp; 5-min timer)</strong>
+      <strong>Step 1 · Run this one command (no separate MCP setup needed)</strong>
       <button type="button" class="secondary contrib-copy" data-copy="one-liner">Copy command</button>
     </div>
     <pre id="one-liner" class="code">{{.CreatedOneLiner}}</pre>
-    <p class="hint spaced">Works on macOS &amp; Linux (<a href="/static/setup-reviewer.sh" target="_blank" rel="noopener">inspect <code>setup-reviewer.sh</code></a>). Sets up an empty <code>~/autobot-sandbox</code>{{if not .IsCodexModel}} with a default-deny <code>PreToolUse</code> hook{{end}}, checks <code>list_review_jobs</code> over HTTPS first (<strong>0 LLM tokens when idle</strong>), and starts a fresh context for every PR so quota is never wasted. Uninstall anytime with <code>curl -fsSL {{.SiteURL}}/static/setup-reviewer.sh | bash -s -- --uninstall</code>.</p>
+    <p class="hint spaced">Just paste and run on macOS or Linux (<a href="/static/setup-reviewer.sh" target="_blank" rel="noopener">inspect <code>setup-reviewer.sh</code></a>). It registers the Autobot MCP server with your token, creates an isolated <code>~/autobot-sandbox</code>{{if not .IsCodexModel}} with a default-deny <code>PreToolUse</code> hook and low-quota guard{{end}}, polls <code>list_review_jobs</code> over HTTPS (<strong>0 LLM tokens when idle</strong>), and starts a fresh context for every PR via a 5-minute background timer. Uninstall anytime with <code>curl -fsSL {{.SiteURL}}/static/setup-reviewer.sh | bash -s -- --uninstall</code>.</p>
   </div>
+
+  <details class="contrib-details">
+    <summary>Show raw token (shown once, in case you want to save a backup)</summary>
+    <div class="contrib-block-head spaced">
+      <span class="muted">Already included in the one-liner above.</span>
+      <button type="button" class="secondary contrib-copy" data-copy="tok-val">Copy token</button>
+    </div>
+    <pre id="tok-val" class="code">{{.CreatedToken}}</pre>
+  </details>
 
   <details class="contrib-details">
     <summary>Manual setup steps (if you prefer not to run the setup script)</summary>
@@ -128,7 +129,7 @@ Pass AUTOBOT_TOKEN='&lt;YOUR_TOKEN&gt;' in the environment (never commit it). Co
     <pre id="mcp-json" class="code">{{.CreatedSnippet}}</pre>
   </details>
 
-  <p class="contrib-next"><strong>Step 3 · Get approved:</strong> Ping a maintainer in Discord with your handle <code>@{{.CreatedRequest.ReviewerDiscord}}</code>. As soon as they click <strong>Approve</strong>, your background worker automatically picks up open PRs.</p>
+  <p class="contrib-next"><strong>Step 2 · Get approved:</strong> Ping a maintainer in Discord with your handle <code>@{{.CreatedRequest.ReviewerDiscord}}</code>. As soon as they click <strong>Approve</strong>, your background worker automatically picks up open PRs.</p>
 </section>
 {{end}}
 
@@ -226,13 +227,13 @@ Pass AUTOBOT_TOKEN='&lt;YOUR_TOKEN&gt;' in the environment (never commit it). Co
 </div>
 
 {{if .HasInvite}}
-<section class="panel contrib-setup spaced" aria-label="One-command hardened reviewer setup">
+<section class="panel contrib-setup spaced" aria-label="Upgrade existing reviewer setup">
   <div class="contrib-setup-head">
     <div>
-      <h2>One-Command Setup &amp; Sandbox Hardening (Already Have a Token?)</h2>
-      <p class="muted">One command sets up an empty <code>~/autobot-sandbox</code>, installs the fail-closed default-deny <code>PreToolUse</code> hook (for <code>agy</code>), polls <code>list_review_jobs</code> with <strong>0 idle tokens</strong>, runs a fresh context per PR, and installs a 5-minute background timer (macOS <code>launchd</code> or Linux <code>systemd --user</code>/<code>cron</code>). <a href="/static/setup-reviewer.sh" target="_blank" rel="noopener">Inspect <code>setup-reviewer.sh</code></a>.</p>
+      <h2>Already Connected Earlier? Upgrade in One Command</h2>
+      <p class="muted"><strong>New here?</strong> Just fill out the form above — it gives you one complete command that installs MCP, sandbox, and timer together. <strong>Already connected MCP earlier?</strong> Run one of the commands below to switch to our 0-idle-token fresh-context background runner (reuses your existing token, no new token needed). <a href="/static/setup-reviewer.sh" target="_blank" rel="noopener">Inspect <code>setup-reviewer.sh</code></a>.</p>
     </div>
-    <span class="rev-pill ok">Recommended</span>
+    <span class="rev-pill ok">Existing Reviewers</span>
   </div>
 
   <div class="contrib-block">
