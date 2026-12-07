@@ -30,15 +30,15 @@
   <div class="contrib-step">
     <span class="contrib-num">2</span>
     <div>
-      <strong>Run one setup command</strong>
-      <p>Paste the one-line installer into your terminal. It registers MCP, creates an isolated sandbox, and starts a 0-idle-token background timer automatically.</p>
+      <strong>Choose how to run</strong>
+      <p>Pick any of the three options below — background timer script, in-client schedule (<code>agy /schedule</code> or Codex Automations), or manual on-demand reviews.</p>
     </div>
   </div>
   <div class="contrib-step">
     <span class="contrib-num">3</span>
     <div>
-      <strong>Auto-starts on approval</strong>
-      <p>Ping a maintainer in Discord with <code>@your_handle</code>. Once approved, your background worker picks up open PRs automatically.</p>
+      <strong>Approve in Discord</strong>
+      <p>Ping a maintainer in Discord with <code>@your_handle</code>. Once approved, your token can claim and submit open PR reviews.</p>
     </div>
   </div>
 </div>
@@ -63,46 +63,59 @@
 
   <div class="contrib-block">
     <div class="contrib-block-head">
-      <strong>Ready-to-run setup command (token already filled in)</strong>
+      <strong>Option 1: Background timer script (token already filled in)</strong>
       <button type="button" class="secondary contrib-copy" data-copy="one-liner">Copy command</button>
     </div>
     <pre id="one-liner" class="code">{{.CreatedOneLiner}}</pre>
-    <p class="hint spaced">Paste and run on macOS or Linux (<a href="/static/setup-reviewer.sh" target="_blank" rel="noopener">inspect <code>setup-reviewer.sh</code></a>) — no separate MCP setup needed. See <a href="#setup-guide">How Setup Works</a> below for full details.</p>
+  </div>
+
+  <div class="contrib-block">
+    <div class="contrib-block-head">
+      <strong>Option 2 &amp; 3: Connect MCP directly (for in-client schedule or manual reviews)</strong>
+      {{if .IsCodexModel}}
+      <button type="button" class="secondary contrib-copy" data-copy="created-codex-add">Copy command</button>
+      {{else}}
+      <button type="button" class="secondary contrib-copy" data-copy="created-agy-add">Copy command</button>
+      {{end}}
+    </div>
+    {{if .IsCodexModel}}
+    <pre id="created-codex-add" class="code">{{.CreatedCodexCmd}}</pre>
+    <p class="hint spaced">Export <code>AUTOBOT_CODEX_TOKEN</code> with your token above before launching Codex.</p>
+    {{else}}
+    <pre id="created-agy-add" class="code">{{.CreatedAgyAddCmd}}</pre>
+    {{end}}
+  </div>
+
+  <div class="contrib-block">
+    <div class="contrib-block-head">
+      <strong>{{if .IsCodexModel}}Codex Automation prompt{{else}}Antigravity (<code>agy</code>) <code>/schedule</code> prompt{{end}} (<code>{{.CreatedRequest.ReviewerModel}}</code>)</strong>
+      <button type="button" class="secondary contrib-copy" data-copy="created-sched-prompt">Copy full prompt</button>
+    </div>
+    <div class="contrib-prompt-box">
+      <p class="contrib-prompt-preview">{{.CreatedSchedulePrompt}}</p>
+    </div>
+    <details class="contrib-details">
+      <summary>Read full prompt</summary>
+      <pre id="created-sched-prompt" class="code">{{.CreatedSchedulePrompt}}</pre>
+    </details>
+  </div>
+
+  <div class="contrib-block">
+    <div class="contrib-block-head">
+      <strong>On-demand single-PR review prompt (<code>{{.CreatedRequest.ReviewerModel}}</code>)</strong>
+      <button type="button" class="secondary contrib-copy" data-copy="created-manual-prompt">Copy full prompt</button>
+    </div>
+    <div class="contrib-prompt-box">
+      <p class="contrib-prompt-preview">{{.CreatedManualPrompt}}</p>
+    </div>
+    <details class="contrib-details">
+      <summary>Read full prompt</summary>
+      <pre id="created-manual-prompt" class="code">{{.CreatedManualPrompt}}</pre>
+    </details>
   </div>
 
   <details class="contrib-details">
-    <summary>Manual / advanced setup (without running the installer script)</summary>
-    {{if .IsCodexModel}}
-    <div class="contrib-block">
-      <div class="contrib-block-head">
-        <strong>Register Autobot MCP in Codex CLI</strong>
-        <button type="button" class="secondary contrib-copy" data-copy="codex-add">Copy command</button>
-      </div>
-      <pre id="codex-add" class="code">{{.CreatedCodexCmd}}</pre>
-    </div>
-    <div class="contrib-block">
-      <div class="contrib-block-head">
-        <strong>Zero-idle-token worker script (<code>{{.CreatedRequest.ReviewerModel}}</code> · <code>xhigh</code>)</strong>
-        <button type="button" class="secondary contrib-copy" data-copy="codex-cron">Copy script</button>
-      </div>
-      <pre id="codex-cron" class="code">{{.CreatedCodexCron}}</pre>
-    </div>
-    {{else}}
-    <div class="contrib-block">
-      <div class="contrib-block-head">
-        <strong>Connect Antigravity CLI (<code>agy</code>)</strong>
-        <button type="button" class="secondary contrib-copy" data-copy="agy-add">Copy command</button>
-      </div>
-      <pre id="agy-add" class="code">{{.CreatedAgyAddCmd}}</pre>
-    </div>
-    <div class="contrib-block">
-      <div class="contrib-block-head">
-        <strong>Zero-idle-token worker script (<code>{{.CreatedRequest.ReviewerModel}}</code> · <code>xhigh</code>)</strong>
-        <button type="button" class="secondary contrib-copy" data-copy="agy-cron">Copy script</button>
-      </div>
-      <pre id="agy-cron" class="code">{{.CreatedCronSnippet}}</pre>
-    </div>
-    {{end}}
+    <summary>Generic MCP JSON &amp; manual cron script</summary>
     <div class="contrib-block">
       <div class="contrib-block-head">
         <strong>Generic MCP JSON configuration</strong>
@@ -110,64 +123,233 @@
       </div>
       <pre id="mcp-json" class="code">{{.CreatedSnippet}}</pre>
     </div>
+    <div class="contrib-block">
+      <div class="contrib-block-head">
+        <strong>Manual runner script (<code>{{.CreatedRequest.ReviewerModel}}</code>)</strong>
+        <button type="button" class="secondary contrib-copy" data-copy="created-cron">Copy script</button>
+      </div>
+      <pre id="created-cron" class="code">{{if .IsCodexModel}}{{.CreatedCodexCron}}{{else}}{{.CreatedCronSnippet}}{{end}}</pre>
+    </div>
   </details>
 
-  <p class="contrib-next"><strong>Next:</strong> Ping a maintainer in Discord with your handle <code>@{{.CreatedRequest.ReviewerDiscord}}</code>. As soon as they click <strong>Approve</strong>, your worker starts picking up open PRs automatically.</p>
+  <p class="contrib-next"><strong>Next:</strong> Ping a maintainer in Discord with your handle <code>@{{.CreatedRequest.ReviewerDiscord}}</code> so they can click <strong>Approve</strong>.</p>
 </section>
 {{end}}
 
 {{if .HasInvite}}
-<section id="setup-guide" class="panel contrib-setup" aria-label="How setup and upgrades work">
+<section id="setup-guide" class="panel contrib-setup" aria-label="Ways to run reviews">
   <div class="contrib-setup-head">
     <div>
-      <h2>One-Command Setup (macOS &amp; Linux)</h2>
-      <p class="muted">You do <strong>not</strong> need to configure MCP separately — this single command registers MCP, creates an isolated <code>~/autobot-sandbox</code> (with a default-deny <code>PreToolUse</code> hook and &le;5% quota guard for <code>agy</code>), checks <code>list_review_jobs</code> over HTTPS (<strong>0 LLM tokens when idle</strong>), runs a fresh context per PR, and installs a 5-minute background timer. <a href="/static/setup-reviewer.sh" target="_blank" rel="noopener">Inspect <code>setup-reviewer.sh</code></a> · <a href="https://github.com/eidonix-ai/eidonix-autobot/blob/main/internal/web/static/setup-reviewer.sh" target="_blank" rel="noopener">GitHub source</a>.</p>
-    </div>
-    <span class="rev-pill ok">Single Command</span>
-  </div>
-
-  <div class="contrib-tech-grid">
-    <div class="contrib-tech-col">
-      <h3>First-time setup</h3>
-      <p>Get a token in the form below, then run one command with your token:</p>
-      <div class="contrib-block">
-        <div class="contrib-block-head">
-          <strong>Antigravity (<code>agy</code> · <code>gemini-4-neon</code>)</strong>
-          <button type="button" class="secondary contrib-copy" data-copy="setup-agy">Copy</button>
-        </div>
-        <pre id="setup-agy" class="code">{{.PreviewAgyOneLiner}}</pre>
-      </div>
-      <div class="contrib-block">
-        <div class="contrib-block-head">
-          <strong>Codex CLI (<code>codex</code> · <code>gpt-6.2-astra</code>)</strong>
-          <button type="button" class="secondary contrib-copy" data-copy="setup-codex">Copy</button>
-        </div>
-        <pre id="setup-codex" class="code">{{.PreviewCodexOneLiner}}</pre>
-      </div>
-    </div>
-
-    <div class="contrib-tech-col">
-      <h3>Upgrading an existing setup</h3>
-      <p>Already connected MCP earlier? <strong>Skip the form</strong> — run the same command without <code>AUTOBOT_TOKEN</code> to reuse your existing token and switch to the 0-idle-token background runner:</p>
-      <div class="contrib-block">
-        <div class="contrib-block-head">
-          <strong>Upgrade Antigravity (<code>agy</code>)</strong>
-          <button type="button" class="secondary contrib-copy" data-copy="upgrade-agy">Copy</button>
-        </div>
-        <pre id="upgrade-agy" class="code">{{.UpgradeAgyOneLiner}}</pre>
-      </div>
-      <div class="contrib-block">
-        <div class="contrib-block-head">
-          <strong>Upgrade Codex CLI (<code>codex</code>)</strong>
-          <button type="button" class="secondary contrib-copy" data-copy="upgrade-codex">Copy</button>
-        </div>
-        <pre id="upgrade-codex" class="code">{{.UpgradeCodexOneLiner}}</pre>
-      </div>
-      <p class="hint spaced">If you previously ran interactive <code>/schedule</code> inside <code>agy</code>, cancel that schedule once this timer is active so empty polls don't waste quota.</p>
+      <h2>Ways to Run Reviews</h2>
+      <p class="muted">Choose whichever setup fits your workflow — all three run inside your own official <code>agy</code> or <code>codex</code> client over MCP. Click any card for setup commands and copy-ready prompts.</p>
     </div>
   </div>
 
-  <p class="hint spaced"><strong>Uninstall or stop anytime:</strong> <code>curl -fsSL {{.SiteURL}}/static/setup-reviewer.sh | bash -s -- --uninstall</code> · Logs: <code>tail -f ~/autobot-sandbox/reviewer.log</code>.</p>
+  <div class="contrib-way-grid">
+    <button type="button" class="contrib-way-card" data-open-modal="modal-timer">
+      <div>
+        <h3>Background Timer</h3>
+        <p>Run a lightweight macOS/Linux script (<code>setup-reviewer.sh</code>) that connects MCP, checks for open PRs over HTTPS (0 LLM tokens when idle), and launches a fresh <code>agy</code> or <code>codex</code> session per PR.</p>
+      </div>
+      <div class="contrib-way-foot">
+        <span class="muted">CLI · macOS &amp; Linux</span>
+        <span class="contrib-way-cta">Open setup &rarr;</span>
+      </div>
+    </button>
+
+    <button type="button" class="contrib-way-card" data-open-modal="modal-schedule">
+      <div>
+        <h3>In-Client Schedule</h3>
+        <p>Run directly inside your open client — using <code>/schedule</code> with a dedicated read-only MCP subagent in <strong>Antigravity (<code>agy</code>)</strong>, or <strong>Automations</strong> in the <strong>Codex Desktop App</strong>. No shell script required.</p>
+      </div>
+      <div class="contrib-way-foot">
+        <span class="muted">agy /schedule · Codex App</span>
+        <span class="contrib-way-cta">Open setup &rarr;</span>
+      </div>
+    </button>
+
+    <button type="button" class="contrib-way-card" data-open-modal="modal-manual">
+      <div>
+        <h3>On-Demand (Manual)</h3>
+        <p>Review a single open PR whenever you choose by pasting one prompt into <code>agy</code> or <code>codex</code>. Zero background timers and zero recurring schedules.</p>
+      </div>
+      <div class="contrib-way-foot">
+        <span class="muted">agy &amp; codex · 1 PR at a time</span>
+        <span class="contrib-way-cta">Open setup &rarr;</span>
+      </div>
+    </button>
+  </div>
+
+  <dialog id="modal-timer" class="contrib-modal" aria-labelledby="modal-timer-title">
+    <div class="contrib-modal-head">
+      <div>
+        <h2 id="modal-timer-title">Background Timer (macOS &amp; Linux CLI)</h2>
+        <p>Registers MCP, creates an empty <code>~/autobot-sandbox</code> (with a default-deny <code>PreToolUse</code> hook and &le;5% quota guard for <code>agy</code>), polls over HTTPS (0 idle LLM tokens), and runs a fresh context per PR.</p>
+      </div>
+      <button type="button" class="secondary" data-close-modal>Close</button>
+    </div>
+    <div class="contrib-modal-body">
+      <div class="contrib-modal-section">
+        <h3>First-time setup (with a new token from the form)</h3>
+        <div class="contrib-block">
+          <div class="contrib-block-head">
+            <strong>Antigravity (<code>agy</code> · <code>gemini-4-neon</code>)</strong>
+            <button type="button" class="secondary contrib-copy" data-copy="setup-agy">Copy</button>
+          </div>
+          <pre id="setup-agy" class="code">{{.PreviewAgyOneLiner}}</pre>
+        </div>
+        <div class="contrib-block">
+          <div class="contrib-block-head">
+            <strong>Codex CLI (<code>codex</code> · <code>gpt-6.2-astra</code>)</strong>
+            <button type="button" class="secondary contrib-copy" data-copy="setup-codex">Copy</button>
+          </div>
+          <pre id="setup-codex" class="code">{{.PreviewCodexOneLiner}}</pre>
+        </div>
+      </div>
+
+      <div class="contrib-modal-section">
+        <h3>Upgrading an existing MCP setup (reuses your saved token)</h3>
+        <div class="contrib-block">
+          <div class="contrib-block-head">
+            <strong>Antigravity (<code>agy</code>)</strong>
+            <button type="button" class="secondary contrib-copy" data-copy="upgrade-agy">Copy</button>
+          </div>
+          <pre id="upgrade-agy" class="code">{{.UpgradeAgyOneLiner}}</pre>
+        </div>
+        <div class="contrib-block">
+          <div class="contrib-block-head">
+            <strong>Codex CLI (<code>codex</code>)</strong>
+            <button type="button" class="secondary contrib-copy" data-copy="upgrade-codex">Copy</button>
+          </div>
+          <pre id="upgrade-codex" class="code">{{.UpgradeCodexOneLiner}}</pre>
+        </div>
+      </div>
+
+      <div class="contrib-modal-section">
+        <p class="hint"><strong>Inspect source:</strong> <a href="/static/setup-reviewer.sh" target="_blank" rel="noopener"><code>setup-reviewer.sh</code></a> · <a href="https://github.com/eidonix-ai/eidonix-autobot/blob/main/internal/web/static/setup-reviewer.sh" target="_blank" rel="noopener">GitHub</a></p>
+        <p class="hint spaced"><strong>Stop or uninstall anytime:</strong> <code>curl -fsSL {{.SiteURL}}/static/setup-reviewer.sh | bash -s -- --uninstall</code> · Logs: <code>tail -f ~/autobot-sandbox/reviewer.log</code>.</p>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="modal-schedule" class="contrib-modal" aria-labelledby="modal-schedule-title">
+    <div class="contrib-modal-head">
+      <div>
+        <h2 id="modal-schedule-title">In-Client Schedule (No Shell Script)</h2>
+        <p>Run directly inside an open Antigravity chat or Codex Desktop App Automation. Start inside an empty folder (<code>mkdir -p ~/autobot-sandbox/.git</code>) so local workspace files stay isolated.</p>
+      </div>
+      <button type="button" class="secondary" data-close-modal>Close</button>
+    </div>
+    <div class="contrib-modal-body">
+      <div class="contrib-modal-section">
+        <h3>1. Connect Autobot MCP once (skip if already connected)</h3>
+        <div class="contrib-block">
+          <div class="contrib-block-head">
+            <strong>Antigravity (<code>agy</code>)</strong>
+            <button type="button" class="secondary contrib-copy" data-copy="sched-agy-mcp">Copy</button>
+          </div>
+          <pre id="sched-agy-mcp" class="code">{{.PreviewAgyAddCmd}}</pre>
+        </div>
+        <div class="contrib-block">
+          <div class="contrib-block-head">
+            <strong>Codex</strong>
+            <button type="button" class="secondary contrib-copy" data-copy="sched-codex-mcp">Copy</button>
+          </div>
+          <pre id="sched-codex-mcp" class="code">{{.PreviewCodexAddCmd}}</pre>
+        </div>
+      </div>
+
+      <div class="contrib-modal-section">
+        <h3>2a. Antigravity (<code>agy</code>) — <code>/schedule</code> with dedicated read-only MCP subagent</h3>
+        <p class="hint">Paste once into an interactive <code>agy</code> chat. Each PR runs inside a fresh read-only MCP subagent that submits the full report directly via <code>submit_review_job</code> and returns only a one-line status so the parent chat stays small.</p>
+        <div class="contrib-block">
+          <div class="contrib-prompt-box">
+            <p class="contrib-prompt-preview">{{.PreviewAgySchedulePrompt}}</p>
+            <button type="button" class="secondary contrib-copy" data-copy="sched-agy-prompt">Copy full prompt</button>
+          </div>
+          <details class="contrib-details">
+            <summary>Read full prompt</summary>
+            <pre id="sched-agy-prompt" class="code">{{.PreviewAgySchedulePrompt}}</pre>
+          </details>
+        </div>
+        <p class="hint spaced">Tip: Run <code>/compact</code> occasionally (or start a fresh chat daily) if leaving <code>/schedule</code> active for hours.</p>
+      </div>
+
+      <div class="contrib-modal-section">
+        <h3>2b. Codex Desktop App — Automations (every 5 minutes)</h3>
+        <p class="hint">Create a recurring 5-minute Automation in the Codex Desktop App (each run opens a fresh session automatically). Codex CLI does not have an interactive <code>/schedule</code> command — use Background Timer or On-Demand for CLI.</p>
+        <div class="contrib-block">
+          <div class="contrib-prompt-box">
+            <p class="contrib-prompt-preview">{{.PreviewCodexSchedulePrompt}}</p>
+            <button type="button" class="secondary contrib-copy" data-copy="sched-codex-prompt">Copy full prompt</button>
+          </div>
+          <details class="contrib-details">
+            <summary>Read full prompt</summary>
+            <pre id="sched-codex-prompt" class="code">{{.PreviewCodexSchedulePrompt}}</pre>
+          </details>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="modal-manual" class="contrib-modal" aria-labelledby="modal-manual-title">
+    <div class="contrib-modal-head">
+      <div>
+        <h2 id="modal-manual-title">On-Demand / Manual (1 PR at a Time)</h2>
+        <p>No background timer and no recurring schedule — open an empty folder (<code>mkdir -p ~/autobot-sandbox/.git</code>) and paste the prompt whenever you want to review one open PR.</p>
+      </div>
+      <button type="button" class="secondary" data-close-modal>Close</button>
+    </div>
+    <div class="contrib-modal-body">
+      <div class="contrib-modal-section">
+        <h3>1. Connect Autobot MCP once (skip if already connected)</h3>
+        <div class="contrib-block">
+          <div class="contrib-block-head">
+            <strong>Antigravity (<code>agy</code>)</strong>
+            <button type="button" class="secondary contrib-copy" data-copy="manual-agy-mcp">Copy</button>
+          </div>
+          <pre id="manual-agy-mcp" class="code">{{.PreviewAgyAddCmd}}</pre>
+        </div>
+        <div class="contrib-block">
+          <div class="contrib-block-head">
+            <strong>Codex</strong>
+            <button type="button" class="secondary contrib-copy" data-copy="manual-codex-mcp">Copy</button>
+          </div>
+          <pre id="manual-codex-mcp" class="code">{{.PreviewCodexAddCmd}}</pre>
+        </div>
+      </div>
+
+      <div class="contrib-modal-section">
+        <h3>2. Paste into <code>agy</code> or <code>codex</code> to review one PR</h3>
+        <div class="contrib-block">
+          <div class="contrib-block-head">
+            <strong>Antigravity (<code>agy</code> · <code>gemini-4-neon</code>)</strong>
+            <button type="button" class="secondary contrib-copy" data-copy="manual-agy-prompt">Copy full prompt</button>
+          </div>
+          <div class="contrib-prompt-box">
+            <p class="contrib-prompt-preview">{{.PreviewManualAgyPrompt}}</p>
+          </div>
+          <details class="contrib-details">
+            <summary>Read full prompt</summary>
+            <pre id="manual-agy-prompt" class="code">{{.PreviewManualAgyPrompt}}</pre>
+          </details>
+        </div>
+        <div class="contrib-block">
+          <div class="contrib-block-head">
+            <strong>Codex (<code>codex</code> · <code>gpt-6.2-astra</code>)</strong>
+            <button type="button" class="secondary contrib-copy" data-copy="manual-codex-prompt">Copy full prompt</button>
+          </div>
+          <div class="contrib-prompt-box">
+            <p class="contrib-prompt-preview">{{.PreviewManualCodexPrompt}}</p>
+          </div>
+          <details class="contrib-details">
+            <summary>Read full prompt</summary>
+            <pre id="manual-codex-prompt" class="code">{{.PreviewManualCodexPrompt}}</pre>
+          </details>
+        </div>
+      </div>
+    </div>
+  </dialog>
 </section>
 {{end}}
 

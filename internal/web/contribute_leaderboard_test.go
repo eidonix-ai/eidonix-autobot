@@ -259,3 +259,38 @@ func TestReviewerMCPCodeInspectionTools(t *testing.T) {
 		t.Fatalf("list_review_files failed: err=%v res=%+v raw=%s", lErr, lRes, lRaw)
 	}
 }
+
+func TestContributeEqualWeightRunModesAndPrompts(t *testing.T) {
+	e := newEnv(t)
+	admin := e.user("admin", true)
+	ws, err := e.st.CreateWorkspace("o/r", admin, "bot", "gh-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, err := e.st.CreateContributeInvite(admin, "LIL Community", []int64{ws.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	anon := e.browser()
+	code, body := anon.get("/contribute?invite=" + inv.Slug)
+	if code != http.StatusOK {
+		t.Fatalf("GET /contribute?invite=... = %d", code)
+	}
+	for _, want := range []string{
+		`data-open-modal="modal-timer"`,
+		`data-open-modal="modal-schedule"`,
+		`data-open-modal="modal-manual"`,
+		`id="modal-timer"`,
+		`id="modal-schedule"`,
+		`id="modal-manual"`,
+		`autobot-reviewer`,
+		`/schedule`,
+		`Codex Desktop App`,
+		`Copy full prompt`,
+		`Read full prompt`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/contribute missing expected element %q", want)
+		}
+	}
+}
