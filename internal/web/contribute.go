@@ -307,6 +307,20 @@ func contributeCodexCmd(endpoint string) string {
 	return fmt.Sprintf(`codex mcp add autobot --url %s --bearer-token-env-var AUTOBOT_CODEX_TOKEN`, shellSingleQuote(endpoint))
 }
 
+func contributeSetupOneLiner(siteURL, mcpURL, model, token string) string {
+	client := "agy"
+	if strings.HasPrefix(model, "gpt-") {
+		client = "codex"
+	}
+	scriptURL := strings.TrimRight(siteURL, "/") + "/static/setup-reviewer.sh"
+	if token != "" {
+		return fmt.Sprintf("curl -fsSL %s | AUTOBOT_TOKEN=%s bash -s -- --client %s --model %s --url %s",
+			shellSingleQuote(scriptURL), shellSingleQuote(token), client, shellSingleQuote(model), shellSingleQuote(mcpURL))
+	}
+	return fmt.Sprintf("curl -fsSL %s | bash -s -- --client %s --model %s --url %s",
+		shellSingleQuote(scriptURL), client, shellSingleQuote(model), shellSingleQuote(mcpURL))
+}
+
 func contributeAgyCron(endpoint, model string) string {
 	cliModel := model
 	if model == "claude-opus-5.5" {
@@ -437,7 +451,11 @@ func (s *Server) renderContribute(w http.ResponseWriter, r *http.Request, status
 	data["PublicWorkspaces"] = wss
 	data["AllowedModels"] = publicModelOptions
 	mcpURL := s.mcpEndpointURL(r)
+	siteURL := s.publicSiteURL(r)
 	data["MCPURL"] = mcpURL
+	data["SiteURL"] = siteURL
+	data["DefaultAgyOneLiner"] = contributeSetupOneLiner(siteURL, mcpURL, "gemini-4-neon", "")
+	data["DefaultCodexOneLiner"] = contributeSetupOneLiner(siteURL, mcpURL, "gpt-6.2-astra", "")
 	data["DefaultAgyCron"] = contributeAgyCron(mcpURL, "gemini-4-neon")
 	if u, csrf := s.optionalUser(r); u != nil {
 		data["Me"] = u
@@ -876,6 +894,7 @@ func (s *Server) submitContribute(w http.ResponseWriter, r *http.Request) {
 		"CreatedToken":       rawTok,
 		"CreatedSnippet":     mcpConfigSnippet(endpoint, rawTok),
 		"CreatedAgyAddCmd":   reviewerAgyAddSnippet(endpoint, rawTok),
+		"CreatedOneLiner":    contributeSetupOneLiner(s.publicSiteURL(r), endpoint, req.ReviewerModel, rawTok),
 		"CreatedCronSnippet": contributeAgyCron(endpoint, req.ReviewerModel),
 		"CreatedCodexCmd":    contributeCodexCmd(endpoint),
 		"CreatedCodexCron":   contributeCodexCron(endpoint, req.ReviewerModel),
