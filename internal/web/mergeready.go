@@ -1605,7 +1605,7 @@ func formatAuthorStanding(assoc string) string {
 	}
 }
 
-func mergeFilterURL(basePath, show, ws, label string) string {
+func mergeFilterURL(basePath, show, ws, label, searchQ string) string {
 	v := url.Values{}
 	if show != "" && show != "ready" {
 		v.Set("show", show)
@@ -1615,6 +1615,9 @@ func mergeFilterURL(basePath, show, ws, label string) string {
 	}
 	if label != "" {
 		v.Set("label", label)
+	}
+	if strings.TrimSpace(searchQ) != "" {
+		v.Set("q", strings.TrimSpace(searchQ))
 	}
 	if enc := v.Encode(); enc != "" {
 		return basePath + "?" + enc
@@ -1678,6 +1681,9 @@ func testOutcomeForItem(it store.MergeReadyItem) string {
 	}
 	if runState == "passed" || reportOutcome == "passed" {
 		return "passed"
+	}
+	if it.TestOutcome == "declined" && shaMatches(it.HeadSHA, it.TestReportSHA) {
+		return "declined"
 	}
 	if reportApplies {
 		return "inconclusive"
@@ -2154,8 +2160,9 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 	q := r.URL.Query()
 	filterWS := strings.TrimSpace(q.Get("ws"))
 	filterLabel := strings.TrimSpace(q.Get("label"))
+	searchQ := strings.TrimSpace(q.Get("q"))
 	show := strings.TrimSpace(q.Get("show"))
-	if show != "all" && show != "changes" && show != "stale" && show != "blocked" && show != "awaiting_ci" {
+	if show != "all" && show != "changes" && show != "stale" && show != "blocked" && show != "awaiting_ci" && show != "decisions" {
 		show = "ready"
 	}
 
@@ -2191,6 +2198,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		s.fail(w, err)
 		return
 	}
+	rawApprovals, _ := s.st.PendingApprovalsForWorkspaces(allIDs)
 
 	// Fetch live GitHub CI + merge-conflict status (2-min TTL cache, concurrent) ONLY for fresh
 	// Autobot-Ready PRs so we never waste maintainer clicks on PRs with conflicts or unrun/failed CI.
@@ -2218,6 +2226,8 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			return verdict == "ready" && stale
 		case "changes":
 			return verdict == "changes_requested"
+		case "decisions":
+			return false // rendered via dedicated decision sections unless cross-tab search is active
 		default:
 			return true
 		}
@@ -2234,9 +2244,26 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		return false
 	}
 
+	// Count & filter live workflow approvals matching workspace/search filters.
+	var filteredApprovals []store.PendingApprovalItem
+	for _, ap := range rawApprovals {
+		if wsByID[ap.WorkspaceID] == nil {
+			continue
+		}
+		if filterWS != "" && !strings.EqualFold(ap.WorkspaceName, filterWS) {
+			continue
+		}
+		if searchQ != "" && !matchesPRSearch(ap.WorkspaceName, ap.ItemNumber, ap.ItemTitle+" "+ap.NodeName, "", "", searchQ) {
+			continue
+		}
+		filteredApprovals = append(filteredApprovals, ap)
+	}
+
 	// Phase 1: compute tab counts, repo counts, and tag facets from the lightweight batch rows
 	// (zero scratchpad reads, zero Goldmark rendering on filtered-out PRs).
 	var freshReadyCount, awaitingCICount, blockedCount, staleReadyCount, changesCount, allCount int
+	var pendingTestItems []store.MergeReadyItem
+	var ownerDecisionItems []store.MergeReadyItem
 	repoCounts := map[string]int{}
 	repoTotals := map[string]int{}
 	labelCounts := map[string]int{}
@@ -2272,14 +2299,19 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		if gate != nil {
 			maintModify, canPush = gate.MaintainerCanModify, gate.CanPush
 		}
+		matchesSearch := matchesPRSearch(it.WorkspaceName, it.Number, it.Title, it.Author, it.AuthorDiscord, searchQ)
+		tOut := testOutcomeForItem(it)
+		needsTestDecision := tOut == "recommended" || (strings.TrimSpace(it.TestRecommendation) != "" && tOut == "")
+		needsOwner := it.NeedsOwnerDecision && !(it.OwnerDecisionSHA != "" && shaMatches(it.HeadSHA, it.OwnerDecisionSHA))
+		inDecisions := needsTestDecision || needsOwner
 
-		if matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, show) && hasLabel(it.Labels, filterLabel) {
+		if ((searchQ != "" && matchesSearch) || (searchQ == "" && ((show == "decisions" && inDecisions) || matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, show)))) && hasLabel(it.Labels, filterLabel) {
 			repoCounts[it.WorkspaceName]++
 		}
 		if filterWS != "" && !strings.EqualFold(it.WorkspaceName, filterWS) {
 			continue
 		}
-		if hasLabel(it.Labels, filterLabel) {
+		if hasLabel(it.Labels, filterLabel) && matchesSearch {
 			allCount++
 			if verdict == "ready" && !stale && !ghBlocked {
 				freshReadyCount++
@@ -2292,8 +2324,18 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			} else if verdict == "changes_requested" {
 				changesCount++
 			}
+			if needsTestDecision {
+				pendingTestItems = append(pendingTestItems, it)
+			}
+			if needsOwner {
+				ownerDecisionItems = append(ownerDecisionItems, it)
+			}
 		}
-		if !matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, show) {
+		if searchQ != "" {
+			if !matchesSearch {
+				continue
+			}
+		} else if !matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, show) {
 			continue
 		}
 		for _, l := range it.Labels {
@@ -2308,6 +2350,15 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			ciURL: ciURL, pills: ghPills,
 		})
 	}
+	if show == "decisions" && searchQ == "" {
+		for _, ap := range rawApprovals {
+			if wsByID[ap.WorkspaceID] != nil {
+				repoCounts[ap.WorkspaceName]++
+				repoTotals[ap.WorkspaceName]++
+			}
+		}
+	}
+	decisionsCount := len(filteredApprovals) + len(ownerDecisionItems) + len(pendingTestItems)
 
 	// Phase 2: enrich & render Markdown ONLY for the PRs actually displayed on this page.
 	cards := make([]mergeCard, 0, len(matched))
@@ -2335,14 +2386,14 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			if strings.EqualFold(filterWS, card.WorkspaceName) {
 				nextWS = ""
 			}
-			card.RepoFilterURL = mergeFilterURL(basePath, show, nextWS, filterLabel)
+			card.RepoFilterURL = mergeFilterURL(basePath, show, nextWS, filterLabel, searchQ)
 		}
 		if card.PriorityLabel != "" {
 			nextLbl := card.PriorityLabel
 			if strings.EqualFold(filterLabel, card.PriorityLabel) {
 				nextLbl = ""
 			}
-			card.PriorityFilterURL = mergeFilterURL(basePath, show, filterWS, nextLbl)
+			card.PriorityFilterURL = mergeFilterURL(basePath, show, filterWS, nextLbl, searchQ)
 		}
 		for _, l := range card.Labels {
 			active := strings.EqualFold(filterLabel, l)
@@ -2354,10 +2405,129 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 				Name:   l,
 				Tone:   labelTone(l),
 				Active: active,
-				URL:    mergeFilterURL(basePath, show, filterWS, nextLbl),
+				URL:    mergeFilterURL(basePath, show, filterWS, nextLbl, searchQ),
 			})
 		}
 		cards = append(cards, card)
+	}
+
+	// Build Pending Decisions cards only when viewing the Pending Decisions tab (and not cross-tab search).
+	var pendingApprovalCards []pendingApprovalCard
+	var ownerDecisionCards []ownerDecisionCard
+	var pendingTestCards []pendingTestCard
+	if show == "decisions" && searchQ == "" {
+		nowT := s.clockNow()
+		for _, ap := range filteredApprovals {
+			ws := wsByID[ap.WorkspaceID]
+			if ws == nil {
+				continue
+			}
+			prURL := fmt.Sprintf("https://github.com/%s/pull/%d", ap.WorkspaceName, ap.ItemNumber)
+			if ap.ItemKind == "issue" {
+				prURL = fmt.Sprintf("https://github.com/%s/issues/%d", ap.WorkspaceName, ap.ItemNumber)
+			}
+			pendingApprovalCards = append(pendingApprovalCards, pendingApprovalCard{
+				ApprovalID:    ap.ApprovalID,
+				RunID:         ap.RunID,
+				WorkspaceID:   ap.WorkspaceID,
+				WorkspaceName: ap.WorkspaceName,
+				WorkspacePath: ws.Path(),
+				RepoShort:     discordRepoPrefix(ap.WorkspaceName),
+				ItemNumber:    ap.ItemNumber,
+				ItemKind:      ap.ItemKind,
+				ItemTitle:     ap.ItemTitle,
+				NodeName:      ap.NodeName,
+				RequestHTML:   s.renderMarkdownSafe(ap.Request),
+				Question:      ap.Question,
+				PRURL:         prURL,
+				CaseURL:       fmt.Sprintf("%s/cases/%d", ws.Path(), ap.ItemNumber),
+				RunURL:        fmt.Sprintf("%s/workflow-runs/%d", ws.Path(), ap.RunID),
+				DecideURL:     fmt.Sprintf("%s/workflow-runs/%d/approvals/%d", ws.Path(), ap.RunID, ap.ApprovalID),
+				ExpiresIn:     formatExpiresIn(ap.ExpiresAt, nowT),
+			})
+		}
+		for _, it := range ownerDecisionItems {
+			ws := wsByID[it.WorkspaceID]
+			if ws == nil {
+				continue
+			}
+			_ = s.st.EnrichMergeReadyItem(&it)
+			_, vlabel := effectiveMergeVerdict(it)
+			rLabel, rTone := formatMergeRisk(it.MergeRisk)
+			if pr := parsePostReviewRisk(it.ReviewSummary, it.ReviewReport); pr != "" {
+				rLabel, rTone = formatMergeRisk(pr)
+			}
+			shortSHA := it.HeadSHA
+			if len(shortSHA) > 7 {
+				shortSHA = shortSHA[:7]
+			}
+			runURL := ""
+			if it.LatestRunID > 0 {
+				runURL = fmt.Sprintf("%s/workflow-runs/%d", ws.Path(), it.LatestRunID)
+			}
+			ownerDecisionCards = append(ownerDecisionCards, ownerDecisionCard{
+				WorkspaceID:   it.WorkspaceID,
+				WorkspaceName: it.WorkspaceName,
+				WorkspacePath: ws.Path(),
+				RepoShort:     discordRepoPrefix(it.WorkspaceName),
+				Number:        it.Number,
+				Title:         it.Title,
+				Author:        it.Author,
+				ShortSHA:      shortSHA,
+				HeadSHA:       it.HeadSHA,
+				VerdictLabel:  vlabel,
+				MergeRisk:     rLabel,
+				MergeRiskTone: rTone,
+				Excerpt:       extractOwnerDecisionExcerpt(it.ReviewReport),
+				PRURL:         fmt.Sprintf("https://github.com/%s/pull/%d", it.WorkspaceName, it.Number),
+				CaseURL:       fmt.Sprintf("%s/cases/%d", ws.Path(), it.Number),
+				RunURL:        runURL,
+				DecisionURL:   fmt.Sprintf("%s/merge-ready/%d/decision", ws.Path(), it.Number),
+			})
+		}
+		for _, it := range pendingTestItems {
+			ws := wsByID[it.WorkspaceID]
+			if ws == nil {
+				continue
+			}
+			_ = s.st.EnrichMergeReadyItem(&it)
+			_, vlabel := effectiveMergeVerdict(it)
+			rLabel, rTone := formatMergeRisk(it.MergeRisk)
+			if pr := parsePostReviewRisk(it.ReviewSummary, it.ReviewReport); pr != "" {
+				rLabel, rTone = formatMergeRisk(pr)
+			}
+			shortSHA := it.HeadSHA
+			if len(shortSHA) > 7 {
+				shortSHA = shortSHA[:7]
+			}
+			parsed := parseTestRecSummary(it.TestRecommendation)
+			ti := testByWS[ws.ID]
+			pendingTestCards = append(pendingTestCards, pendingTestCard{
+				WorkspaceID:   it.WorkspaceID,
+				WorkspaceName: it.WorkspaceName,
+				WorkspacePath: ws.Path(),
+				RepoShort:     discordRepoPrefix(it.WorkspaceName),
+				Number:        it.Number,
+				Title:         it.Title,
+				Author:        it.Author,
+				ShortSHA:      shortSHA,
+				HeadSHA:       it.HeadSHA,
+				Stale:         prIsStale(it.HeadSHA, it.TestRecommendationSHA),
+				VerdictLabel:  vlabel,
+				MergeRisk:     rLabel,
+				MergeRiskTone: rTone,
+				WhatNeeded:    parsed.WhatNeeded,
+				EstTime:       parsed.EstTime,
+				Hardware:      parsed.Hardware,
+				OnlineHW:      ti.hardwareHint,
+				CanSendToTest: ti.canTest && it.LatestRunID > 0,
+				FullHTML:      s.renderMarkdownSafe(it.TestRecommendation),
+				PRURL:         fmt.Sprintf("https://github.com/%s/pull/%d", it.WorkspaceName, it.Number),
+				CaseURL:       fmt.Sprintf("%s/cases/%d", ws.Path(), it.Number),
+				TestURL:       fmt.Sprintf("%s/merge-ready/%d/test", ws.Path(), it.Number),
+				DeclineURL:    fmt.Sprintf("%s/merge-ready/%d/test-decline", ws.Path(), it.Number),
+			})
+		}
 	}
 
 	// Sort: Priority (P0->P3->none), then fresh before stale, then verdict, then newest updated.
@@ -2405,7 +2575,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 				Value:  ws.Name,
 				Count:  cnt,
 				Active: active,
-				URL:    mergeFilterURL(basePath, show, nextWS, filterLabel),
+				URL:    mergeFilterURL(basePath, show, nextWS, filterLabel, searchQ),
 			})
 		}
 	}
@@ -2427,7 +2597,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			Count:  cnt,
 			Tone:   labelTone(lbl),
 			Active: active,
-			URL:    mergeFilterURL(basePath, show, filterWS, nextLbl),
+			URL:    mergeFilterURL(basePath, show, filterWS, nextLbl, searchQ),
 		})
 	}
 	slices.SortStableFunc(tagChips, func(a, b filterChip) int {
@@ -2479,30 +2649,37 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 	}
 
 	data := map[string]any{
-		"Title":           title,
-		"WS":              single,
-		"Workspaces":      allWSS,
-		"FilterWS":        filterWS,
-		"FilterLabel":     filterLabel,
-		"BasePath":        basePath,
-		"RefreshURL":      basePath + "/refresh",
-		"CurrentURL":      r.URL.RequestURI(),
-		"Show":            show,
-		"Cards":           cards,
-		"FreshReadyCount": freshReadyCount,
-		"AwaitingCICount": awaitingCICount,
-		"BlockedCount":           blockedCount,
-		"StaleReadyCount":        staleReadyCount,
-		"ChangesCount":           changesCount,
-		"AllCount":               allCount,
-		"ReadyTabURL":            mergeFilterURL(basePath, "ready", filterWS, filterLabel),
-		"AwaitingCITabURL":       mergeFilterURL(basePath, "awaiting_ci", filterWS, filterLabel),
-		"BlockedTabURL":          mergeFilterURL(basePath, "blocked", filterWS, filterLabel),
-		"StaleTabURL":            mergeFilterURL(basePath, "stale", filterWS, filterLabel),
-		"ChangesTabURL":          mergeFilterURL(basePath, "changes", filterWS, filterLabel),
-		"AllTabURL":              mergeFilterURL(basePath, "all", filterWS, filterLabel),
-		"AllReposURL":            mergeFilterURL(basePath, show, "", filterLabel),
-		"ClearFiltersURL":        mergeFilterURL(basePath, show, "", ""),
+		"Title":                title,
+		"WS":                   single,
+		"Workspaces":           allWSS,
+		"FilterWS":             filterWS,
+		"FilterLabel":          filterLabel,
+		"FilterQuery":          searchQ,
+		"BasePath":             basePath,
+		"RefreshURL":           basePath + "/refresh",
+		"CurrentURL":           r.URL.RequestURI(),
+		"Show":                 show,
+		"Cards":                cards,
+		"PendingApprovals":     pendingApprovalCards,
+		"OwnerDecisions":       ownerDecisionCards,
+		"PendingTests":         pendingTestCards,
+		"FreshReadyCount":      freshReadyCount,
+		"DecisionsCount":       decisionsCount,
+		"AwaitingCICount":      awaitingCICount,
+		"BlockedCount":         blockedCount,
+		"StaleReadyCount":      staleReadyCount,
+		"ChangesCount":         changesCount,
+		"AllCount":             allCount,
+		"ReadyTabURL":          mergeFilterURL(basePath, "ready", filterWS, filterLabel, ""),
+		"DecisionsTabURL":      mergeFilterURL(basePath, "decisions", filterWS, filterLabel, ""),
+		"AwaitingCITabURL":     mergeFilterURL(basePath, "awaiting_ci", filterWS, filterLabel, ""),
+		"BlockedTabURL":        mergeFilterURL(basePath, "blocked", filterWS, filterLabel, ""),
+		"StaleTabURL":          mergeFilterURL(basePath, "stale", filterWS, filterLabel, ""),
+		"ChangesTabURL":        mergeFilterURL(basePath, "changes", filterWS, filterLabel, ""),
+		"AllTabURL":            mergeFilterURL(basePath, "all", filterWS, filterLabel, ""),
+		"AllReposURL":          mergeFilterURL(basePath, show, "", filterLabel, searchQ),
+		"ClearSearchURL":       mergeFilterURL(basePath, show, filterWS, filterLabel, ""),
+		"ClearFiltersURL":      mergeFilterURL(basePath, show, "", "", ""),
 		"RepoChips":            repoChips,
 		"TagChips":             tagChips,
 		"FrontierModelOptions": s.frontierModelOptions(allIDs),

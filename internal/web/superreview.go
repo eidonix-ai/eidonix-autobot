@@ -412,7 +412,7 @@ func (s *Server) fillReviewCreditTag(rs *runState, n workflow.Node, msg string, 
 					model, shieldsEscape(model),
 				)
 				if disc := strings.TrimSpace(job.SubmittedDiscord); disc != "" {
-					badge += fmt.Sprintf(" <sub>via @%s</sub>", disc)
+					badge += fmt.Sprintf(" <sub>(LIL Discord: %s)</sub>", strings.TrimPrefix(disc, "@"))
 				} else {
 					badge += " <sub>via community contributor</sub>"
 				}

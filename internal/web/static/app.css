@@ -808,3 +808,29 @@ dialog.mr-modal::backdrop { background: rgba(0, 0, 0, 0.58); backdrop-filter: bl
 .lb-empty { text-align: center; padding: 1.8rem 1.2rem; }
 .lb-tier-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 0.6rem; margin-top: 0.5rem; }
 .lb-tier-item { display: flex; align-items: center; gap: 0.5rem; padding: 0.45rem 0.65rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 0.84rem; }
+
+/* Merge Ready cross-tab search & Pending Decisions cards */
+.mr-search-form { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.mr-search-input { flex: 1 1 240px; max-width: 420px; padding: 0.42rem 0.7rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font-size: 0.9rem; }
+.mr-search-banner { margin: 0.5rem 0 0.85rem; padding: 0.5rem 0.85rem; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); font-size: 0.9rem; color: var(--muted); }
+.dec-section { margin: 0.85rem 0 1.4rem; }
+.dec-section-title { font-size: 1rem; margin: 0 0 0.65rem; display: flex; align-items: center; gap: 0.4rem; }
+.dec-section-title .count { color: var(--muted); font-weight: 400; font-size: 0.9rem; }
+.dec-card { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 0.95rem 1.05rem; margin-bottom: 0.75rem; }
+.dec-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0.5rem 1rem; margin-bottom: 0.55rem; }
+.dec-card-title { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; font-weight: 600; }
+.dec-card-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; font-size: 0.85rem; }
+.dec-card-body { font-size: 0.92rem; line-height: 1.48; margin-bottom: 0.65rem; }
+.dec-card-body p { margin: 0.25rem 0; }
+.dec-summary, .dec-excerpt { margin: 0.2rem 0 0.45rem; }
+.dec-facts { display: flex; flex-wrap: wrap; gap: 0.45rem 0.75rem; margin: 0.45rem 0; font-size: 0.84rem; }
+.dec-fact { padding: 0.18rem 0.55rem; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); }
+.dec-fact.ok { border-color: color-mix(in srgb, #22c55e 45%, var(--line)); }
+.dec-details { margin-top: 0.45rem; }
+.dec-details summary { cursor: pointer; font-size: 0.85rem; color: var(--muted); }
+.dec-details-body { margin-top: 0.45rem; padding: 0.6rem 0.75rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 0.86rem; }
+.dec-form textarea { width: 100%; box-sizing: border-box; padding: 0.5rem 0.65rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; font-size: 0.9rem; resize: vertical; margin-bottom: 0.55rem; }
+.dec-form-foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.6rem 1rem; }
+.dec-checks { display: flex; flex-wrap: wrap; gap: 0.45rem 1rem; font-size: 0.84rem; color: var(--muted); }
+.dec-checks label { display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer; }
+.dec-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }

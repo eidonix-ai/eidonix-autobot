@@ -1820,3 +1820,187 @@ func TestMergeReadyFollowUpModelPinning(t *testing.T) {
 		t.Fatalf("super-review job instruction missing Maintainer Steering: %q", srJob.Instruction)
 	}
 }
+
+// TestMergeReadySearchAndPendingDecisions verifies:
+// 1. Cross-tab search (?q=...) finds stale/changes-requested PRs regardless of active tab.
+// 2. Pending decisions (?show=decisions) aggregates live workflow approvals, owner sign-off
+//    adjudications, and executive-summary optional hardware test recommendations.
+// 3. Recording an owner decision updates the Case File, clears Pending Decisions for that SHA,
+//    and optionally amends the Workspace Charter under ## Owner Adjudications.
+// 4. Declining optional hardware testing clears it from Pending Decisions without failing the PR.
+// 5. Frontier review attribution uses (LIL Discord: handle) with no GitHub @mention cross-link.
+func TestMergeReadySearchAndPendingDecisions(t *testing.T) {
+	e := newEnv(t)
+	gh := &recordingMergeGH{}
+	e.ui.gh = gh
+
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.SaveCharter(ws.ID, 1, "# Project Charter\n\nKeep changes measured.", derek); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed PR #829 in Changes Requested + Stale with both owner sign-off needed and test recommendation.
+	c829, run829, _ := seedPRReview(t, e, ws, 829, struct {
+		title, author, association, headSHA, reviewedSHA string
+		draft                                            bool
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
+		finalModel, lensModel, superModel                string
+	}{
+		title: "feat(export): defer graph executables", author: "jcartu", association: "CONTRIBUTOR",
+		headSHA: "166b5b08225c9ceb39354a9938bdb7189130ebc0", reviewedSHA: "971f50ef2487b6db58ef0d61acd7986befc9e6f7",
+		summary: "### Recommendation: Changes Requested\n\nMissing maintainer sign-off for reversing #262.",
+		risk:    "high", finalModel: "gemini-4-neon",
+	})
+	if err := e.st.UpsertPRQueueReview(ws.ID, 829, store.PRQueueReviewUpdate{
+		CaseUUID:      c829.UUID,
+		ReviewedSHA:   "971f50ef2487b6db58ef0d61acd7986befc9e6f7",
+		RunID:         run829,
+		ReviewedAt:    time.Now().UTC(),
+		ReviewSummary: "### Recommendation: Changes Requested\n\nMissing maintainer sign-off for reversing #262.",
+		ReviewReport:  "### Recommendation: Changes Requested\n\nMissing maintainer sign-off for reversing #262 and live GPU measurements.",
+		HasMergeRisk:  true,
+		MergeRisk:     "high",
+		Model:         "gemini-4-neon",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetPRQueueTestRecommendation(ws.ID, 829, c829.UUID, "166b5b08225c9ceb39354a9938bdb7189130ebc0",
+		"**Optional Test Recommendation — PR #829**\n\n**What to cover (risk hypotheses)**\n- Live ignition export to flare run replay.\n\n**Estimated time**\n~45-75 min\n\n**Hardware required**\n- cn7 only (GB10)"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a pending Human Approval (Bypass Low Value Review) on PR #76.
+	_ = e.st.SaveItem(ws.ID, store.Item{
+		Number: 76, Kind: "pr", Title: "Add sparse attention helper", State: "open", Author: "alice",
+		HeadSHA: "aaaa76", Created: time.Now().UTC(), Updated: time.Now().UTC(),
+	}, nil)
+	apGraph := `{"nodes":[{"id":"ev1","type":"pr_ready","name":"PR First Ready"},{"id":"ap76","type":"approval","name":"Bypass Low Value Review"}],"links":[{"from":"ev1","out":"out","to":"ap76","in":"in"}]}`
+	run76, err := e.st.StartWorkflowRun(store.WorkflowRun{
+		WorkspaceID: ws.ID, Kind: workflow.PR, EventNode: "ev1", Item: 76, HeadSHA: "aaaa76", Graph: apGraph,
+	}, []string{"ev1", "ap76"}, derek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = e.st.SetWorkflowStep(run76, store.WorkflowStep{NodeID: "ev1", Status: "done", Port: "out"})
+	_ = e.st.SetWorkflowStep(run76, store.WorkflowStep{NodeID: "ap76", Status: "waiting", StartedAt: time.Now()})
+	ap76, err := e.st.OpenApproval(run76, "ap76", "Flagged as overlapping another PR.", "Approve override?", time.Now().Add(2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := e.signIn("derek")
+
+	// 1. Cross-tab search finds PR #829 even from default show=ready tab.
+	code, qBody := c.get("/w/o/r/merge-ready?q=829")
+	if code != http.StatusOK || !strings.Contains(qBody, "feat(export): defer graph executables") {
+		t.Fatalf("cross-tab search ?q=829 failed: code=%d", code)
+	}
+	code, qAuthor := c.get("/w/o/r/merge-ready?q=jcartu")
+	if code != http.StatusOK || !strings.Contains(qAuthor, "#829") {
+		t.Fatalf("cross-tab search ?q=jcartu failed: code=%d", code)
+	}
+
+	// 2. Pending decisions tab renders all 3 decision types.
+	code, decBody := c.get("/w/o/r/merge-ready?show=decisions")
+	if code != http.StatusOK {
+		t.Fatalf("GET ?show=decisions: %d", code)
+	}
+	for _, want := range []string{
+		"Pending decisions",
+		"Bypass Low Value Review",
+		"Add sparse attention helper",
+		"Owner Sign-Off",
+		"Missing maintainer sign-off for reversing #262",
+		"Recommended Hardware Tests",
+		"Live ignition export to flare run replay.",
+		"~45-75 min",
+		"cn7 only (GB10)",
+		"Decline Testing",
+	} {
+		if !strings.Contains(decBody, want) {
+			t.Fatalf("?show=decisions missing %q", want)
+		}
+	}
+
+	// 3. Record owner decision + amend Charter -> saves to Case File + Charter rev 2 + clears Owner Sign-Off.
+	pcode, loc, _ := c.post("/w/o/r/merge-ready/829/decision", url.Values{
+		"csrf":          {c.csrf()},
+		"sha":           {"166b5b08225c9ceb39354a9938bdb7189130ebc0"},
+		"from":          {"/w/o/r/merge-ready?show=decisions"},
+		"decision":      {"Approved reversing #262 deferred instantiation provided cn7 A/B measurement passes."},
+		"amend_charter": {"on"},
+	})
+	if pcode != http.StatusSeeOther || !strings.Contains(loc, "amended+Charter") {
+		t.Fatalf("POST decision: code=%d loc=%q", pcode, loc)
+	}
+	gotCase, _ := e.st.CaseByNumber(ws.ID, 829)
+	if !strings.Contains(gotCase.Contents, "Approved reversing #262 deferred instantiation") {
+		t.Fatalf("owner decision missing from case file: %s", gotCase.Contents)
+	}
+	gotCharter, err := e.st.Charter(ws.ID, 0)
+	if err != nil || gotCharter.Rev != 3 || !strings.Contains(gotCharter.Body, "## Owner Adjudications") || !strings.Contains(gotCharter.Body, "PR #829") {
+		t.Fatalf("expected Charter rev 3 with Owner Adjudications, got rev=%d err=%v body=%q", gotCharter.Rev, err, gotCharter.Body)
+	}
+
+	// 4. Decline optional hardware testing -> clears #829 from Recommended Hardware Tests without failing PR.
+	dcode, dloc, _ := c.post("/w/o/r/merge-ready/829/test-decline", url.Values{
+		"csrf": {c.csrf()},
+		"sha":  {"166b5b08225c9ceb39354a9938bdb7189130ebc0"},
+		"from": {"/w/o/r/merge-ready?show=decisions"},
+	})
+	if dcode != http.StatusSeeOther || !strings.Contains(dloc, "Declined+hardware+testing") {
+		t.Fatalf("POST test-decline: code=%d loc=%q", dcode, dloc)
+	}
+	qs829, _ := e.st.GetPRQueueState(ws.ID, 829)
+	if qs829.TestOutcome != "declined" {
+		t.Fatalf("expected TestOutcome=declined, got %q", qs829.TestOutcome)
+	}
+
+	// 5. Approve workflow approval #76 from Pending Decisions with note -> resolves approval & appends to case + charter.
+	acode, aloc, _ := c.post(fmt.Sprintf("/w/o/r/workflow-runs/%d/approvals/%d", run76, ap76.ID), url.Values{
+		"csrf":          {c.csrf()},
+		"answer":        {"approved"},
+		"note":          {"Keep PR #76 open; covers distinct sparse layout."},
+		"record_case":   {"on"},
+		"amend_charter": {"on"},
+		"from":          {"/w/o/r/merge-ready?show=decisions"},
+	})
+	if acode != http.StatusSeeOther || !strings.Contains(aloc, "show=decisions") {
+		t.Fatalf("POST approval from decisions: code=%d loc=%q", acode, aloc)
+	}
+	gotCharter3, _ := e.st.Charter(ws.ID, 0)
+	if gotCharter3.Rev != 4 || !strings.Contains(gotCharter3.Body, "Keep PR #76 open") {
+		t.Fatalf("expected Charter rev 4 with approval rationale, got rev=%d body=%q", gotCharter3.Rev, gotCharter3.Body)
+	}
+
+	// Pending decisions tab should now be empty!
+	_, decAfter := c.get("/w/o/r/merge-ready?show=decisions")
+	if !strings.Contains(decAfter, "All clear") {
+		t.Fatalf("expected Pending decisions tab to be empty after resolving all 3 items")
+	}
+
+	// 6. Verify Frontier Review GitHub attribution never emits an @mention that cross-links unrelated GitHub accounts.
+	tokRev, _, err := e.st.CreateReviewerAPIToken(derek, "drock-neon", ws.ID, "D-Rock", "gemini-4-neon", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extGraph := `{"nodes":[{"id":"ex1","type":"external_review","name":"Frontier Final Review"},{"id":"p1","type":"post","name":"Post Review"}],"links":[{"from":"ex1","out":"completed","to":"p1","in":"in"}]}`
+	extRunID, _ := e.st.StartWorkflowRun(store.WorkflowRun{WorkspaceID: ws.ID, Kind: workflow.PR, EventNode: "ev", Item: 829, Graph: extGraph}, []string{"ex1", "p1"}, derek)
+	_ = e.st.SetWorkflowStep(extRunID, store.WorkflowStep{NodeID: "ex1", Status: "done", Port: "completed"})
+	job, _ := e.st.OpenReviewJob(store.ReviewJob{WorkspaceID: ws.ID, RunID: extRunID, NodeID: "ex1", ItemKind: "pr", ItemNumber: 829, Title: "T", Instruction: "I", ExpiresAt: time.Now().Add(time.Hour)})
+	claimed, _ := e.st.ClaimReviewJob(ws.ID, job.ID, tokRev, 20)
+	_, _ = e.st.SubmitReviewJob(job.ID, claimed.ClaimID, tokRev, "LGTM", "Report", "gemini-4-neon")
+	extRun, _ := e.st.WorkflowRun(extRunID)
+	var g workflow.Graph
+	_ = json.Unmarshal([]byte(extGraph), &g)
+	vals := map[string]string{}
+	e.ui.fillReviewCreditTag(&runState{ws: ws, g: g, run: extRun}, workflow.Node{ID: "p1", Type: workflow.Post}, "Review\n\n{run:review_credit}", vals)
+	if strings.Contains(vals["run:review_credit"], "@D-Rock") || !strings.Contains(vals["run:review_credit"], "(LIL Discord: D-Rock)") {
+		t.Fatalf("unexpected review_credit attribution: %q", vals["run:review_credit"])
+	}
+}

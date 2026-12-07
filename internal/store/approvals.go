@@ -2,7 +2,9 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -135,4 +137,84 @@ func (s *Store) WaitingRuns() ([]int64, error) {
 // ApprovalFor returns a step's request, or ErrNotFound when it has not asked yet.
 func (s *Store) ApprovalFor(run int64, node string) (*Approval, error) {
 	return s.scanApproval(s.db.QueryRow(approvalSelect+` WHERE run_id = ? AND node_id = ?`, run, node))
+}
+
+// PendingApprovalItem is an active, unexpired Human Approval step waiting on a maintainer,
+// joined with its workflow run, workspace, and PR/issue metadata for the Pending Decisions tab.
+type PendingApprovalItem struct {
+	ApprovalID    int64
+	RunID         int64
+	WorkspaceID   int64
+	WorkspaceName string
+	ItemNumber    int
+	ItemKind      string // "pr" or "issue"
+	ItemTitle     string
+	NodeID        string
+	NodeName      string
+	Request       string
+	Question      string
+	CaseUUID      string
+	ExpiresAt     time.Time
+}
+
+// PendingApprovalsForWorkspaces returns all currently pending, unexpired approvals belonging to
+// running workflows across workspaceIDs, newest first (read-only pool).
+func (s *Store) PendingApprovalsForWorkspaces(workspaceIDs []int64) ([]PendingApprovalItem, error) {
+	if len(workspaceIDs) == 0 {
+		return nil, nil
+	}
+	placeholders := strings.Repeat("?,", len(workspaceIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, 0, len(workspaceIDs)+1)
+	args = append(args, now())
+	for _, id := range workspaceIDs {
+		args = append(args, id)
+	}
+	rows, err := s.ro().Query(`SELECT a.id, a.run_id, r.workspace_id, w.name, r.item, r.kind,
+		COALESCE(i.title, ''), a.node_id, r.graph, a.request, a.question, COALESCE(c.uuid, ''), a.expires_at
+		FROM approvals a
+		JOIN workflow_runs r ON r.id = a.run_id
+		JOIN workspaces w ON w.id = r.workspace_id
+		LEFT JOIN items i ON i.workspace_id = r.workspace_id AND i.number = r.item
+		LEFT JOIN cases c ON c.workspace_id = r.workspace_id AND c.number = r.item AND c.dry_run_of = 0
+		WHERE a.status = 'pending' AND a.expires_at > ? AND r.status = 'running' AND r.dry_run = 0
+		  AND r.workspace_id IN (`+placeholders+`)
+		ORDER BY a.id DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PendingApprovalItem
+	for rows.Next() {
+		var it PendingApprovalItem
+		var graphRaw string
+		var exp int64
+		if err := rows.Scan(&it.ApprovalID, &it.RunID, &it.WorkspaceID, &it.WorkspaceName, &it.ItemNumber, &it.ItemKind,
+			&it.ItemTitle, &it.NodeID, &graphRaw, &it.Request, &it.Question, &it.CaseUUID, &exp); err != nil {
+			return nil, err
+		}
+		if exp != 0 {
+			it.ExpiresAt = time.Unix(exp, 0)
+		}
+		it.NodeName = approvalNodeName(graphRaw, it.NodeID)
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func approvalNodeName(graphRaw, nodeID string) string {
+	var g struct {
+		Nodes []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"nodes"`
+	}
+	if json.Unmarshal([]byte(graphRaw), &g) == nil {
+		for _, n := range g.Nodes {
+			if n.ID == nodeID && strings.TrimSpace(n.Name) != "" {
+				return strings.TrimSpace(n.Name)
+			}
+		}
+	}
+	return "Approval"
 }

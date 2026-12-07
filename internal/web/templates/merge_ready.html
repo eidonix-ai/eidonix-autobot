@@ -6,7 +6,7 @@
 {{end}}
 <div class="mr-head">
   <h1>{{if .WS}}Merge ready · {{.WS.Name}}{{else}}Merge ready{{end}}</h1>
-  {{if or .FilterWS .FilterLabel}}
+  {{if or .FilterWS .FilterLabel .FilterQuery}}
   <a class="mr-chip" href="{{.ClearFiltersURL}}">× Clear filters</a>
   {{end}}
   <form method="post" action="{{.RefreshURL}}" class="mr-inline-form">
@@ -17,28 +17,38 @@
 </div>
 
 <nav class="mr-tabs" aria-label="Review queue filter">
-  <a class="mr-tab{{if eq .Show "ready"}} active{{end}}" href="{{.ReadyTabURL}}">
+  <a class="mr-tab{{if and (eq .Show "ready") (not .FilterQuery)}} active{{end}}" href="{{.ReadyTabURL}}">
     <span class="dot on"></span>Ready to merge <span class="count">({{.FreshReadyCount}})</span>
   </a>
-  <a class="mr-tab{{if eq .Show "awaiting_ci"}} active{{end}}" href="{{.AwaitingCITabURL}}" title="Autobot approved, waiting for a maintainer to approve GitHub Actions workflows">
+  <a class="mr-tab{{if and (eq .Show "decisions") (not .FilterQuery)}} active{{end}}" href="{{.DecisionsTabURL}}" title="Non-merge owner decisions: workflow approvals, scope/charter sign-offs, and optional hardware test recommendations">
+    <span class="dot busy"></span>Pending decisions <span class="count">({{.DecisionsCount}})</span>
+  </a>
+  <a class="mr-tab{{if and (eq .Show "awaiting_ci") (not .FilterQuery)}} active{{end}}" href="{{.AwaitingCITabURL}}" title="Autobot approved, waiting for a maintainer to approve GitHub Actions workflows">
     <span class="dot busy"></span>Pending CI approval <span class="count">({{.AwaitingCICount}})</span>
   </a>
-  <a class="mr-tab{{if eq .Show "blocked"}} active{{end}}" href="{{.BlockedTabURL}}" title="Autobot approved, but blocked on GitHub by merge conflicts or failing/running CI">
+  <a class="mr-tab{{if and (eq .Show "blocked") (not .FilterQuery)}} active{{end}}" href="{{.BlockedTabURL}}" title="Autobot approved, but blocked on GitHub by merge conflicts or failing/running CI">
     <span class="dot bad"></span>Blocked on GitHub <span class="count">({{.BlockedCount}})</span>
   </a>
-  <a class="mr-tab{{if eq .Show "stale"}} active{{end}}" href="{{.StaleTabURL}}">
+  <a class="mr-tab{{if and (eq .Show "stale") (not .FilterQuery)}} active{{end}}" href="{{.StaleTabURL}}">
     <span class="dot busy"></span>Stale / new commits <span class="count">({{.StaleReadyCount}})</span>
   </a>
-  <a class="mr-tab{{if eq .Show "changes"}} active{{end}}" href="{{.ChangesTabURL}}">
+  <a class="mr-tab{{if and (eq .Show "changes") (not .FilterQuery)}} active{{end}}" href="{{.ChangesTabURL}}">
     <span class="dot off"></span>Changes requested <span class="count">({{.ChangesCount}})</span>
   </a>
-  <a class="mr-tab{{if eq .Show "all"}} active{{end}}" href="{{.AllTabURL}}">
+  <a class="mr-tab{{if and (eq .Show "all") (not .FilterQuery)}} active{{end}}" href="{{.AllTabURL}}">
     All reviewed <span class="count">({{.AllCount}})</span>
   </a>
 </nav>
 
-{{if or .RepoChips .TagChips}}
-<section class="mr-filters" aria-label="Quick filters">
+<section class="mr-filters" aria-label="Search and quick filters">
+  <form method="get" action="{{.BasePath}}" class="mr-search-form">
+    {{if .FilterWS}}<input type="hidden" name="ws" value="{{.FilterWS}}">{{end}}
+    {{if .FilterLabel}}<input type="hidden" name="label" value="{{.FilterLabel}}">{{end}}
+    <span class="mr-filter-lbl">Find PR</span>
+    <input type="search" name="q" value="{{.FilterQuery}}" placeholder="Search #PR, title, or author across all tabs…" class="mr-search-input" autocomplete="off">
+    <button type="submit" class="mr-btn secondary">Search</button>
+    {{if .FilterQuery}}<a class="mr-chip" href="{{.ClearSearchURL}}">× Clear search</a>{{end}}
+  </form>
   {{if .RepoChips}}
   <div class="mr-filter-row">
     <span class="mr-filter-lbl">Repos</span>
@@ -57,12 +67,158 @@
   </div>
   {{end}}
 </section>
+
+{{if .FilterQuery}}
+<div class="mr-search-banner">
+  Showing <strong>{{len .Cards}}</strong> matching PR{{if ne (len .Cards) 1}}s{{end}} across all tabs for <code>{{.FilterQuery}}</code>.
+</div>
 {{end}}
 
+{{if and (eq .Show "decisions") (not .FilterQuery)}}
+  {{if and (not .PendingApprovals) (not .OwnerDecisions) (not .PendingTests)}}
+  <section class="panel">
+    <p class="muted">All clear — no pending workflow approvals, owner adjudications, or optional hardware test recommendations{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}.</p>
+  </section>
+  {{end}}
+
+  {{if .PendingApprovals}}
+  <section class="dec-section" aria-label="Workflow approvals">
+    <h2 class="dec-section-title">Workflow Approvals &amp; Escalations <span class="count">({{len .PendingApprovals}})</span></h2>
+    {{range .PendingApprovals}}
+    <article class="dec-card">
+      <header class="dec-card-head">
+        <div class="dec-card-title">
+          {{if not $.WS}}<span class="sc-repo">{{.RepoShort}}</span>{{end}}
+          <span class="sc-pill risk-med">{{.NodeName}}</span>
+          <a class="pr-link" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">#{{.ItemNumber}} {{if .ItemTitle}}{{.ItemTitle}}{{else}}{{.ItemKind}} #{{.ItemNumber}}{{end}} ↗</a>
+        </div>
+        <div class="dec-card-meta">
+          {{if .ExpiresIn}}<span class="muted">{{.ExpiresIn}}</span>{{end}}
+          <a href="{{.CaseURL}}">Case File</a>
+          <a href="{{.RunURL}}">Run #{{.RunID}}</a>
+        </div>
+      </header>
+      <div class="dec-card-body">
+        {{.RequestHTML}}
+        {{if .Question}}<p class="dec-question"><strong>{{.Question}}</strong></p>{{end}}
+      </div>
+      <form method="post" action="{{.DecideURL}}" class="dec-form">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="from" value="{{$.CurrentURL}}">
+        <textarea name="note" rows="2" placeholder="Optional owner decision / rationale (saved to the Case File when entered)…"></textarea>
+        <div class="dec-form-foot">
+          <div class="dec-checks">
+            <label><input type="checkbox" name="record_case" checked> Record response in Case File</label>
+            <label><input type="checkbox" name="amend_charter"> Also append to Workspace Charter (<code>## Owner Adjudications</code>)</label>
+          </div>
+          <div class="dec-actions">
+            <button type="submit" name="answer" value="approved" class="btn-teal">Approve</button>
+            <button type="submit" name="answer" value="denied" class="btn-subtle">Deny</button>
+          </div>
+        </div>
+      </form>
+    </article>
+    {{end}}
+  </section>
+  {{end}}
+
+  {{if .OwnerDecisions}}
+  <section class="dec-section" aria-label="Owner sign-off decisions">
+    <h2 class="dec-section-title">Owner Sign-Off &amp; Scope Adjudications <span class="count">({{len .OwnerDecisions}})</span></h2>
+    {{range .OwnerDecisions}}
+    <article class="dec-card">
+      <header class="dec-card-head">
+        <div class="dec-card-title">
+          {{if not $.WS}}<span class="sc-repo">{{.RepoShort}}</span>{{end}}
+          <a class="pr-link" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">#{{.Number}} {{.Title}} ↗</a>
+        </div>
+        <div class="dec-card-meta">
+          {{if .MergeRisk}}<span class="sc-pill {{.MergeRiskTone}}">{{.MergeRisk}}</span>{{end}}
+          {{if .VerdictLabel}}<span class="muted">{{.VerdictLabel}}</span>{{end}}
+          <a href="{{.CaseURL}}">Case File</a>
+          {{if .RunURL}}<a href="{{.RunURL}}">Run</a>{{end}}
+        </div>
+      </header>
+      <div class="dec-card-body">
+        <p class="dec-excerpt">{{.Excerpt}}</p>
+      </div>
+      <form method="post" action="{{.DecisionURL}}" class="dec-form">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="sha" value="{{.HeadSHA}}">
+        <input type="hidden" name="from" value="{{$.CurrentURL}}">
+        <textarea name="decision" rows="2" required placeholder="Type your owner adjudication (recorded in the PR Case File for future rounds)…"></textarea>
+        <div class="dec-form-foot">
+          <div class="dec-checks">
+            <label><input type="checkbox" name="amend_charter"> Also append to Workspace Charter (<code>## Owner Adjudications</code>)</label>
+          </div>
+          <div class="dec-actions">
+            <button type="submit" class="btn-blue">Record Decision</button>
+          </div>
+        </div>
+      </form>
+    </article>
+    {{end}}
+  </section>
+  {{end}}
+
+  {{if .PendingTests}}
+  <section class="dec-section" aria-label="Recommended hardware tests">
+    <h2 class="dec-section-title">Recommended Hardware Tests <span class="count">({{len .PendingTests}})</span></h2>
+    {{range .PendingTests}}
+    <article class="dec-card">
+      <header class="dec-card-head">
+        <div class="dec-card-title">
+          {{if not $.WS}}<span class="sc-repo">{{.RepoShort}}</span>{{end}}
+          <a class="pr-link" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">#{{.Number}} {{.Title}} ↗</a>
+        </div>
+        <div class="dec-card-meta">
+          {{if .Stale}}<span class="sc-pill risk-med">Newer commit</span>{{end}}
+          {{if .MergeRisk}}<span class="sc-pill {{.MergeRiskTone}}">{{.MergeRisk}}</span>{{end}}
+          <a href="{{.CaseURL}}">Case File</a>
+        </div>
+      </header>
+      <div class="dec-card-body">
+        {{if .WhatNeeded}}<p class="dec-summary"><strong>What’s needed:</strong> {{.WhatNeeded}}</p>{{end}}
+        <div class="dec-facts">
+          {{if .EstTime}}<span class="dec-fact"><strong>Est. time:</strong> {{.EstTime}}</span>{{end}}
+          {{if .Hardware}}<span class="dec-fact"><strong>Hardware:</strong> {{.Hardware}}</span>{{end}}
+          {{if .OnlineHW}}<span class="dec-fact ok"><strong>Online:</strong> {{.OnlineHW}}</span>{{end}}
+        </div>
+        <details class="dec-details">
+          <summary>Full test recommendation</summary>
+          <div class="dec-details-body">{{.FullHTML}}</div>
+        </details>
+      </div>
+      <div class="dec-form-foot">
+        <span class="muted">Author: {{.Author}} · <code>{{.ShortSHA}}</code></span>
+        <div class="dec-actions">
+          {{if .CanSendToTest}}
+          <form method="post" action="{{.TestURL}}" class="sc-inline-form">
+            <input type="hidden" name="csrf" value="{{$.CSRF}}">
+            <input type="hidden" name="from" value="{{$.CurrentURL}}">
+            <button type="submit" class="btn-teal">Accept &amp; Send to Testing</button>
+          </form>
+          {{else}}
+          <button type="button" class="btn-disabled" disabled title="No matching test hardware is currently online">No Test Hardware Online</button>
+          {{end}}
+          <form method="post" action="{{.DeclineURL}}" class="sc-inline-form">
+            <input type="hidden" name="csrf" value="{{$.CSRF}}">
+            <input type="hidden" name="sha" value="{{.HeadSHA}}">
+            <input type="hidden" name="from" value="{{$.CurrentURL}}">
+            <button type="submit" class="btn-subtle">Decline Testing</button>
+          </form>
+        </div>
+      </div>
+    </article>
+    {{end}}
+  </section>
+  {{end}}
+{{else}}
 {{if not .Cards}}
 <section class="panel">
   <p class="muted">
-    {{if eq .Show "ready"}}No open pull requests are currently fresh, CI-clean, and ready to merge{{if .FilterLabel}} with label <strong>{{.FilterLabel}}</strong>{{end}}{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}.
+    {{if .FilterQuery}}No open reviewed pull requests match <strong>{{.FilterQuery}}</strong>.
+    {{else if eq .Show "ready"}}No open pull requests are currently fresh, CI-clean, and ready to merge{{if .FilterLabel}} with label <strong>{{.FilterLabel}}</strong>{{end}}{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}.
     {{else if eq .Show "awaiting_ci"}}No Autobot-approved pull requests are currently waiting for GitHub Actions CI approval.
     {{else if eq .Show "blocked"}}No Autobot-approved pull requests are currently blocked by GitHub conflicts or failing/running CI.
     {{else if eq .Show "stale"}}No previously ready pull requests have newer commits waiting for re-review.
@@ -430,6 +586,7 @@
     </div>
   </footer>
 </article>
+{{end}}
 {{end}}
 
 <dialog id="rework-dialog" class="mr-modal" aria-labelledby="rework-dialog-title">

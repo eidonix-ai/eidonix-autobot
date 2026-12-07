@@ -430,6 +430,26 @@ func (s *Store) SetPRQueueTestReport(workspaceID int64, number int, caseUUID, sh
 	return err
 }
 
+// DeclinePRQueueTest records that a maintainer explicitly declined optional hardware testing for
+// (workspaceID, number) at commit sha. It leaves the code review verdict intact and clears the PR
+// from pending test recommendations until a newer commit produces a fresh recommendation.
+func (s *Store) DeclinePRQueueTest(workspaceID int64, number int, caseUUID, sha string) error {
+	if workspaceID <= 0 || number <= 0 {
+		return nil
+	}
+	ts := now()
+	_, err := s.db.Exec(`INSERT INTO pr_queue_state (
+		workspace_id, number, case_uuid, test_report_sha, test_outcome, updated_at
+	) VALUES (?, ?, ?, ?, 'declined', ?)
+	ON CONFLICT (workspace_id, number) DO UPDATE SET
+		case_uuid = CASE WHEN excluded.case_uuid != '' THEN excluded.case_uuid ELSE pr_queue_state.case_uuid END,
+		test_report_sha = CASE WHEN excluded.test_report_sha != '' THEN excluded.test_report_sha ELSE pr_queue_state.test_report_sha END,
+		test_outcome = 'declined',
+		updated_at = excluded.updated_at`,
+		workspaceID, number, caseUUID, strings.TrimSpace(sha), ts)
+	return err
+}
+
 // GetPRQueueState loads the canonical queue projection for one PR, or ErrNotFound if none exists yet.
 func (s *Store) GetPRQueueState(workspaceID int64, number int) (*PRQueueState, error) {
 	var st PRQueueState

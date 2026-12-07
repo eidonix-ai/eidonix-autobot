@@ -238,6 +238,8 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/rework", s.auth(s.requestReworkPR))
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/rebase", s.auth(s.askAuthorToRebase))
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/test", s.auth(s.sendPRToTesting))
+	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/test-decline", s.auth(s.declineMergeReadyTest))
+	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/decision", s.auth(s.recordMergeReadyOwnerDecision))
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/super-review", s.auth(s.triggerMergeReadySuperReview))
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/followup", s.auth(s.triggerMergeReadyFollowUp))
 	s.mux.Handle("GET /w/{owner}/{repo}/charter", s.auth(s.charter))
