@@ -2307,6 +2307,11 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		tOut := testOutcomeForItem(it)
 		needsTestDecision := tOut == "recommended" || (strings.TrimSpace(it.TestRecommendation) != "" && tOut == "")
 		needsOwner := it.NeedsOwnerDecision && !(it.OwnerDecisionSHA != "" && shaMatches(it.HeadSHA, it.OwnerDecisionSHA))
+		if needsOwner {
+			if cb, ok := parseCachedOwnerBrief(it.OwnerBriefRaw, it.HeadSHA); ok && !cb.Needed {
+				needsOwner = false
+			}
+		}
 		inDecisions := needsTestDecision || needsOwner
 
 		if ((searchQ != "" && matchesSearch) || (searchQ == "" && ((show == "decisions" && inDecisions) || matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, show)))) && hasLabel(it.Labels, filterLabel) {
@@ -2457,28 +2462,53 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 				continue
 			}
 			_ = s.st.EnrichMergeReadyItem(&it)
-			// Check per-commit cached DeepSeek distillation first: if DeepSeek already confirmed
-			// this PR has NO genuine blocking owner decision (e.g. a "[PASS]" nice-to-have note),
-			// suppress the false positive cleanly.
+			// Check per-commit cached executive distillation first: if already confirmed this PR has
+			// NO genuine blocking owner decision (e.g. a "[PASS]" nice-to-have note), suppress it cleanly.
 			var decisionMD string
 			var decisionTitle string
+			var contentionHTML, essenceHTML template.HTML
+			var pathViews []ownerDecisionPathView
+			var distilling bool
 			var refLinks []decisionRefLink
+			rawBrief := extractOwnerDecisionBrief(it.ReviewReport, it.WorkspaceName, it.HeadSHA, it.Number)
 			if cb, ok := parseCachedOwnerBrief(it.OwnerBriefRaw, it.HeadSHA); ok {
 				if !cb.Needed {
 					continue
 				}
-				decisionMD = cb.Markdown
-				refLinks = extractOwnerDecisionBrief(cb.Markdown+"\n"+it.ReviewReport, it.WorkspaceName, it.HeadSHA, it.Number).RefLinks
+				if cb.hasStructured() {
+					contentionHTML = s.renderInlineBriefHTML(cb.Contention, it.WorkspaceName, it.Number)
+					essenceHTML = s.renderInlineBriefHTML(cb.Essence, it.WorkspaceName, it.Number)
+					for _, p := range cb.Paths {
+						pv := ownerDecisionPathView{Label: p.Label}
+						for _, pro := range p.Pros {
+							pv.Pros = append(pv.Pros, s.renderInlineBriefHTML(pro, it.WorkspaceName, it.Number))
+						}
+						for _, con := range p.Cons {
+							pv.Cons = append(pv.Cons, s.renderInlineBriefHTML(con, it.WorkspaceName, it.Number))
+						}
+						pathViews = append(pathViews, pv)
+					}
+					decisionMD = cb.Contention
+				} else {
+					decisionMD = linkifyBriefIssueRefs(cb.Markdown, it.WorkspaceName, it.Number)
+				}
+				// Combine refs from both the executive brief (#N mentions) and the underlying
+				// review finding (file:line citations) so Review Nuance stays complete & deduplicated.
+				refSource := cb.allText() + "\n" + rawBrief.BodyMD
+				if rawBrief.BodyMD == "" {
+					refSource = cb.allText() + "\n" + it.ReviewReport
+				}
+				refLinks = extractDecisionRefLinks(refSource, it.WorkspaceName, it.HeadSHA, it.Number)
 			} else {
-				brief := extractOwnerDecisionBrief(it.ReviewReport, it.WorkspaceName, it.HeadSHA, it.Number)
-				if brief.BodyMD == "" {
+				if rawBrief.BodyMD == "" {
 					continue
 				}
-				decisionTitle = brief.Title
-				decisionMD = brief.BodyMD
-				refLinks = brief.RefLinks
-				// Kick off non-blocking DeepSeek distillation once per (PR, head_sha) so the card
-				// gets a clean, executive bulleted brief (or gets filtered out if non-blocking).
+				decisionTitle = rawBrief.Title
+				decisionMD = linkifyBriefIssueRefs(rawBrief.BodyMD, it.WorkspaceName, it.Number)
+				refLinks = rawBrief.RefLinks
+				distilling = true
+				// Kick off non-blocking executive distillation once per (PR, head_sha) so the card
+				// gets a clean Point of Contention / Essence / Path Pros & Cons brief.
 				s.distillOwnerBriefAsync(ws, it)
 			}
 			_, vlabel := effectiveMergeVerdict(it)
@@ -2518,7 +2548,11 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 				MergeRisk:      rLabel,
 				MergeRiskTone:  rTone,
 				DecisionTitle:  decisionTitle,
+				ContentionHTML: contentionHTML,
+				EssenceHTML:    essenceHTML,
+				Paths:          pathViews,
 				DecisionHTML:   s.renderMarkdownSafe(decisionMD),
+				Distilling:     distilling,
 				Excerpt:        decisionMD,
 				RefLinks:       refLinks,
 				SummaryHTML:    s.renderMarkdownSafe(summaryMD),

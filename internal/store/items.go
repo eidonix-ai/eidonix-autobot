@@ -375,6 +375,60 @@ func (s *Store) ItemMeta(ws int64, number int) (*ItemMeta, error) {
 	return &m, nil
 }
 
+// ItemSummary is a lightweight title + body snippet for a local PR or issue, used to supply
+// zero-prior-context background when distilling executive owner-decision briefs.
+type ItemSummary struct {
+	Number int
+	Kind   string
+	Title  string
+	State  string
+	Merged bool
+	Author string
+	Body   string
+}
+
+// ItemSummaries loads lightweight summaries (title + first 900 chars of body) for the requested
+// item numbers within a workspace. Missing numbers are omitted without error.
+func (s *Store) ItemSummaries(ws int64, numbers []int) (map[int]ItemSummary, error) {
+	out := map[int]ItemSummary{}
+	if ws <= 0 || len(numbers) == 0 {
+		return out, nil
+	}
+	seen := map[int]bool{}
+	args := []any{ws}
+	var ph []string
+	for _, n := range numbers {
+		if n <= 0 || seen[n] {
+			continue
+		}
+		seen[n] = true
+		args = append(args, n)
+		ph = append(ph, "?")
+		if len(ph) >= 16 {
+			break
+		}
+	}
+	if len(ph) == 0 {
+		return out, nil
+	}
+	rows, err := s.ro().Query(`SELECT number, kind, title, state, merged, author, SUBSTR(body, 1, 900)
+		FROM items WHERE workspace_id = ? AND number IN (`+strings.Join(ph, ",")+`)`, args...)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var it ItemSummary
+		var merged int
+		if err := rows.Scan(&it.Number, &it.Kind, &it.Title, &it.State, &merged, &it.Author, &it.Body); err != nil {
+			return out, err
+		}
+		it.Merged = merged != 0
+		out[it.Number] = it
+	}
+	return out, rows.Err()
+}
+
 // NextUnreadPull is the lowest-numbered pull request whose details have never been read.
 func (s *Store) NextUnreadPull(ws int64) (int, bool, error) {
 	var n int

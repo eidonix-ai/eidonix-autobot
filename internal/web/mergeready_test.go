@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1934,7 +1935,7 @@ func TestMergeReadySearchAndPendingDecisions(t *testing.T) {
 		"Bypass Low Value Review",
 		"Add sparse attention helper",
 		"Owner Sign-Off",
-		"Record explicit maintainer sign-off for reversing #262",
+		"Record explicit maintainer sign-off for reversing",
 		"https://github.com/o/r/issues/262",
 		"jcartu",
 		"Contributor",
@@ -2041,5 +2042,235 @@ func TestMergeReadySearchAndPendingDecisions(t *testing.T) {
 	e.ui.fillReviewCreditTag(&runState{ws: ws, g: g, run: extRun}, workflow.Node{ID: "p1", Type: workflow.Post}, "Review\n\n{run:review_credit}", vals)
 	if strings.Contains(vals["run:review_credit"], "@D-Rock") || !strings.Contains(vals["run:review_credit"], "(LIL Discord: D-Rock)") {
 		t.Fatalf("unexpected review_credit attribution: %q", vals["run:review_credit"])
+	}
+}
+
+func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
+	// 1. Unit test extractDecisionRefLinks: skip bare filenames (broken 404 links & dupes),
+	// keep repo-root files (AGENTS.md), and deduplicate by short label.
+	refs := extractDecisionRefLinks(
+		"Reverses #262 (helios/src/core/schema.rs:183, schema.rs:183, AGENTS.md:205-208, ignition/preparation/runtime_core.py:282-291, runtime_core.py:282-291).",
+		"o/r", "166b5b0", 829,
+	)
+	var labels []string
+	schemaCount := 0
+	for _, rf := range refs {
+		labels = append(labels, rf.Label)
+		if rf.Label == "schema.rs:183" {
+			schemaCount++
+			if !strings.Contains(rf.URL, "/blob/166b5b0/helios/src/core/schema.rs#L183") {
+				t.Fatalf("schema.rs chip URL wrong: %q", rf.URL)
+			}
+		}
+	}
+	if schemaCount != 1 {
+		t.Fatalf("expected exactly 1 schema.rs:183 chip, got %d (labels=%v)", schemaCount, labels)
+	}
+	joined := strings.Join(labels, ",")
+	for _, want := range []string{"#262", "schema.rs:183", "AGENTS.md:205-208", "runtime_core.py:282-291"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing expected nuance chip %q in %v", want, labels)
+		}
+	}
+
+	// 2. Unit test linkifyBriefIssueRefs.
+	linked := linkifyBriefIssueRefs("Added in [#262] and extended by #430 (already linked [#10](https://github.com/o/r/issues/10), self #829).", "o/r", 829)
+	if !strings.Contains(linked, "[#262](https://github.com/o/r/issues/262)") || !strings.Contains(linked, "[#430](https://github.com/o/r/issues/430)") {
+		t.Fatalf("linkifyBriefIssueRefs missed refs: %q", linked)
+	}
+	if strings.Contains(linked, "issues/829") || strings.Contains(linked, "issues/10](https://github.com/o/r/issues/10)") {
+		t.Fatalf("linkifyBriefIssueRefs over-linked self or existing link: %q", linked)
+	}
+
+	// 3. End-to-end async distillation with mock OpenAI server + local SQLite referenced PR #262 lookup.
+	var capturedPrompt atomic.Value
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		userMsg := ""
+		for _, m := range req.Messages {
+			if m.Role == "user" {
+				userMsg = m.Content
+			}
+		}
+		var reply string
+		if strings.Contains(userMsg, "PR #252:") {
+			reply = `{"needed": false}`
+		} else {
+			capturedPrompt.Store(userMsg)
+			reply = `{
+				"needed": true,
+				"contention": "Whether to stop compiling CUDA graphs during export and bump the saved model file format to v3 to save memory.",
+				"essence": "Today, model export retains compiled graphs — a precaution from [#262] after a multi-GPU Kimi failure — and writes format v2. This PR drops that retention by default to cut memory use and introduces format v3 for tighter weight packing, which requires an owner call on compatibility and failure timing.",
+				"paths": [
+					{
+						"label": "Path A — Approve both changes as the new default",
+						"pros": ["Cuts export memory and shrinks sparse weight artifacts."],
+						"cons": ["GPU driver errors surface later at load time instead of export ([#262]).", "Older runtimes cannot read v3 model files."]
+					},
+					{
+						"label": "Path B — Keep current guarantees or make opt-in",
+						"pros": ["Preserves export-time checks and full v2 compatibility."],
+						"cons": ["Keeps higher export memory usage by default."]
+					}
+				]
+			}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": reply}},
+			},
+		})
+	}))
+	defer mockLLM.Close()
+
+	e := newEnv(t)
+	e.ui.gh = &recordingMergeGH{}
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := e.st.CreateProvider(store.ProviderEdit{
+		Name:     "MockPool",
+		Kind:     store.KindOpenAI,
+		Endpoint: mockLLM.URL,
+		Key:      "test-key",
+	}, derek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetProviderModels(p.ID, []string{"deepseek-4.1-flash-1017"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.LendProvider(p, []int64{ws.ID}, derek); err != nil {
+		t.Fatal(err)
+	}
+	g := workflow.Graph{
+		Defaults: workflow.ModelDefaults{
+			Agent: workflow.ModelRef{Provider: p.ID, Model: "deepseek-4.1-flash-1017"},
+		},
+	}
+	rawG, _ := json.Marshal(g)
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.PR, 0, string(rawG), derek); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetWorkflowLive(ws.ID, workflow.PR, true, derek); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed prior merged PR #262 in local items table so distillOwnerBriefAsync can look it up!
+	if err := e.st.SaveItem(ws.ID, store.Item{
+		Number: 262, Kind: "pr", State: "closed", Merged: true, Author: "lukealonso",
+		Title: "Retain CUDA graph executables and resource owners during export",
+		Body:  "A reported Kimi K3.1 TP16 failure on a second long request motivated retaining compiled CUDA executables during export.",
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed PR #829 (genuine owner decision) and PR #252 (false positive to be filtered via needed:false).
+	c829, run829, _ := seedPRReview(t, e, ws, 829, struct {
+		title, author, association, headSHA, reviewedSHA string
+		draft                                            bool
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
+		finalModel, lensModel, superModel                string
+	}{
+		title: "feat(export): defer graph executables, pack sparse initializers", author: "jcartu", association: "CONTRIBUTOR",
+		headSHA: "166b5b08225c9ceb39354a9938bdb7189130ebc0", reviewedSHA: "166b5b08225c9ceb39354a9938bdb7189130ebc0",
+		summary: "### Recommendation: Request Changes\n\n## Blockers\n1. **Record explicit maintainer sign-off for reversing #262 and bumping format_version to 3** (helios/src/core/schema.rs:183, schema.rs:183, AGENTS.md:205-208)\n   - Reverses #262 and introduces format v3.",
+		risk:    "high",
+	})
+	_ = e.st.UpsertPRQueueReview(ws.ID, 829, store.PRQueueReviewUpdate{
+		CaseUUID:      c829.UUID,
+		ReviewedSHA:   "166b5b08225c9ceb39354a9938bdb7189130ebc0",
+		RunID:         run829,
+		ReviewedAt:    time.Now().UTC(),
+		ReviewSummary: "### Recommendation: Request Changes\n\nNeeds sign-off.",
+		ReviewReport:  "### Recommendation: Request Changes\n\n## Blockers\n1. **Record explicit maintainer sign-off for reversing #262 and bumping format_version to 3** (helios/src/core/schema.rs:183, schema.rs:183, AGENTS.md:205-208)\n   - Reverses #262 and introduces format v3.",
+		HasMergeRisk:  true,
+		MergeRisk:     "high",
+	})
+
+	c252, run252, _ := seedPRReview(t, e, ws, 252, struct {
+		title, author, association, headSHA, reviewedSHA string
+		draft                                            bool
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
+		finalModel, lensModel, superModel                string
+	}{
+		title: "perf: SM121 L2 window budget", author: "bob", association: "CONTRIBUTOR",
+		headSHA: "2522522522522522522522522522522522522522", reviewedSHA: "2522522522522522522522522522522522522522",
+		summary: "### Recommendation: Request Changes\n\n## Blockers\n1. **Maintainer sign-off optional note** — nice to have only.",
+		risk:    "low",
+	})
+	_ = e.st.UpsertPRQueueReview(ws.ID, 252, store.PRQueueReviewUpdate{
+		CaseUUID:      c252.UUID,
+		ReviewedSHA:   "2522522522522522522522522522522522522522",
+		RunID:         run252,
+		ReviewedAt:    time.Now().UTC(),
+		ReviewSummary: "### Recommendation: Request Changes\n\nOptional.",
+		ReviewReport:  "### Recommendation: Request Changes\n\n## Blockers\n1. **Maintainer sign-off optional note** — nice to have only.",
+		HasMergeRisk:  true,
+		MergeRisk:     "low",
+	})
+
+	// First visit triggers async distillation for #829 and #252.
+	c := e.signIn("derek")
+	code, firstHTML := c.get("/w/o/r/merge-ready?show=decisions")
+	if code != http.StatusOK || !strings.Contains(firstHTML, "Generating plain-English executive summary") {
+		t.Fatalf("expected initial page to show distilling indicator; code=%d", code)
+	}
+
+	// Wait for both background distillations to cache v2 briefs in SQLite.
+	waitFor(t, "v2 owner briefs cached", func() bool {
+		v829, _ := e.st.CaseValues(c829.UUID)
+		v252, _ := e.st.CaseValues(c252.UUID)
+		_, ok1 := parseCachedOwnerBrief(v829["merge_ready:owner_brief"], "166b5b08225c9ceb39354a9938bdb7189130ebc0")
+		_, ok2 := parseCachedOwnerBrief(v252["merge_ready:owner_brief"], "2522522522522522522522522522522522522522")
+		return ok1 && ok2
+	})
+
+	// Verify the prompt fed to the model included #262's actual title & body from local SQLite!
+	gotPrompt, _ := capturedPrompt.Load().(string)
+	if !strings.Contains(gotPrompt, "Retain CUDA graph executables and resource owners during export") || !strings.Contains(gotPrompt, "Kimi K3.1 TP16") {
+		t.Fatalf("expected distillation prompt to include local SQLite context for referenced #262; got:\n%s", gotPrompt)
+	}
+
+	// Second visit renders the executive brief for #829, suppresses #252, and deduplicates nuance chips!
+	code, execHTML := c.get("/w/o/r/merge-ready?show=decisions")
+	if code != http.StatusOK {
+		t.Fatalf("GET ?show=decisions after distill: %d", code)
+	}
+	for _, want := range []string{
+		"Point of Contention:",
+		"Whether to stop compiling CUDA graphs during export",
+		"Essence:",
+		"Path A — Approve both changes as the new default",
+		"Path B — Keep current guarantees or make opt-in",
+		"Cuts export memory and shrinks sparse weight artifacts.",
+		"Older runtimes cannot read v3 model files.",
+		`href="https://github.com/o/r/issues/262"`,
+		"AGENTS.md:205-208",
+		`href="https://github.com/o/r/blob/166b5b08225c9ceb39354a9938bdb7189130ebc0/helios/src/core/schema.rs#L183"`,
+	} {
+		if !strings.Contains(execHTML, want) {
+			t.Fatalf("executive brief page missing %q", want)
+		}
+	}
+	if strings.Count(execHTML, ">schema.rs:183 ↗<") != 1 {
+		t.Fatalf("expected schema.rs:183 nuance chip exactly once, got %d", strings.Count(execHTML, ">schema.rs:183 ↗<"))
+	}
+	if strings.Contains(execHTML, "SM121 L2 window budget") {
+		t.Fatalf("false-positive PR #252 (needed=false) must be suppressed from Pending Decisions")
+	}
+	if strings.Contains(execHTML, "Generating plain-English executive summary") {
+		t.Fatalf("cached executive brief must not show distilling indicator")
 	}
 }

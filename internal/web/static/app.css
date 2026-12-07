@@ -827,6 +827,22 @@ dialog.mr-modal::backdrop { background: rgba(0, 0, 0, 0.58); backdrop-filter: bl
 .dec-brief { padding: 0.65rem 0.8rem; border-left: 3px solid color-mix(in srgb, var(--accent, #60a5fa) 65%, var(--line)); border-radius: 4px; background: var(--bg); margin-bottom: 0.55rem; }
 .dec-brief ul { margin: 0.35rem 0 0.15rem 1.2rem; padding: 0; }
 .dec-brief li { margin: 0.25rem 0; }
+.dec-distilling { font-size: 0.8rem; color: var(--muted); font-style: italic; margin: 0 0 0.35rem; }
+.dec-exec { padding: 0.75rem 0.9rem; border-left: 3px solid color-mix(in srgb, var(--accent, #60a5fa) 70%, var(--line)); border-radius: 6px; background: var(--bg); margin-bottom: 0.6rem; }
+.dec-kicker { color: var(--muted); font-size: 0.78rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; margin-right: 0.3rem; }
+.dec-contention { margin: 0 0 0.5rem; font-size: 0.97rem; font-weight: 600; color: var(--fg); line-height: 1.45; }
+.dec-essence { margin: 0 0 0.7rem; font-size: 0.91rem; color: var(--fg); line-height: 1.52; }
+.dec-paths { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 0.65rem; }
+.dec-path { border: 1px solid var(--line); border-radius: 6px; background: var(--panel); padding: 0.65rem 0.8rem; }
+.dec-path-title { font-weight: 600; font-size: 0.9rem; color: var(--fg); margin-bottom: 0.45rem; }
+.dec-path-group { margin-top: 0.35rem; }
+.dec-path-tag { display: inline-block; font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; padding: 0.06rem 0.42rem; border-radius: 4px; margin-bottom: 0.2rem; }
+.dec-path-tag.pro { color: #4ade80; background: color-mix(in srgb, #22c55e 14%, transparent); }
+.dec-path-tag.con { color: #fbbf24; background: color-mix(in srgb, #f59e0b 14%, transparent); }
+.dec-path-list { margin: 0.15rem 0 0.15rem 1.15rem; padding: 0; font-size: 0.87rem; line-height: 1.45; }
+.dec-path-list li { margin: 0.2rem 0; }
+.dec-exec a { color: var(--accent, #60a5fa); text-decoration: none; }
+.dec-exec a:hover { text-decoration: underline; }
 .dec-refs { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin: 0.45rem 0; font-size: 0.82rem; }
 .dec-ref-chip { display: inline-flex; align-items: center; padding: 0.14rem 0.5rem; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--fg); text-decoration: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; }
 .dec-ref-chip:hover { border-color: var(--accent, #60a5fa); }

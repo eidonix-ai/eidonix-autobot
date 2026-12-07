@@ -472,7 +472,7 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 			'merge_risk','merge_risk.confidence',
 			're_review.model','final_review.model',
 			'test_engineer.report','test_engineer.summary','test_engineer',
-			'rebase_requested_sha','merge_ready:followups'
+			'rebase_requested_sha','merge_ready:followups','merge_ready:owner_decision_sha','merge_ready:owner_brief'
 		)`, it.CaseUUID)
 	if err == nil {
 		for cvrows.Next() {

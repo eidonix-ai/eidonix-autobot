@@ -554,6 +554,19 @@ func (s *Server) mergeQueueStep(ctx context.Context, rs *runState, n workflow.No
 	if hasTestRec {
 		maybeTriggerTestRecommended()
 	}
+	if !rs.run.DryRun && rs.it != nil && looksLikeOwnerDecision(reviewReport) {
+		s.distillOwnerBriefAsync(rs.ws, store.MergeReadyItem{
+			WorkspaceID:   rs.ws.ID,
+			WorkspaceName: rs.ws.Name,
+			CaseUUID:      c.UUID,
+			Number:        rs.it.number,
+			Title:         rs.it.title,
+			Author:        rs.it.author,
+			HeadSHA:       headSHA,
+			ValueProp:     valueProp,
+			ReviewReport:  reviewReport,
+		})
+	}
 	if mq.Trial {
 		return stepOutcome{port: "out", output: "Published to Merge Ready (trial)", note: "trial mode: web Merge Ready preview only"}
 	}

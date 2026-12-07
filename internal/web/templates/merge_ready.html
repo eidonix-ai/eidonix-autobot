@@ -161,7 +161,44 @@
         {{with .ShortSHA}}<span class="muted">· <code>{{.}}</code></span>{{end}}
       </div>
       <div class="dec-card-body">
+        {{if or .ContentionHTML .EssenceHTML}}
+        <div class="dec-exec">
+          {{if .ContentionHTML}}
+          <p class="dec-contention"><span class="dec-kicker">Point of Contention:</span> {{.ContentionHTML}}</p>
+          {{end}}
+          {{if .EssenceHTML}}
+          <p class="dec-essence"><span class="dec-kicker">Essence:</span> {{.EssenceHTML}}</p>
+          {{end}}
+          {{if .Paths}}
+          <div class="dec-paths">
+            {{range .Paths}}
+            <div class="dec-path">
+              <div class="dec-path-title">{{.Label}}</div>
+              {{if .Pros}}
+              <div class="dec-path-group">
+                <span class="dec-path-tag pro">Pros</span>
+                <ul class="dec-path-list">
+                  {{range .Pros}}<li>{{.}}</li>{{end}}
+                </ul>
+              </div>
+              {{end}}
+              {{if .Cons}}
+              <div class="dec-path-group">
+                <span class="dec-path-tag con">Cons</span>
+                <ul class="dec-path-list">
+                  {{range .Cons}}<li>{{.}}</li>{{end}}
+                </ul>
+              </div>
+              {{end}}
+            </div>
+            {{end}}
+          </div>
+          {{end}}
+        </div>
+        {{else}}
+        {{if .Distilling}}<div class="dec-distilling">Generating plain-English executive summary in background — refresh in a few seconds.</div>{{end}}
         <div class="dec-brief">{{.DecisionHTML}}</div>
+        {{end}}
         {{if .RefLinks}}
         <div class="dec-refs" aria-label="Referenced issues and code">
           <span class="muted">Review nuance:</span>

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -48,6 +49,13 @@ type pendingApprovalCard struct {
 	ExpiresIn     string
 }
 
+// ownerDecisionPathView is one rendered decision option (e.g. Path A / Path B) with its Pros and Cons.
+type ownerDecisionPathView struct {
+	Label string
+	Pros  []template.HTML
+	Cons  []template.HTML
+}
+
 // ownerDecisionCard is an open reviewed PR whose latest review explicitly flagged missing
 // owner/maintainer sign-off or a Charter exception and has not yet been adjudicated at this commit.
 type ownerDecisionCard struct {
@@ -66,7 +74,11 @@ type ownerDecisionCard struct {
 	MergeRisk      string
 	MergeRiskTone  string
 	DecisionTitle  string
+	ContentionHTML template.HTML
+	EssenceHTML    template.HTML
+	Paths          []ownerDecisionPathView
 	DecisionHTML   template.HTML
+	Distilling     bool
 	Excerpt        string
 	RefLinks       []decisionRefLink
 	SummaryHTML    template.HTML
@@ -375,65 +387,149 @@ func extractOwnerDecisionBrief(report, wsName, headSHA string, selfPR int) owner
 		return ownerDecisionBrief{}
 	}
 
-	// Extract clickable GitHub nuance links (referenced PRs/issues and file:line citations).
+	refs := extractDecisionRefLinks(bodyMD, wsName, headSHA, selfPR)
+	return ownerDecisionBrief{Title: title, BodyMD: bodyMD, RefLinks: refs}
+}
+
+var knownRootRepoFiles = map[string]bool{
+	"agents.md":       true,
+	"claude.md":       true,
+	"readme.md":       true,
+	"contributing.md": true,
+	"cargo.toml":      true,
+	"pyproject.toml":  true,
+	"go.mod":          true,
+	"makefile":        true,
+	"dockerfile":      true,
+	"uv.lock":         true,
+}
+
+// extractDecisionRefLinks pulls deduplicated, valid clickable GitHub nuance links (referenced
+// prior PRs/issues and repo file:line citations) from decision text. Bare filenames without a
+// directory prefix (e.g. "schema.rs:183") are skipped unless they are known repo-root files so
+// we never emit duplicate chips or broken GitHub blob URLs.
+func extractDecisionRefLinks(text, wsName, headSHA string, selfPR int) []decisionRefLink {
+	if wsName == "" || strings.TrimSpace(text) == "" {
+		return nil
+	}
 	var refs []decisionRefLink
-	seenRef := map[string]bool{}
-	if wsName != "" {
-		for _, m := range reDecisionIssueRef.FindAllStringSubmatch(bodyMD, -1) {
-			n, err := strconv.Atoi(m[1])
-			if err != nil || n <= 0 || n == selfPR {
-				continue
-			}
-			lbl := fmt.Sprintf("#%d", n)
-			if seenRef[lbl] {
-				continue
-			}
-			seenRef[lbl] = true
-			refs = append(refs, decisionRefLink{
-				Label: lbl,
-				URL:   fmt.Sprintf("https://github.com/%s/issues/%d", wsName, n),
-				Kind:  "issue",
-			})
-			if len(refs) >= 6 {
-				break
-			}
+	seenIssue := map[int]bool{}
+	for _, m := range reDecisionIssueRef.FindAllStringSubmatch(text, -1) {
+		n, err := strconv.Atoi(m[1])
+		if err != nil || n <= 0 || n == selfPR || seenIssue[n] {
+			continue
 		}
-		refSHA := strings.TrimSpace(headSHA)
-		if refSHA == "" {
-			refSHA = "main"
-		}
-		fileCount := 0
-		for _, m := range reDecisionFileRef.FindAllStringSubmatch(bodyMD, -1) {
-			fpath, l1, l2 := m[1], m[2], m[3]
-			lbl := fpath + ":" + l1
-			anchor := "#L" + l1
-			if l2 != "" {
-				lbl += "-" + l2
-				anchor += "-L" + l2
-			}
-			if seenRef[lbl] {
-				continue
-			}
-			seenRef[lbl] = true
-			shortLbl := lbl
-			if slash := strings.LastIndex(fpath, "/"); slash >= 0 {
-				shortLbl = fpath[slash+1:] + ":" + l1
-				if l2 != "" {
-					shortLbl += "-" + l2
-				}
-			}
-			refs = append(refs, decisionRefLink{
-				Label: shortLbl,
-				URL:   fmt.Sprintf("https://github.com/%s/blob/%s/%s%s", wsName, refSHA, fpath, anchor),
-				Kind:  "file",
-			})
-			fileCount++
-			if fileCount >= 5 {
-				break
-			}
+		seenIssue[n] = true
+		refs = append(refs, decisionRefLink{
+			Label: fmt.Sprintf("#%d", n),
+			URL:   fmt.Sprintf("https://github.com/%s/issues/%d", wsName, n),
+			Kind:  "issue",
+		})
+		if len(refs) >= 6 {
+			break
 		}
 	}
-	return ownerDecisionBrief{Title: title, BodyMD: bodyMD, RefLinks: refs}
+	refSHA := strings.TrimSpace(headSHA)
+	if refSHA == "" {
+		refSHA = "main"
+	}
+	seenFull := map[string]bool{}
+	seenShort := map[string]bool{}
+	fileCount := 0
+	for _, m := range reDecisionFileRef.FindAllStringSubmatch(text, -1) {
+		fpath, l1, l2 := strings.TrimPrefix(m[1], "./"), m[2], m[3]
+		if !strings.Contains(fpath, "/") && !knownRootRepoFiles[strings.ToLower(fpath)] {
+			continue
+		}
+		fullKey := strings.ToLower(fpath) + ":" + l1
+		anchor := "#L" + l1
+		if l2 != "" {
+			fullKey += "-" + l2
+			anchor += "-L" + l2
+		}
+		if seenFull[fullKey] {
+			continue
+		}
+		shortLbl := fpath + ":" + l1
+		if slash := strings.LastIndex(fpath, "/"); slash >= 0 {
+			shortLbl = fpath[slash+1:] + ":" + l1
+		}
+		if l2 != "" {
+			shortLbl += "-" + l2
+		}
+		if seenShort[strings.ToLower(shortLbl)] {
+			continue
+		}
+		seenFull[fullKey] = true
+		seenShort[strings.ToLower(shortLbl)] = true
+		refs = append(refs, decisionRefLink{
+			Label: shortLbl,
+			URL:   fmt.Sprintf("https://github.com/%s/blob/%s/%s%s", wsName, refSHA, fpath, anchor),
+			Kind:  "file",
+		})
+		fileCount++
+		if fileCount >= 5 {
+			break
+		}
+	}
+	return refs
+}
+
+var (
+	reBracketIssueRef = regexp.MustCompile(`\[#([1-9][0-9]{0,5})\]([^(\[]|$)`)
+	reBareIssueRef    = regexp.MustCompile(`(^|[\s(;,])#([1-9][0-9]{0,5})\b`)
+)
+
+// linkifyBriefIssueRefs turns inline `[#262]` or `#262` mentions inside an executive brief into
+// clickable Markdown links pointing to the repository's GitHub issue/PR page.
+func linkifyBriefIssueRefs(text, wsName string, selfPR int) string {
+	if wsName == "" || strings.TrimSpace(text) == "" {
+		return text
+	}
+	// First upgrade explicit `[#262]` (not already a Markdown `[#262](url)` link).
+	out := reBracketIssueRef.ReplaceAllStringFunc(text, func(m string) string {
+		sub := reBracketIssueRef.FindStringSubmatch(m)
+		if len(sub) < 3 {
+			return m
+		}
+		n, err := strconv.Atoi(sub[1])
+		if err != nil || n <= 0 {
+			return m
+		}
+		return fmt.Sprintf("[#%d](https://github.com/%s/issues/%d)%s", n, wsName, n, sub[2])
+	})
+	// Next upgrade bare `#262` tokens (avoiding already-linked `[#262](...)` since `[` is not in the prefix class).
+	out = reBareIssueRef.ReplaceAllStringFunc(out, func(m string) string {
+		sub := reBareIssueRef.FindStringSubmatch(m)
+		if len(sub) < 3 {
+			return m
+		}
+		n, err := strconv.Atoi(sub[2])
+		if err != nil || n <= 0 || n == selfPR {
+			return m
+		}
+		return fmt.Sprintf("%s[#%d](https://github.com/%s/issues/%d)", sub[1], n, wsName, n)
+	})
+	return out
+}
+
+// looksLikeOwnerDecision reports whether a review report appears to request explicit owner or
+// maintainer sign-off or a Charter exception (used to pre-warm executive briefs on publish).
+func looksLikeOwnerDecision(report string) bool {
+	low := strings.ToLower(report)
+	for _, nd := range []string{
+		"maintainer sign-off",
+		"owner sign-off",
+		"maintainer decision",
+		"owner decision",
+		"maintainer design decision",
+		"charter exception",
+	} {
+		if strings.Contains(low, nd) {
+			return true
+		}
+	}
+	return false
 }
 
 func splitDecisionSentences(line string) []string {
@@ -821,13 +917,56 @@ func (s *Server) recordMergeReadyOwnerDecision(w http.ResponseWriter, r *http.Re
 	http.Redirect(w, r, appendQueryParam(back, "notice", notice), http.StatusSeeOther)
 }
 
-// cachedOwnerBrief stores the per-commit LLM-distilled owner decision brief in
+const ownerBriefVersion = 2
+
+// ownerBriefPath is one decision option (e.g. Path A / Path B) with plain-English Pros & Cons.
+type ownerBriefPath struct {
+	Label string   `json:"label"`
+	Pros  []string `json:"pros,omitempty"`
+	Cons  []string `json:"cons,omitempty"`
+}
+
+// cachedOwnerBrief stores the per-commit LLM-distilled executive owner decision brief in
 // case_values['merge_ready:owner_brief'] so /merge-ready?show=decisions loads in <100ms while
-// presenting crisp bullet points (and filtering out non-blocking "[PASS]" nice-to-have notes).
+// presenting a crisp Point of Contention, non-technical Essence, and Path Pros/Cons (and
+// filtering out non-blocking "[PASS]" nice-to-have notes).
 type cachedOwnerBrief struct {
-	SHA      string `json:"sha"`
-	Needed   bool   `json:"needed"`
-	Markdown string `json:"markdown,omitempty"`
+	Version    int              `json:"v,omitempty"`
+	SHA        string           `json:"sha"`
+	Needed     bool             `json:"needed"`
+	Contention string           `json:"contention,omitempty"`
+	Essence    string           `json:"essence,omitempty"`
+	Paths      []ownerBriefPath `json:"paths,omitempty"`
+	Markdown   string           `json:"markdown,omitempty"`
+}
+
+func (cb *cachedOwnerBrief) hasStructured() bool {
+	return cb != nil && (strings.TrimSpace(cb.Contention) != "" || strings.TrimSpace(cb.Essence) != "")
+}
+
+func (cb *cachedOwnerBrief) allText() string {
+	if cb == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(cb.Contention)
+	b.WriteByte('\n')
+	b.WriteString(cb.Essence)
+	b.WriteByte('\n')
+	for _, p := range cb.Paths {
+		b.WriteString(p.Label)
+		b.WriteByte('\n')
+		for _, s := range p.Pros {
+			b.WriteString(s)
+			b.WriteByte('\n')
+		}
+		for _, s := range p.Cons {
+			b.WriteString(s)
+			b.WriteByte('\n')
+		}
+	}
+	b.WriteString(cb.Markdown)
+	return b.String()
 }
 
 func parseCachedOwnerBrief(raw, headSHA string) (*cachedOwnerBrief, bool) {
@@ -839,30 +978,70 @@ func parseCachedOwnerBrief(raw, headSHA string) (*cachedOwnerBrief, bool) {
 	if json.Unmarshal([]byte(raw), &cb) != nil {
 		return nil, false
 	}
+	if cb.Version < ownerBriefVersion {
+		return nil, false
+	}
 	if headSHA != "" && cb.SHA != "" && !shaMatches(headSHA, cb.SHA) {
 		return nil, false
 	}
 	return &cb, true
 }
 
+// renderInlineBriefHTML linkifies inline `[#N]` issue/PR references, renders safe Markdown, and
+// strips a single outer `<p>...</p>` wrapper so the result fits cleanly inside headings or list items.
+func (s *Server) renderInlineBriefHTML(text, wsName string, selfPR int) template.HTML {
+	linked := linkifyBriefIssueRefs(strings.TrimSpace(text), wsName, selfPR)
+	if linked == "" {
+		return ""
+	}
+	rendered := strings.TrimSpace(string(s.renderMarkdownSafe(linked)))
+	if strings.HasPrefix(rendered, "<p>") && strings.HasSuffix(rendered, "</p>") && strings.Count(rendered, "<p>") == 1 {
+		rendered = strings.TrimSuffix(strings.TrimPrefix(rendered, "<p>"), "</p>")
+	}
+	return template.HTML(rendered)
+}
+
+// extractJSONObject strips optional Markdown code fences and returns the outermost `{...}` JSON
+// object substring if present.
+func extractJSONObject(raw string) string {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "```") {
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			s = s[nl+1:]
+		}
+		if end := strings.LastIndex(s, "```"); end >= 0 {
+			s = s[:end]
+		}
+		s = strings.TrimSpace(s)
+	}
+	start := strings.IndexByte(s, '{')
+	end := strings.LastIndexByte(s, '}')
+	if start >= 0 && end > start {
+		return s[start : end+1]
+	}
+	return ""
+}
+
 // distillOwnerBriefAsync runs a single non-blocking LLM call using the workspace's pooled default
 // agent model (e.g. deepseek-4.1-flash-1017) to decide whether the PR truly has a blocking owner
-// policy/scope/charter decision and, if so, format a crisp bulleted brief cached per commit SHA.
+// policy/scope/charter decision and, if so, produce a zero-prior-context executive brief (Point of
+// Contention, plain-English Essence, and Path A/B Pros & Cons) cached per commit SHA.
 func (s *Server) distillOwnerBriefAsync(ws *store.Workspace, it store.MergeReadyItem) {
 	if ws == nil || it.CaseUUID == "" || strings.TrimSpace(it.ReviewReport) == "" {
 		return
 	}
-	key := fmt.Sprintf("%d:%d:%s", ws.ID, it.Number, it.HeadSHA)
+	key := fmt.Sprintf("v%d:%d:%d:%s", ownerBriefVersion, ws.ID, it.Number, it.HeadSHA)
 	if _, loaded := s.ownerBriefRunning.LoadOrStore(key, struct{}{}); loaded {
 		return
 	}
 	go func() {
 		defer s.ownerBriefRunning.Delete(key)
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 
 		_, g, err := s.loadWorkflow(ws, workflow.PR)
 		if err != nil {
+			log.Printf("owner brief (%s #%d): loadWorkflow: %v", ws.Name, it.Number, err)
 			return
 		}
 		ref := g.Defaults.Agent
@@ -874,6 +1053,7 @@ func (s *Server) distillOwnerBriefAsync(ws *store.Workspace, it store.MergeReady
 		}
 		p, apiKey, release, _, err := s.acquireStepModel(ctx, ws, ref, false, nil, true)
 		if err != nil {
+			log.Printf("owner brief (%s #%d): acquire model %s: %v", ws.Name, it.Number, ref.Model, err)
 			return
 		}
 		defer release(nil)
@@ -889,10 +1069,56 @@ func (s *Server) distillOwnerBriefAsync(ws *store.Workspace, it store.MergeReady
 		if len(vp) > 3000 {
 			vp = vp[:3000]
 		}
+
+		// Gather referenced prior PR/issue numbers (plus this PR itself) from local SQLite so the
+		// model actually knows what e.g. #262 or #430 established instead of assuming the owner remembers.
+		refNums := []int{it.Number}
+		seenNum := map[int]bool{it.Number: true}
+		for _, m := range reDecisionIssueRef.FindAllStringSubmatch(report+"\n"+vp, -1) {
+			n, perr := strconv.Atoi(m[1])
+			if perr != nil || n <= 0 || seenNum[n] {
+				continue
+			}
+			seenNum[n] = true
+			refNums = append(refNums, n)
+			if len(refNums) >= 10 {
+				break
+			}
+		}
+		summaries, _ := s.st.ItemSummaries(ws.ID, refNums)
+		prBodySection := ""
+		if selfItem, ok := summaries[it.Number]; ok && strings.TrimSpace(selfItem.Body) != "" {
+			prBodySection = "\nPR Description (excerpt):\n" + strings.TrimSpace(selfItem.Body) + "\n"
+		}
+		var priorB strings.Builder
+		for _, n := range refNums {
+			if n == it.Number {
+				continue
+			}
+			if refIt, ok := summaries[n]; ok {
+				status := refIt.State
+				if refIt.Merged {
+					status = "merged"
+				}
+				fmt.Fprintf(&priorB, "- #%d (%s, %s): %s\n", refIt.Number, refIt.Kind, status, strings.TrimSpace(refIt.Title))
+				if body := strings.TrimSpace(refIt.Body); body != "" {
+					body = strings.Join(strings.Fields(body), " ")
+					if len(body) > 450 {
+						body = body[:450] + "…"
+					}
+					fmt.Fprintf(&priorB, "  Summary: %s\n", body)
+				}
+			}
+		}
+		priorSection := ""
+		if priorB.Len() > 0 {
+			priorSection = "\nReferenced Prior PRs / Issues (from repository history):\n" + priorB.String()
+		}
+
 		prompt := fmt.Sprintf(`Repository: %s
 PR #%d: %s
 Author: %s
-
+%s%s
 Value Proposition:
 %s
 
@@ -900,40 +1126,109 @@ Latest Code Review Report:
 %s
 
 Task:
-Determine whether this PR has a GENUINE, UNRESOLVED, BLOCKING owner/maintainer policy, scope, architecture, design-invariant, or Charter decision that the repository owner must adjudicate before merge.
+Determine whether this PR has a GENUINE, UNRESOLVED, BLOCKING owner/maintainer policy, scope, architecture, compatibility, or Charter decision that the repository owner must adjudicate before merge.
 - Do NOT count ordinary code bugs, missing tests/benchmarks, or "[PASS]" nice-to-have notes.
-- If NO genuine blocking owner decision is required, reply with ONLY the single word: NONE
-- Otherwise, write a crisp, well-organized brief for a busy repository owner using ONLY this structure (no preamble, no extra headings):
+- Return ONLY a single valid JSON object (no markdown fences, no commentary outside JSON).
 
-**Decision:** <One clear sentence stating the exact question or choice the owner needs to decide.>
+If NO genuine blocking owner decision is needed, return:
+{"needed": false}
 
-- **Background:** <1–2 concise sentences explaining what the PR changes and which prior PR, issue, or design invariant it affects (keep exact #numbers and file:line refs).>
-- **Why owner input is needed:** <1–2 concise sentences explaining the tradeoff or risk that prevents the reviewer from deciding alone.>
-- **Options:** <Concrete option A vs. option B.>`,
-			ws.Name, it.Number, it.Title, it.Author, vp, report)
+Otherwise, write an executive-level decision brief for a busy project owner who remembers NOTHING about prior PR/issue numbers (like #262) and does NOT want to parse internal code symbols, struct/field names, proto tag numbers, or file:line paths.
+
+Rules for writing the brief:
+1. "contention": 1 crisp, plain-English sentence naming the actual decision or policy tradeoff in contention (NO code symbols, NO file paths, NO unexplained PR numbers).
+2. "essence": 1 short, non-technical paragraph (2–4 sentences) explaining:
+   - What exists today (and if a prior PR/issue like [#262] established it, briefly explain in plain words what that prior change actually did and why).
+   - What this PR wants to change and its intended benefit.
+   - Why this requires an owner call instead of the code reviewer deciding alone.
+3. "paths": 2 clear contrasting options ("Path A — ..." and "Path B — ..."), or at most 3 if there is an obvious hybrid/split option. Each path MUST have:
+   - "label": short plain-English title (e.g. "Path A — Approve the new default")
+   - "pros": 1–3 short, concrete plain-English bullets
+   - "cons": 1–3 short, concrete plain-English bullets
+4. When referencing a prior PR or issue in "essence", "pros", or "cons", cite it as [#262] (the UI turns [#262] into a link) ONLY alongside a plain-English explanation of what it did.
+5. Keep file:line paths and internal symbol names OUT of the brief (they are already linked separately in the "Review nuance" bar below).
+
+Return JSON matching this exact schema:
+{
+  "needed": true,
+  "contention": "...",
+  "essence": "...",
+  "paths": [
+    {"label": "Path A — ...", "pros": ["..."], "cons": ["..."]},
+    {"label": "Path B — ...", "pros": ["..."], "cons": ["..."]}
+  ]
+}`,
+			ws.Name, it.Number, it.Title, it.Author, prBodySection, priorSection, vp, report)
 
 		model := &agent.OpenAI{Endpoint: p.Endpoint, Key: apiKey, Model: ref.Model}
 		msg, _, err := model.Complete(ctx, []agent.Message{
-			{Role: "system", Content: "You distill technical PR reviews into ultra-clear, concise executive briefs for repository owners. Follow the requested format strictly."},
+			{Role: "system", Content: "You write ultra-clear, jargon-free executive decision memos for repository owners in strict JSON. Assume the owner has zero prior memory of referenced PR numbers and wants to grasp the real point of contention in 20 seconds."},
 			{Role: "user", Content: prompt},
 		}, nil)
 		if err != nil {
+			log.Printf("owner brief (%s #%d): model.Complete (%s): %v", ws.Name, it.Number, ref.Model, err)
 			return
 		}
 		out := strings.TrimSpace(msg.Content)
 		if out == "" {
 			return
 		}
-		cb := cachedOwnerBrief{SHA: it.HeadSHA}
-		upper := strings.ToUpper(strings.Trim(out, ".`*_ \n\t"))
-		if upper == "NONE" || strings.HasPrefix(upper, "NONE\n") || strings.HasPrefix(upper, "NONE —") || strings.HasPrefix(upper, "NONE:") {
-			cb.Needed = false
+
+		cb := cachedOwnerBrief{Version: ownerBriefVersion, SHA: it.HeadSHA}
+		if rawJSON := extractJSONObject(out); rawJSON != "" {
+			var parsed struct {
+				Needed     bool             `json:"needed"`
+				Contention string           `json:"contention"`
+				Essence    string           `json:"essence"`
+				Paths      []ownerBriefPath `json:"paths"`
+			}
+			if jerr := json.Unmarshal([]byte(rawJSON), &parsed); jerr == nil {
+				cb.Needed = parsed.Needed
+				cb.Contention = strings.TrimSpace(parsed.Contention)
+				cb.Essence = strings.TrimSpace(parsed.Essence)
+				for _, path := range parsed.Paths {
+					path.Label = strings.TrimSpace(path.Label)
+					if path.Label == "" && len(path.Pros) == 0 && len(path.Cons) == 0 {
+						continue
+					}
+					var pros, cons []string
+					for _, s := range path.Pros {
+						if t := strings.TrimSpace(s); t != "" {
+							pros = append(pros, t)
+						}
+					}
+					for _, s := range path.Cons {
+						if t := strings.TrimSpace(s); t != "" {
+							cons = append(cons, t)
+						}
+					}
+					path.Pros, path.Cons = pros, cons
+					cb.Paths = append(cb.Paths, path)
+					if len(cb.Paths) >= 3 {
+						break
+					}
+				}
+				if cb.Needed && !cb.hasStructured() {
+					cb.Needed = false
+				}
+			} else {
+				log.Printf("owner brief (%s #%d): json parse fallback: %v", ws.Name, it.Number, jerr)
+				cb.Needed = true
+				cb.Markdown = out
+			}
 		} else {
-			cb.Needed = true
-			cb.Markdown = out
+			upper := strings.ToUpper(strings.Trim(out, ".`*_ \n\t"))
+			if upper == "NONE" || strings.HasPrefix(upper, "NONE\n") || strings.HasPrefix(upper, "NONE —") || strings.HasPrefix(upper, "NONE:") {
+				cb.Needed = false
+			} else {
+				cb.Needed = true
+				cb.Markdown = out
+			}
 		}
 		if b, merr := json.Marshal(cb); merr == nil {
-			_ = s.st.SetCaseValue(it.CaseUUID, "merge_ready:owner_brief", string(b), "owner_brief")
+			if serr := s.st.SetCaseValue(it.CaseUUID, "merge_ready:owner_brief", string(b), "owner_brief"); serr != nil {
+				log.Printf("owner brief (%s #%d): save cache: %v", ws.Name, it.Number, serr)
+			}
 		}
 	}()
 }
