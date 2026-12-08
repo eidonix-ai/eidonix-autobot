@@ -11,7 +11,7 @@
 
     document.querySelectorAll(opts.openSel).forEach(function (btn) {
       btn.addEventListener('click', function () {
-        form.action = btn.dataset.action || '';
+        form.setAttribute('action', btn.dataset.action || '');
         if (titleEl) titleEl.textContent = btn.dataset.heading || opts.defaultTitle;
         if (subEl) subEl.textContent = btn.dataset.prTitle || '';
         if (inputEl) inputEl.value = '';
@@ -136,7 +136,7 @@
         const getURL = btn.dataset.charterGet || '';
         const saveURL = btn.dataset.charterSave || '';
         const wsName = btn.dataset.charterWs || '';
-        form.action = saveURL;
+        form.setAttribute('action', saveURL);
         if (subEl) subEl.textContent = wsName ? wsName + ' · loading…' : 'Loading…';
         bodyEl.value = '';
         bodyEl.disabled = true;
@@ -184,7 +184,7 @@
       params.set('base_rev', revEl ? revEl.value : '0');
       params.set('body', bodyEl ? bodyEl.value : '');
 
-      fetch(form.action, {
+      fetch(form.getAttribute('action') || '', {
         method: 'POST',
         headers: {
           Accept: 'application/json',
@@ -269,7 +269,10 @@
           params.append(k, String(v));
         });
 
-        fetch(form.action, {
+        // Read the action attribute via getAttribute so child <button name="action"> controls
+        // cannot shadow the DOM property into a RadioNodeList.
+        const actionURL = form.getAttribute('action') || '';
+        fetch(actionURL, {
           method: 'POST',
           headers: {
             Accept: 'application/json',

@@ -2451,4 +2451,10 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 	if gotCh.Rev != 2 || !strings.Contains(gotCh.Body, "Updated directly from modal.") {
 		t.Fatalf("Charter not updated via modal API: rev=%d body=%q", gotCh.Rev, gotCh.Body)
 	}
+
+	// 7. Regression guard: mergeready.js must NEVER read form.action directly (shadowed by <button name="action">).
+	_, jsBody := c.get("/static/mergeready.js")
+	if strings.Contains(jsBody, "form.action") {
+		t.Fatalf("mergeready.js must use form.getAttribute('action') / setAttribute, never form.action (clobbered by <button name=\"action\">)")
+	}
 }
