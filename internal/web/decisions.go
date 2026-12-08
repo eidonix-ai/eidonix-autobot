@@ -943,6 +943,11 @@ func (s *Server) recordMergeReadyOwnerDecision(w http.ResponseWriter, r *http.Re
 		}
 	}
 	chosenPath := resolveChosenOwnerPath(cachedBrief, selectedPathIdx, decision)
+	if chosenPath == nil && selectedPathIdx > 0 {
+		if fallbackLbl := strings.TrimSpace(r.PostForm.Get(fmt.Sprintf("path_label_%d", selectedPathIdx))); fallbackLbl != "" {
+			chosenPath = &ownerBriefPath{Label: fallbackLbl}
+		}
+	}
 	if decision == "" && chosenPath == nil {
 		msg := "Select a path or enter your decision before submitting, or click Decline / Dismiss."
 		if wantJSON {

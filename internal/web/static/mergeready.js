@@ -104,6 +104,26 @@
     });
   });
 
+  function parseActionResponse(resp) {
+    return resp.text().then(function (text) {
+      let data = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch (_) {
+        data = null;
+      }
+      const trimmed = (text || '').trim();
+      const plainErr = (!data && trimmed && trimmed[0] !== '<') ? trimmed : '';
+      return {
+        ok: resp.ok,
+        status: resp.status,
+        redirected: !!resp.redirected,
+        data: data,
+        plainErr: plainErr,
+      };
+    });
+  }
+
   (function wireCharterModal() {
     const dlg = document.getElementById('charter-dialog');
     if (!dlg) return;
@@ -192,24 +212,24 @@
         },
         body: params.toString(),
       })
-        .then(function (resp) {
-          return resp.json().then(function (data) {
-            return { ok: resp.ok, status: resp.status, data: data || {} };
-          });
-        })
+        .then(parseActionResponse)
         .then(function (res) {
-          if (!res.ok) {
-            if (res.data.current_rev) {
-              revEl.value = String(res.data.current_rev);
+          const data = res.data || {};
+          if (res.redirected || !res.ok || typeof data.rev === 'undefined') {
+            if (data.current_rev) {
+              revEl.value = String(data.current_rev);
             }
             submitBtn.disabled = false;
             submitBtn.textContent = 'Save Charter';
-            setStatus(res.data.error || 'Could not save Workspace Charter.', 'bad');
+            const msg = res.redirected
+              ? 'Your session expired — please reload the page and sign in again.'
+              : (data.error || res.plainErr || ('Could not save Workspace Charter (HTTP ' + res.status + ').'));
+            setStatus(msg, 'bad');
             return;
           }
-          const newRev = res.data.rev || '';
+          const newRev = data.rev;
           revEl.value = String(newRev);
-          if (subEl) subEl.textContent = (res.data.workspace || '') + ' · rev ' + newRev;
+          if (subEl) subEl.textContent = (data.workspace || '') + ' · rev ' + newRev;
           setStatus('Saved Workspace Charter (rev ' + newRev + ').', 'ok');
           if (triggerBtn) {
             triggerBtn.textContent = 'Edit Workspace Charter (rev ' + newRev + ' ✓)';
@@ -280,20 +300,19 @@
           },
           body: params.toString(),
         })
-          .then(function (resp) {
-            return resp.json().catch(function () { return {}; }).then(function (data) {
-              return { ok: resp.ok, status: resp.status, data: data || {} };
-            });
-          })
+          .then(parseActionResponse)
           .then(function (res) {
-            if (!res.ok) {
+            const data = res.data || {};
+            if (res.redirected || !res.ok || data.ok !== true) {
               btns.forEach(function (b, idx) {
                 b.disabled = false;
                 b.textContent = origLabels[idx];
               });
               if (errEl) {
                 errEl.hidden = false;
-                errEl.textContent = res.data.error || ('Request failed (HTTP ' + res.status + ').');
+                errEl.textContent = res.redirected
+                  ? 'Your session expired — please reload the page and sign in again.'
+                  : (data.error || res.plainErr || ('Request failed (HTTP ' + res.status + ').'));
               }
               return;
             }

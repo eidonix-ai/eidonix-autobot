@@ -570,7 +570,7 @@
     e.preventDefault();
     if (form.classList.contains('test-form')) {
       show('Testing…');
-      post(form.action, new URLSearchParams(new FormData(form)), true).then(function (resp) { return resp.text(); })
+      post(form.getAttribute('action') || '', new URLSearchParams(new FormData(form)), true).then(function (resp) { return resp.text(); })
         .then(function (html) { modal.innerHTML = html; show(''); })
         .catch(function () { show('Not tested: Autobot could not be reached.', true); });
       return;
@@ -578,7 +578,7 @@
     form.version.value = state.version;
     show('Saving…');
     // Sent as an ordinary form (not multipart), which is what the server reads.
-    post(form.action, new URLSearchParams(new FormData(form)), true).then(function (resp) {
+    post(form.getAttribute('action') || '', new URLSearchParams(new FormData(form)), true).then(function (resp) {
       if (resp.status === 200) {
         return resp.json().then(function (body) {
           state.version = body.version; state.summaries = body.summaries; state.names = body.names;

@@ -1,5 +1,5 @@
 {{template "layout" .}}
-{{define "head"}}<script src="/static/mergeready.js?v=2" defer></script>{{end}}
+{{define "head"}}<script src="/static/mergeready.js?v=3" defer></script>{{end}}
 {{define "content"}}
 {{with .WS}}
 <p class="crumbs"><a href="/">Workspaces</a> / <a href="{{.Path}}">{{.Name}}</a> / Merge ready</p>
@@ -194,6 +194,7 @@
                 <label class="dec-path dec-path-pick">
                   <div class="dec-path-head">
                     <input type="radio" name="path" value="{{.Index}}">
+                    <input type="hidden" name="path_label_{{.Index}}" value="{{.Label}}">
                     <span class="dec-path-title">{{.Label}}</span>
                   </div>
                   {{if .Pros}}
