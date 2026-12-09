@@ -72,7 +72,7 @@ const starterPostSummaryInstruction = `Turn the verified Full Review below into 
 
 CRITICAL RULES:
 1. Pass the verbatim Markdown body (starting directly with ` + "`### Recommendation:`" + `) as the ` + "`report`" + ` argument to ` + "`finish`" + `. NEVER write a meta-description — your exact ` + "`report`" + ` text is posted verbatim as the GitHub comment (no preface, no commentary, no fenced wrapper).
-2. Output ONLY the header, 1-2 sentence summary, counts line, and the 3 ` + "`<details>`" + ` blocks below (` + "`Walkthrough`" + `, ` + "`Merge Risk`" + `, ` + "`Pre-merge checks`" + `). STOP immediately after the third ` + "`</details>`" + `.
+2. Output ONLY the header, 1-2 sentence summary, counts line, and the 4 ` + "`<details>`" + ` blocks below (` + "`Overview`" + `, ` + "`Walkthrough`" + `, ` + "`Merge Risk`" + `, ` + "`Pre-merge checks`" + `). STOP immediately after the fourth ` + "`</details>`" + `.
 3. DO NOT copy, include, or wrap ` + "`## Blockers`" + `, ` + "`## Should Fix`" + `, ` + "`## Subtract / Simplify`" + `, ` + "`## Nits`" + `, or ` + "`Dropped on verification`" + ` in this comment — readers click the Full Review link for those details.
 4. Strip any internal ` + "`(not opened)`" + ` citation-check tags if present.
 
@@ -80,6 +80,13 @@ CRITICAL RULES:
 <1-2 short sentences summarizing the verified verdict.>
 
 - **Blockers:** <exact integer count from ## Blockers, 0 if None> · **Should fix:** <exact integer count from ## Should Fix, 0 if None> · **Subtract/Simplify:** <exact integer count from ## Subtract / Simplify, 0 if None> · **Nits:** <exact integer count from ## Nits, 0 if None>
+
+<details>
+<summary><strong>Overview</strong></summary>
+
+<copy the plain-English overview from ## Overview describing what the latest version of the patch does overall in its current final form (if ## Overview is absent, write 2-4 plain-English sentences restating what the final patch does overall against main without review-round history)>
+
+</details>
 
 <details>
 <summary><strong>Walkthrough</strong></summary>
@@ -105,7 +112,7 @@ CRITICAL RULES:
 Verified Full Review:
 {input.report}`
 
-const starterPostSummaryGoal = "The report argument passed to finish IS the verbatim compact GitHub review Markdown containing ONLY ### Recommendation, the counts line, and the 3 collapsible blocks (Walkthrough, Merge Risk, Pre-merge checks) — no Blockers/Should Fix/Subtract/Nits/Dropped sections and never a meta-description."
+const starterPostSummaryGoal = "The report argument passed to finish IS the verbatim compact GitHub review Markdown containing ONLY ### Recommendation, the counts line, and the 4 collapsible blocks (Overview, Walkthrough, Merge Risk, Pre-merge checks) — no Blockers/Should Fix/Subtract/Nits/Dropped sections and never a meta-description."
 
 func starterPRGraph(repo, summon string) Graph {
 	return Graph{
@@ -417,6 +424,9 @@ Head commit: {pr:head_sha}
 ### Recommendation: <Ready To Merge|Changes Requested|Close>
 <2-4 sentences summarizing the verified verdict and key reason(s).>
 
+## Overview
+<2-4 plain-English sentences (optionally followed by 2-3 high-level bullets) restating what the latest version of this patch does overall against ` + "`main`" + ` in its current final form — written so a maintainer understands the whole PR without reading commit history or earlier review rounds. Keep internal symbol names and file:line details in ` + "`## Walkthrough`" + `.>
+
 ## Merge Risk
 **Level:** <Low|Medium|High>
 - <2-3 concrete bullets>
@@ -496,6 +506,9 @@ Head commit: {pr:head_sha}
 ### Required Output Structure (deliver directly in ` + "`finish`" + `)
 ### Recommendation: <Ready To Merge|Changes Requested|Close>
 <2-4 sentences summarizing what was fixed since the prior round and the verified verdict.>
+
+## Overview
+<2-4 plain-English sentences (optionally followed by 2-3 high-level bullets) restating what the ENTIRE latest version of this patch does overall against ` + "`main`" + ` in its current final form — do NOT recount review-round history; write so a maintainer can understand the whole PR fresh without reading earlier rounds. Keep internal symbol names and file:line details in ` + "`## Walkthrough`" + `.>
 
 ## Merge Risk
 **Level:** <Low|Medium|High>

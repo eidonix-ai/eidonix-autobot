@@ -2457,4 +2457,40 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 	if strings.Contains(jsBody, "form.action") {
 		t.Fatalf("mergeready.js must use form.getAttribute('action') / setAttribute, never form.action (clobbered by <button name=\"action\">)")
 	}
+
+	// 8. Verify plain-English Overview extraction & collapsed Overview drawer on /merge-ready.
+	fromReport := extractOverviewMD("", "### Recommendation: Ready To Merge\n\n## Overview\nAdds packed weight export so large models use less host memory.\n\n## Walkthrough\n- file.rs")
+	if !strings.Contains(fromReport, "Adds packed weight export") {
+		t.Fatalf("extractOverviewMD from report failed: %q", fromReport)
+	}
+	fromSummary := extractOverviewMD("<details>\n<summary><strong>Overview</strong></summary>\n\nLets multiple short prompts share one graph replay.\n\n</details>", "")
+	if !strings.Contains(fromSummary, "Lets multiple short prompts share one graph replay.") {
+		t.Fatalf("extractOverviewMD from summary <details> failed: %q", fromSummary)
+	}
+	c900, run900, _ := seedPRReview(t, e, ws, 900, struct {
+		title, author, association, headSHA, reviewedSHA string
+		draft                                            bool
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
+		finalModel, lensModel, superModel                string
+	}{
+		title: "feat: packed multi-request prefill", author: "alice", association: "CONTRIBUTOR",
+		headSHA: "9009009009009009009009009009009009009009", reviewedSHA: "9009009009009009009009009009009009009009",
+		summary: "### Recommendation: Ready To Merge\n\n<details>\n<summary><strong>Overview</strong></summary>\n\nLets multiple short prompts share one graph replay for lower latency.\n\n</details>",
+		risk:    "low",
+	})
+	_ = e.st.UpsertPRQueueReview(ws.ID, 900, store.PRQueueReviewUpdate{
+		CaseUUID:      c900.UUID,
+		ReviewedSHA:   "9009009009009009009009009009009009009009",
+		RunID:         run900,
+		ReviewedAt:    time.Now().UTC(),
+		ReviewSummary: "### Recommendation: Ready To Merge\n\n<details>\n<summary><strong>Overview</strong></summary>\n\nLets multiple short prompts share one graph replay for lower latency.\n\n</details>",
+		ReviewReport:  "### Recommendation: Ready To Merge\n\n## Overview\nLets multiple short prompts share one graph replay for lower latency.\n\n## Blockers\nNone.",
+		HasMergeRisk:  true,
+		MergeRisk:     "low",
+	})
+	code, readyHTML := c.get("/w/o/r/merge-ready?show=all")
+	if code != http.StatusOK || !strings.Contains(readyHTML, "<summary>Overview</summary>") || !strings.Contains(readyHTML, "Lets multiple short prompts share one graph replay for lower latency.") {
+		t.Fatalf("expected collapsed Overview drawer on /merge-ready scorecard; code=%d", code)
+	}
 }

@@ -525,8 +525,14 @@
               <a href="{{.CaseURL}}" target="_blank" rel="noopener noreferrer">Case File ↗</a>
               {{if .RunURL}}<a href="{{.RunURL}}" target="_blank" rel="noopener noreferrer">Run #{{.LatestRunID}} ↗</a>{{end}}
             </div>
-            {{if or .FullSummaryHTML .HasValueProp .FollowUps}}
+            {{if or .OverviewHTML .FullSummaryHTML .HasValueProp .FollowUps}}
             <div class="sc-drawer-stack">
+              {{if .OverviewHTML}}
+              <details class="sc-drawer-row">
+                <summary>Overview</summary>
+                <div class="sc-drawer-body markdown">{{.OverviewHTML}}</div>
+              </details>
+              {{end}}
               {{if .FullSummaryHTML}}
               <details class="sc-drawer-row">
                 <summary>Full Review Summary</summary>

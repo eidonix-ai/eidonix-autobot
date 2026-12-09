@@ -693,6 +693,7 @@ type mergeCard struct {
 	Bullets             []string
 	BackgroundHTML      template.HTML
 	RecommendationHTML  template.HTML
+	OverviewHTML        template.HTML
 	FullSummary         string
 	FullSummaryHTML     template.HTML
 	ValuePropHTML       template.HTML
@@ -1002,6 +1003,26 @@ func parseExploreBackground(explore string) (authorNote, motivationMD string) {
 		}
 	}
 	return authorNote, strings.Join(motLines, "\n")
+}
+
+var overviewDetailsRE = regexp.MustCompile(`(?is)<details>\s*<summary>\s*(?:<strong>)?\s*Overview\s*(?:</strong>)?\s*</summary>\s*(.*?)\s*</details>`)
+
+// extractOverviewMD returns the plain-English Overview of what the latest version of the patch
+// does overall, checking `## Overview` in the full review report first and falling back to a
+// collapsed `<details><summary><strong>Overview</strong></summary>` block in the compact summary.
+func extractOverviewMD(summary, report string) string {
+	if md := strings.TrimSpace(extractSectionMD(report, "Overview", "Patch Overview", "Plain-English Overview")); md != "" {
+		return md
+	}
+	if m := overviewDetailsRE.FindStringSubmatch(summary); len(m) == 2 {
+		if md := strings.TrimSpace(m[1]); md != "" {
+			return md
+		}
+	}
+	if md := strings.TrimSpace(extractSectionMD(summary, "Overview", "Patch Overview", "Plain-English Overview")); md != "" {
+		return md
+	}
+	return ""
 }
 
 // extractRecommendationMD returns the clean opening verdict rationale paragraphs from the review
@@ -1743,6 +1764,7 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 	shouldFixMD := extractSectionMD(it.ReviewReport, "Should Fix", "Should-Fix")
 	simplifyMD := extractSectionMD(it.ReviewReport, "Subtract / Simplify", "Subtract/Simplify", "Simplification")
 	nitsMD := extractSectionMD(it.ReviewReport, "Nits", "Minor / Nits")
+	overviewMD := extractOverviewMD(it.ReviewSummary, it.ReviewReport)
 
 	findings := parseFindings(it.ReviewSummary, it.ReviewReport)
 	var blockersCnt, shouldFixCnt, simplifyCnt, nitsCnt int
@@ -1953,6 +1975,7 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		Bullets:             extractMergeBullets(it.ReviewSummary, it.ReviewReport, it.ValueProp),
 		BackgroundHTML:      s.renderMarkdownSafe(motivationMD),
 		RecommendationHTML:  s.renderMarkdownSafe(recMD),
+		OverviewHTML:        s.renderMarkdownSafe(overviewMD),
 		FullSummary:         strings.TrimSpace(it.ReviewSummary),
 		FullSummaryHTML:     s.renderMarkdownSafe(it.ReviewSummary),
 		ValuePropHTML:       s.renderMarkdownSafe(it.ValueProp),
