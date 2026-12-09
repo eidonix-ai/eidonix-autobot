@@ -2114,7 +2114,9 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 			}
 		}
 		var reply string
-		if strings.Contains(userMsg, "PR #252:") {
+		if strings.Contains(userMsg, "Final Merge-Ready Review Report:") {
+			reply = "Fuses expert-parallel rank filtering directly into the top-k routing kernel so narrow graphs avoid an extra mask pass.\n\n- **Single fused pass:** Removes the standalone post-routing mask launch.\n- **Runtime rank input:** Reads the rank ordinal from a device tensor instead of recompiling per rank."
+		} else if strings.Contains(userMsg, "PR #252:") {
 			reply = `{"needed": false}`
 		} else {
 			capturedPrompt.Store(userMsg)
@@ -2458,39 +2460,78 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 		t.Fatalf("mergeready.js must use form.getAttribute('action') / setAttribute, never form.action (clobbered by <button name=\"action\">)")
 	}
 
-	// 8. Verify plain-English Overview extraction & collapsed Overview drawer on /merge-ready.
-	fromReport := extractOverviewMD("", "### Recommendation: Ready To Merge\n\n## Overview\nAdds packed weight export so large models use less host memory.\n\n## Walkthrough\n- file.rs")
-	if !strings.Contains(fromReport, "Adds packed weight export") {
-		t.Fatalf("extractOverviewMD from report failed: %q", fromReport)
-	}
-	fromSummary := extractOverviewMD("<details>\n<summary><strong>Overview</strong></summary>\n\nLets multiple short prompts share one graph replay.\n\n</details>", "")
-	if !strings.Contains(fromSummary, "Lets multiple short prompts share one graph replay.") {
-		t.Fatalf("extractOverviewMD from summary <details> failed: %q", fromSummary)
-	}
-	c900, run900, _ := seedPRReview(t, e, ws, 900, struct {
+	// 8. Verify Merge-Ready-only plain-English Overview distillation (backfills Ready PRs on demand,
+	// skips Changes Requested PRs, and invalidates cleanly on newer head_sha).
+	c901, run901, _ := seedPRReview(t, e, ws, 901, struct {
 		title, author, association, headSHA, reviewedSHA string
 		draft                                            bool
 		labels                                           []string
 		explore, summary, risk, riskConf, valueProp      string
 		finalModel, lensModel, superModel                string
 	}{
-		title: "feat: packed multi-request prefill", author: "alice", association: "CONTRIBUTOR",
-		headSHA: "9009009009009009009009009009009009009009", reviewedSHA: "9009009009009009009009009009009009009009",
-		summary: "### Recommendation: Ready To Merge\n\n<details>\n<summary><strong>Overview</strong></summary>\n\nLets multiple short prompts share one graph replay for lower latency.\n\n</details>",
+		title: "feat: fuse EP rank filtering into route_topk", author: "alice", association: "CONTRIBUTOR",
+		headSHA: "9019019019019019019019019019019019019001", reviewedSHA: "9019019019019019019019019019019019019001",
+		summary: "### Recommendation: Ready To Merge\n\nClean and verified.",
 		risk:    "low",
 	})
-	_ = e.st.UpsertPRQueueReview(ws.ID, 900, store.PRQueueReviewUpdate{
-		CaseUUID:      c900.UUID,
-		ReviewedSHA:   "9009009009009009009009009009009009009009",
-		RunID:         run900,
+	_ = e.st.SaveFiles(ws.ID, 901, []store.ItemFile{{Path: "flashinfer/b12x/route_topk.py", Additions: 45, Deletions: 12}})
+	_ = e.st.UpsertPRQueueReview(ws.ID, 901, store.PRQueueReviewUpdate{
+		CaseUUID:      c901.UUID,
+		ReviewedSHA:   "9019019019019019019019019019019019019001",
+		RunID:         run901,
 		ReviewedAt:    time.Now().UTC(),
-		ReviewSummary: "### Recommendation: Ready To Merge\n\n<details>\n<summary><strong>Overview</strong></summary>\n\nLets multiple short prompts share one graph replay for lower latency.\n\n</details>",
-		ReviewReport:  "### Recommendation: Ready To Merge\n\n## Overview\nLets multiple short prompts share one graph replay for lower latency.\n\n## Blockers\nNone.",
+		ReviewSummary: "### Recommendation: Ready To Merge\n\nClean and verified.",
+		ReviewReport:  "### Recommendation: Ready To Merge\n\n## Walkthrough\n- Fused EP rank filter into route_topk.\n\n## Blockers\nNone.",
 		HasMergeRisk:  true,
 		MergeRisk:     "low",
 	})
+	c902, run902, _ := seedPRReview(t, e, ws, 902, struct {
+		title, author, association, headSHA, reviewedSHA string
+		draft                                            bool
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
+		finalModel, lensModel, superModel                string
+	}{
+		title: "wip: noisy draft still needing fixes", author: "bob", association: "CONTRIBUTOR",
+		headSHA: "9029029029029029029029029029029029029002", reviewedSHA: "9029029029029029029029029029029029029002",
+		summary: "### Recommendation: Changes Requested\n\nNeeds fixes.",
+		risk:    "medium",
+	})
+	_ = e.st.UpsertPRQueueReview(ws.ID, 902, store.PRQueueReviewUpdate{
+		CaseUUID:      c902.UUID,
+		ReviewedSHA:   "9029029029029029029029029029029029029002",
+		RunID:         run902,
+		ReviewedAt:    time.Now().UTC(),
+		ReviewSummary: "### Recommendation: Changes Requested\n\nNeeds fixes.",
+		ReviewReport:  "### Recommendation: Changes Requested\n\n## Overview\nShould NOT show while Changes Requested.\n\n## Blockers\n1. Broken.",
+		HasMergeRisk:  true,
+		MergeRisk:     "medium",
+	})
+
+	// Visiting /merge-ready?show=all kicks off async overview distillation ONLY for Ready PR #901.
+	_, _ = c.get("/w/o/r/merge-ready?show=all")
+	waitFor(t, "ready PR #901 patch overview cached", func() bool {
+		vals, _ := e.st.CaseValues(c901.UUID)
+		_, ok := parseCachedPatchOverview(vals["merge_ready:patch_overview"], "9019019019019019019019019019019019019001")
+		return ok
+	})
+	// Changes Requested PR #902 must NOT have an overview cached or rendered!
+	vals902, _ := e.st.CaseValues(c902.UUID)
+	if vals902["merge_ready:patch_overview"] != "" {
+		t.Fatalf("Changes Requested PR #902 must not trigger Merge-Ready overview distillation")
+	}
+	_, changesHTML := c.get("/w/o/r/merge-ready?show=changes")
+	if strings.Contains(changesHTML, "<summary>Overview</summary>") {
+		t.Fatalf("Changes Requested tab must NOT show Merge-Ready Overview drawer")
+	}
+	// Ready PR #901 renders the distilled plain-English collapsed Overview drawer cleanly!
 	code, readyHTML := c.get("/w/o/r/merge-ready?show=all")
-	if code != http.StatusOK || !strings.Contains(readyHTML, "<summary>Overview</summary>") || !strings.Contains(readyHTML, "Lets multiple short prompts share one graph replay for lower latency.") {
-		t.Fatalf("expected collapsed Overview drawer on /merge-ready scorecard; code=%d", code)
+	if code != http.StatusOK || !strings.Contains(readyHTML, "<summary>Overview</summary>") || !strings.Contains(readyHTML, "Fuses expert-parallel rank filtering directly into the top-k routing kernel") {
+		t.Fatalf("expected collapsed Overview drawer on Ready PR #901; code=%d", code)
+	}
+	// Stale commit SHA invalidates the cached overview automatically.
+	vals901, _ := e.st.CaseValues(c901.UUID)
+	if _, ok := parseCachedPatchOverview(vals901["merge_ready:patch_overview"], "ffffffffffffffffffffffffffffffffffffffff"); ok {
+		t.Fatalf("expected cached patch overview to invalidate on newer head_sha")
 	}
 }

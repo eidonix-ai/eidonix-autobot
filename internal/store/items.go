@@ -429,6 +429,33 @@ func (s *Store) ItemSummaries(ws int64, numbers []int) (map[int]ItemSummary, err
 	return out, rows.Err()
 }
 
+// ItemFilePaths returns up to limit changed file paths (with +/- stats) for a pull request from
+// the local item_files table, used to ground Merge-Ready patch overviews in the final diff scope.
+func (s *Store) ItemFilePaths(ws int64, number, limit int) ([]string, error) {
+	if ws <= 0 || number <= 0 {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 80 {
+		limit = 40
+	}
+	rows, err := s.ro().Query(`SELECT path, additions, deletions FROM item_files
+		WHERE workspace_id = ? AND number = ? ORDER BY (additions + deletions) DESC, path ASC LIMIT ?`, ws, number, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var p string
+		var add, del int
+		if err := rows.Scan(&p, &add, &del); err != nil {
+			return nil, err
+		}
+		out = append(out, fmt.Sprintf("%s (+%d/-%d)", p, add, del))
+	}
+	return out, rows.Err()
+}
+
 // NextUnreadPull is the lowest-numbered pull request whose details have never been read.
 func (s *Store) NextUnreadPull(ws int64) (int, bool, error) {
 	var n int

@@ -67,7 +67,8 @@ type Server struct {
 	mergeGates     prGateCache          // 2-minute TTL cache of live GitHub CI & merge-conflict status per PR
 	mergeDiscordMu sync.Mutex           // serializes ordered Discord #text channel slot updates & removals
 	followUpMu        sync.Mutex           // serializes merge_ready:followups read-modify-write updates
-	ownerBriefRunning sync.Map             // dedups background owner-decision brief distillation ("ws:num:sha")
+	ownerBriefRunning    sync.Map             // dedups background owner-decision brief distillation ("ws:num:sha")
+	patchOverviewRunning sync.Map             // dedups background merge-ready plain-English overview distillation ("ws:num:sha")
 	herdMu            sync.Mutex           // guards lastHerdAt and lastPurgeAt
 	lastHerdAt      map[int64]time.Time  // per-workspace throttle for 2d/7d conflict herding
 	lastPurgeAt     map[string]time.Time // per-channel throttle for 24h non-bot chat purge

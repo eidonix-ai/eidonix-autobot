@@ -1764,7 +1764,16 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 	shouldFixMD := extractSectionMD(it.ReviewReport, "Should Fix", "Should-Fix")
 	simplifyMD := extractSectionMD(it.ReviewReport, "Subtract / Simplify", "Subtract/Simplify", "Simplification")
 	nitsMD := extractSectionMD(it.ReviewReport, "Nits", "Minor / Nits")
-	overviewMD := extractOverviewMD(it.ReviewSummary, it.ReviewReport)
+	overviewMD := ""
+	if verdict == "ready" && !prIsStale(it.HeadSHA, it.ReviewedSHA) {
+		if co, ok := parseCachedPatchOverview(it.PatchOverviewRaw, it.HeadSHA); ok {
+			overviewMD = co.Markdown
+		} else if existing := extractOverviewMD(it.ReviewSummary, it.ReviewReport); existing != "" {
+			overviewMD = existing
+		} else if strings.TrimSpace(it.ReviewReport) != "" {
+			s.distillPatchOverviewAsync(ws, it)
+		}
+	}
 
 	findings := parseFindings(it.ReviewSummary, it.ReviewReport)
 	var blockersCnt, shouldFixCnt, simplifyCnt, nitsCnt int

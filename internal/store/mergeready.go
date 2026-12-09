@@ -62,6 +62,7 @@ type MergeReadyItem struct {
 	FollowUpsRaw          string // JSON array in case_values['merge_ready:followups']
 	OwnerDecisionSHA      string // head_sha on which a maintainer recorded an explicit owner decision
 	OwnerBriefRaw         string // JSON cache in case_values['merge_ready:owner_brief']
+	PatchOverviewRaw      string // JSON cache in case_values['merge_ready:patch_overview'] (Ready-to-Merge plain-English overview)
 	NeedsOwnerDecision    bool   // true when the latest review report flags missing owner/maintainer sign-off
 }
 
@@ -499,7 +500,7 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 			'merge_risk','merge_risk.confidence',
 			're_review.model','final_review.model',
 			'test_engineer.report','test_engineer.summary','test_engineer',
-			'rebase_requested_sha','merge_ready:followups','merge_ready:owner_decision_sha','merge_ready:owner_brief'
+			'rebase_requested_sha','merge_ready:followups','merge_ready:owner_decision_sha','merge_ready:owner_brief','merge_ready:patch_overview'
 		)`, it.CaseUUID)
 	if err == nil {
 		for cvrows.Next() {
@@ -523,6 +524,7 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 	it.FollowUpsRaw = strings.TrimSpace(vals["merge_ready:followups"])
 	it.OwnerDecisionSHA = strings.TrimSpace(vals["merge_ready:owner_decision_sha"])
 	it.OwnerBriefRaw = strings.TrimSpace(vals["merge_ready:owner_brief"])
+	it.PatchOverviewRaw = strings.TrimSpace(vals["merge_ready:patch_overview"])
 
 	// 3. Matching completed non-session test_runs row on head_sha (excludes session=1 agent sandboxes
 	// and in-flight retries so a queued retest never hides a prior failure) plus any active Testing
