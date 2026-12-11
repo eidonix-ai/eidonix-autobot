@@ -2166,7 +2166,7 @@ func (s *Server) frontierModelOptions(allIDs []int64) []frontierModelOpt {
 		}
 		opt.Total++
 		st := formatReviewerStatus(tok, 0, nowT)
-		if st.Tone == "ok" || st.Tone == "busy" {
+		if st.Online {
 			opt.Online++
 		}
 	}

@@ -301,8 +301,9 @@ type ReviewerStatusView struct {
 	Model        string
 	Client       string // observed MCP clientInfo (e.g. antigravity-cli/1.5.25)
 	Scope        string // workspace name or "all repos"
-	State        string // Ready, Reviewing, Exhausted, Cooldown, Offline, Not connected
+	State        string // Ready, Low quota, Reviewing, Exhausted, Cooldown, Offline, Not connected
 	Tone         string // ok, busy, warn, err, muted
+	Online       bool   // true when actively reviewing or online & eligible to claim jobs (incl. Low quota)
 	ActiveClaims int
 	QuotaText    string // e.g. "99% (5h) · 100% (wk)" or "50% available"
 	ResetText    string // e.g. "resets Dec 12, 10:10 AM ET"
@@ -357,12 +358,19 @@ func formatReviewerStatus(t store.APIToken, activeClaims int, now time.Time) Rev
 		v.ResetText = "resets " + resetAt.In(eastern).Format("Jan 2, 3:04 PM ET")
 	}
 
+	lastSeen := t.WorkerUpdatedAt
+	if t.LastUsedAt.After(lastSeen) {
+		lastSeen = t.LastUsedAt
+	}
+	if !lastSeen.IsZero() {
+		v.LastSeen = lastSeen.In(eastern).Format("Jan 2, 3:04 PM ET")
+	}
+	fresh := !lastSeen.IsZero() && now.Sub(lastSeen) <= 15*time.Minute
+
 	if activeClaims > 0 {
 		v.State = fmt.Sprintf("Reviewing (%d)", activeClaims)
 		v.Tone = "busy"
-		if !t.WorkerUpdatedAt.IsZero() {
-			v.LastSeen = t.WorkerUpdatedAt.In(eastern).Format("Jan 2, 3:04 PM ET")
-		}
+		v.Online = true
 		// Still flag exhausted/cooldown if active cooldown is set while in-flight slots finish.
 		if !t.CooldownUntil.IsZero() && t.CooldownUntil.After(now) {
 			v.State = fmt.Sprintf("Draining (%d) · %s", activeClaims, strings.Title(t.WorkerState))
@@ -374,46 +382,51 @@ func formatReviewerStatus(t store.APIToken, activeClaims int, now time.Time) Rev
 	if t.WorkerUpdatedAt.IsZero() {
 		if t.LastUsedAt.IsZero() {
 			v.State, v.Tone = "Not connected", "muted"
+		} else if !fresh {
+			v.State, v.Tone = "Offline", "muted"
 		} else {
-			v.State, v.Tone = "Connected", "ok"
-			v.LastSeen = t.LastUsedAt.In(eastern).Format("Jan 2, 3:04 PM ET")
+			v.State, v.Tone, v.Online = "Connected", "ok", true
 		}
 		return v
 	}
 
-	v.LastSeen = t.WorkerUpdatedAt.In(eastern).Format("Jan 2, 3:04 PM ET")
-	stale := now.Sub(t.WorkerUpdatedAt) > 15*time.Minute
+	cooldownActive := !t.CooldownUntil.IsZero() && t.CooldownUntil.After(now)
+	resumedAfterStatus := t.LastUsedAt.After(t.WorkerUpdatedAt) && fresh
 
 	switch strings.ToLower(t.WorkerState) {
 	case "exhausted":
-		if !t.CooldownUntil.IsZero() && t.CooldownUntil.After(now) {
+		if cooldownActive {
 			v.State, v.Tone = "Exhausted", "err"
-		} else if stale {
-			v.State, v.Tone = "Offline", "muted"
+		} else if resumedAfterStatus {
+			v.State, v.Tone, v.Online = "Ready", "ok", true
+		} else if fresh {
+			v.State, v.Tone = "Exhausted", "err"
 		} else {
-			v.State, v.Tone = "Exhausted", "err"
+			v.State, v.Tone = "Offline", "muted"
 		}
 	case "cooldown":
-		if !t.CooldownUntil.IsZero() && t.CooldownUntil.After(now) {
+		if cooldownActive {
 			v.State, v.Tone = "Cooldown", "warn"
-		} else if stale {
-			v.State, v.Tone = "Offline", "muted"
+		} else if resumedAfterStatus {
+			v.State, v.Tone, v.Online = "Ready", "ok", true
+		} else if fresh {
+			v.State, v.Tone = "Cooldown", "warn"
 		} else {
-			v.State, v.Tone = "Cooldown", "warn"
+			v.State, v.Tone = "Offline", "muted"
 		}
 	case "ready", "busy":
-		if stale {
+		if !fresh {
 			v.State, v.Tone = "Offline", "muted"
 		} else if (t.QuotaShortPct >= 0 && t.QuotaShortPct <= 20) || (t.QuotaWeeklyPct >= 0 && t.QuotaWeeklyPct <= 20) {
-			v.State, v.Tone = "Low quota", "warn"
+			v.State, v.Tone, v.Online = "Low quota", "warn", true
 		} else {
-			v.State, v.Tone = "Ready", "ok"
+			v.State, v.Tone, v.Online = "Ready", "ok", true
 		}
 	default:
-		if stale {
+		if !fresh {
 			v.State, v.Tone = "Offline", "muted"
 		} else {
-			v.State, v.Tone = "Ready", "ok"
+			v.State, v.Tone, v.Online = "Ready", "ok", true
 		}
 	}
 	return v

@@ -827,6 +827,8 @@ type LeaderboardEntry struct {
 	Models       []string
 	ActiveClaims int
 	Online       bool
+	StatusLabel  string // Reviewing (N), Online, Low quota, Cooldown, Exhausted, Idle
+	StatusTone   string // busy, ok, warn, err, muted
 	LastReviewAt time.Time
 	Tier         string // Frontier Legend, Code Guardian, Bug Hunter, First Review, On Deck
 	TierTone     string // gold, ok, info, muted
@@ -889,15 +891,19 @@ func (s *Store) ContributorLeaderboard(workspaceIDs []int64, nowT time.Time) (*L
 		return nil, err
 	}
 	type agg struct {
-		discord  string
-		total    int
-		recent7d int
-		recent24 int
-		lastAt   int64
-		models   map[string]bool
-		claims   int
-		online   bool
-		unranked bool
+		discord   string
+		total     int
+		recent7d  int
+		recent24  int
+		lastAt    int64
+		models    map[string]bool
+		claims    int
+		online    bool
+		readyOK   bool
+		lowQuota  bool
+		cooldown  bool
+		exhausted bool
+		unranked  bool
 	}
 	byKey := map[string]*agg{}
 	for rows.Next() {
@@ -960,9 +966,43 @@ func (s *Store) ContributorLeaderboard(workspaceIDs []int64, nowT time.Time) (*L
 	lb.ActiveReviewersTotal = len(activeToks)
 	for _, t := range activeToks {
 		claims := claimCounts[t.ID]
-		fresh := (!t.WorkerUpdatedAt.IsZero() && nowT.Sub(t.WorkerUpdatedAt) <= 15*time.Minute) ||
-			(!t.LastUsedAt.IsZero() && nowT.Sub(t.LastUsedAt) <= 15*time.Minute)
-		online := claims > 0 || (fresh && t.WorkerState != "exhausted" && t.WorkerState != "cooldown")
+		lastSeen := t.WorkerUpdatedAt
+		if t.LastUsedAt.After(lastSeen) {
+			lastSeen = t.LastUsedAt
+		}
+		fresh := !lastSeen.IsZero() && nowT.Sub(lastSeen) <= 15*time.Minute
+		ws := strings.ToLower(strings.TrimSpace(t.WorkerState))
+		cooldownActive := !t.CooldownUntil.IsZero() && t.CooldownUntil.After(nowT)
+		resumedAfterStatus := !t.WorkerUpdatedAt.IsZero() && t.LastUsedAt.After(t.WorkerUpdatedAt) && fresh
+
+		var online, readyOK, lowQuota, isCooldown, isExhausted bool
+		switch {
+		case claims > 0:
+			online = true
+		case ws == "exhausted":
+			if cooldownActive {
+				isExhausted = true
+			} else if resumedAfterStatus {
+				online, readyOK = true, true
+			} else if fresh {
+				isExhausted = true
+			}
+		case ws == "cooldown":
+			if cooldownActive {
+				isCooldown = true
+			} else if resumedAfterStatus {
+				online, readyOK = true, true
+			} else if fresh {
+				isCooldown = true
+			}
+		case fresh:
+			online = true
+			if !t.WorkerUpdatedAt.IsZero() && ((t.QuotaShortPct >= 0 && t.QuotaShortPct <= 20) || (t.QuotaWeeklyPct >= 0 && t.QuotaWeeklyPct <= 20)) {
+				lowQuota = true
+			} else {
+				readyOK = true
+			}
+		}
 		if online {
 			lb.ActiveReviewersOnline++
 		}
@@ -983,6 +1023,18 @@ func (s *Store) ContributorLeaderboard(workspaceIDs []int64, nowT time.Time) (*L
 		if online {
 			a.online = true
 		}
+		if readyOK {
+			a.readyOK = true
+		}
+		if lowQuota {
+			a.lowQuota = true
+		}
+		if isCooldown {
+			a.cooldown = true
+		}
+		if isExhausted {
+			a.exhausted = true
+		}
 		if t.LeaderboardUnranked {
 			a.unranked = true
 		}
@@ -1001,6 +1053,19 @@ func (s *Store) ContributorLeaderboard(workspaceIDs []int64, nowT time.Time) (*L
 		if a.unranked {
 			tier, tone = "", ""
 		}
+		statusLabel, statusTone := "Idle", "muted"
+		switch {
+		case a.claims > 0:
+			statusLabel, statusTone = "Reviewing ("+strconv.Itoa(a.claims)+")", "busy"
+		case a.readyOK:
+			statusLabel, statusTone = "Online", "ok"
+		case a.lowQuota:
+			statusLabel, statusTone = "Low quota", "warn"
+		case a.cooldown:
+			statusLabel, statusTone = "Cooldown", "warn"
+		case a.exhausted:
+			statusLabel, statusTone = "Exhausted", "err"
+		}
 		ent := LeaderboardEntry{
 			Discord:      a.discord,
 			TotalReviews: a.total,
@@ -1009,6 +1074,8 @@ func (s *Store) ContributorLeaderboard(workspaceIDs []int64, nowT time.Time) (*L
 			Models:       models,
 			ActiveClaims: a.claims,
 			Online:       a.online,
+			StatusLabel:  statusLabel,
+			StatusTone:   statusTone,
 			Tier:         tier,
 			TierTone:     tone,
 			Unranked:     a.unranked,

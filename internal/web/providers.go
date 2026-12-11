@@ -215,6 +215,9 @@ type contributorSummaryView struct {
 	TokenCount      int
 	ActiveClaims    int
 	Online          bool
+	StatusLabel     string
+	StatusTone      string
+	StatusTitle     string
 	ReviewsTotal    int
 	Reviews7d       int
 	LastCompletedAt time.Time
@@ -569,15 +572,20 @@ func (s *Server) providersPage(w http.ResponseWriter, r *http.Request, status in
 	nowT := s.clockNow()
 	revTokenViews := make([]reviewerTokenAdminView, 0, len(activeRevToks))
 	type contribAgg struct {
-		discord  string
-		pub      bool
-		models   map[string]bool
-		toks     int
-		claims   int
-		online   bool
-		total    int
-		recent7d int
-		lastAt   time.Time
+		discord   string
+		pub       bool
+		models    map[string]bool
+		toks      int
+		claims    int
+		online    bool
+		readyOK   bool
+		lowQuota  bool
+		cooldown  bool
+		exhausted bool
+		note      string
+		total     int
+		recent7d  int
+		lastAt    time.Time
 	}
 	contribByKey := map[string]*contribAgg{}
 	totalCompletedReviews := 0
@@ -635,8 +643,30 @@ func (s *Server) providersPage(w http.ResponseWriter, r *http.Request, status in
 		if st.LastCompletedAt.After(ca.lastAt) {
 			ca.lastAt = st.LastCompletedAt
 		}
-		if sv.Tone == "ok" || sv.Tone == "busy" {
+		if sv.Online {
 			ca.online = true
+			if sv.State == "Low quota" {
+				ca.lowQuota = true
+			} else {
+				ca.readyOK = true
+			}
+		} else {
+			switch sv.State {
+			case "Cooldown":
+				ca.cooldown = true
+			case "Exhausted":
+				ca.exhausted = true
+			}
+		}
+		if ca.note == "" && (sv.Note != "" || sv.ResetText != "") {
+			parts := []string{}
+			if sv.Note != "" {
+				parts = append(parts, sv.Note)
+			}
+			if sv.ResetText != "" {
+				parts = append(parts, sv.ResetText)
+			}
+			ca.note = strings.Join(parts, " · ")
 		}
 		if t.ReviewerModel != "" {
 			ca.models[t.ReviewerModel] = true
@@ -658,6 +688,19 @@ func (s *Server) providersPage(w http.ResponseWriter, r *http.Request, status in
 			models = append(models, m)
 		}
 		sort.Strings(models)
+		statusLabel, statusTone := "Idle", "muted"
+		switch {
+		case ca.claims > 0:
+			statusLabel, statusTone = fmt.Sprintf("Reviewing (%d)", ca.claims), "busy"
+		case ca.readyOK:
+			statusLabel, statusTone = "Online", "ok"
+		case ca.lowQuota:
+			statusLabel, statusTone = "Low quota", "warn"
+		case ca.cooldown:
+			statusLabel, statusTone = "Cooldown", "warn"
+		case ca.exhausted:
+			statusLabel, statusTone = "Exhausted", "err"
+		}
 		contribSummaries = append(contribSummaries, contributorSummaryView{
 			Discord:         ca.discord,
 			CreditPublic:    ca.pub,
@@ -665,6 +708,9 @@ func (s *Server) providersPage(w http.ResponseWriter, r *http.Request, status in
 			TokenCount:      ca.toks,
 			ActiveClaims:    ca.claims,
 			Online:          ca.online,
+			StatusLabel:     statusLabel,
+			StatusTone:      statusTone,
+			StatusTitle:     ca.note,
 			ReviewsTotal:    ca.total,
 			Reviews7d:       ca.recent7d,
 			LastCompletedAt: ca.lastAt,

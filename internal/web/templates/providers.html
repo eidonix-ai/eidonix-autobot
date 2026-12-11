@@ -264,7 +264,7 @@
     <div class="panel contrib-admin-card">
       <div class="contrib-admin-head">
         <strong><code>@{{.Discord}}</code></strong>
-        {{if .ActiveClaims}}<span class="rev-pill busy">Reviewing ({{.ActiveClaims}})</span>{{else if .Online}}<span class="rev-pill ok">Online</span>{{else}}<span class="rev-pill muted">Idle</span>{{end}}
+        <span class="rev-pill {{.StatusTone}}"{{if .StatusTitle}} title="{{.StatusTitle}}"{{end}}>{{.StatusLabel}}</span>
       </div>
       <div class="contrib-admin-nums">
         <span><strong>{{.ReviewsTotal}}</strong> review{{if ne .ReviewsTotal 1}}s{{end}}</span>

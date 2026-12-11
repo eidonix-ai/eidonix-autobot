@@ -63,7 +63,7 @@
       </div>
       <div class="prov-chip-row">
         {{range .Models}}<span class="prov-chip"><code>{{.}}</code></span>{{end}}
-        {{if .ActiveClaims}}<span class="rev-pill busy">Reviewing ({{.ActiveClaims}})</span>{{else if .Online}}<span class="rev-pill ok">Online</span>{{end}}
+        {{if ne .StatusLabel "Idle"}}<span class="rev-pill {{.StatusTone}}">{{.StatusLabel}}</span>{{end}}
       </div>
     </article>
     {{end}}
@@ -90,7 +90,7 @@
       <td><strong>{{.TotalReviews}}</strong></td>
       <td>{{if .Recent7d}}+{{.Recent7d}}{{else}}<span class="muted">0</span>{{end}}</td>
       <td><div class="prov-chip-row">{{range .Models}}<span class="prov-chip"><code>{{.}}</code></span>{{end}}</div></td>
-      <td>{{if .ActiveClaims}}<span class="rev-pill busy">Reviewing ({{.ActiveClaims}})</span>{{else if .Online}}<span class="rev-pill ok">Online</span>{{else}}<span class="rev-pill muted">Idle</span>{{end}}</td>
+      <td><span class="rev-pill {{.StatusTone}}">{{.StatusLabel}}</span></td>
       <td>{{if not .LastReviewAt.IsZero}}<span class="muted">{{tsShort .LastReviewAt}}</span>{{else}}<span class="muted">—</span>{{end}}</td>
     </tr>
     {{end}}
@@ -122,7 +122,7 @@
     <div class="panel contrib-admin-card">
       <div class="contrib-admin-head">
         <strong><code>@{{.Discord}}</code></strong>
-        {{if .ActiveClaims}}<span class="rev-pill busy">Reviewing ({{.ActiveClaims}})</span>{{else if .Online}}<span class="rev-pill ok">Online</span>{{else}}<span class="rev-pill muted">Ready</span>{{end}}
+        <span class="rev-pill {{.StatusTone}}">{{if eq .StatusLabel "Idle"}}Ready{{else}}{{.StatusLabel}}{{end}}</span>
       </div>
       <div class="prov-chip-row">
         {{range .Models}}<span class="prov-chip"><code>{{.}}</code></span>{{end}}

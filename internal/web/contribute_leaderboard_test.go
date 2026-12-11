@@ -294,3 +294,103 @@ func TestContributeEqualWeightRunModesAndPrompts(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewerStatusAndLeaderboardAccuracy(t *testing.T) {
+	now := time.Date(2026, 12, 11, 17, 15, 0, 0, time.UTC)
+
+	// 1. Cooldown worker (e.g. easyx163 auto-paused at 5% weekly) -> Cooldown, NOT Online.
+	cd := formatReviewerStatus(store.APIToken{
+		ID: 7, ReviewerDiscord: "easyx163", CreditPublic: true,
+		WorkerState: "cooldown", WorkerUpdatedAt: now.Add(-3 * time.Minute),
+		LastUsedAt: now.Add(-3 * time.Minute), CooldownUntil: now.Add(24 * time.Hour),
+		QuotaShortPct: 100, QuotaWeeklyPct: 5, WorkerNote: "Auto-paused at <=5% quota",
+	}, 0, now)
+	if cd.State != "Cooldown" || cd.Tone != "warn" || cd.Online {
+		t.Fatalf("cooldown status mismatch: %+v", cd)
+	}
+
+	// 2. Active low-quota worker (e.g. _glitch14 at 14% weekly, ready) -> Low quota AND Online=true.
+	lq := formatReviewerStatus(store.APIToken{
+		ID: 15, ReviewerDiscord: "_glitch14", CreditPublic: true,
+		WorkerState: "ready", WorkerUpdatedAt: now.Add(-10 * time.Minute),
+		LastUsedAt: now.Add(-4 * time.Minute), QuotaShortPct: 86, QuotaWeeklyPct: 14,
+	}, 0, now)
+	if lq.State != "Low quota" || lq.Tone != "warn" || !lq.Online {
+		t.Fatalf("low-quota ready worker must stay Online=true: %+v", lq)
+	}
+
+	// 3. Actively polling worker whose LastUsedAt is 13s ago even if WorkerUpdatedAt was yesterday -> Ready & Online=true.
+	poll := formatReviewerStatus(store.APIToken{
+		ID: 17, ReviewerDiscord: "lightningdiscgolf", CreditPublic: true,
+		WorkerState: "ready", WorkerUpdatedAt: now.Add(-25 * time.Hour),
+		LastUsedAt: now.Add(-13 * time.Second), QuotaShortPct: 45, QuotaWeeklyPct: 33,
+	}, 0, now)
+	if poll.State != "Ready" || poll.Tone != "ok" || !poll.Online {
+		t.Fatalf("actively polling worker must be Ready & Online=true: %+v", poll)
+	}
+
+	// 4. Stale token with zero WorkerUpdatedAt and 4-day-old LastUsedAt (e.g. jon) -> Offline & Online=false.
+	stale := formatReviewerStatus(store.APIToken{
+		ID: 10, ReviewerDiscord: "jon", CreditPublic: true,
+		LastUsedAt: now.Add(-96 * time.Hour), QuotaShortPct: -1, QuotaWeeklyPct: -1,
+	}, 0, now)
+	if stale.State != "Offline" || stale.Tone != "muted" || stale.Online {
+		t.Fatalf("4-day-stale token without worker_status must be Offline & Online=false: %+v", stale)
+	}
+
+	// 5. End-to-end check on /providers AND /contribute/leaderboard rendering Cooldown, Low quota, Online, and Idle accurately.
+	e := newEnv(t)
+	admin := e.user("admin", true)
+	ws, err := e.st.CreateWorkspace("o/r", admin, "bot", "gh-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, err := e.st.CreateContributeInvite(admin, "LIL", []int64{ws.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokCD, _, _ := e.st.CreateReviewerAPIToken(admin, "", ws.ID, "easyx163", "gemini-4-neon", 30)
+	tokLQ, _, _ := e.st.CreateReviewerAPIToken(admin, "", ws.ID, "_glitch14", "gemini-4-neon", 30)
+	tokStale, _, _ := e.st.CreateReviewerAPIToken(admin, "", ws.ID, "jon", "gpt-6.2-astra", 30)
+	// Seed 1 completed review for each first (before tokCD enters cooldown!) so all 3 appear in Standings too.
+	for i, tok := range []*store.APIToken{tokCD, tokLQ, tokStale} {
+		runID, _ := e.st.StartWorkflowRun(store.WorkflowRun{WorkspaceID: ws.ID, Kind: "pr", EventNode: "ev", Item: 100 + i, Graph: `{}`}, []string{"ext1"}, admin)
+		j, _ := e.st.OpenReviewJob(store.ReviewJob{WorkspaceID: ws.ID, RunID: runID, NodeID: "ext1", ItemKind: "pr", ItemNumber: 100 + i, Title: "PR", Instruction: "I", ExpiresAt: time.Now().Add(time.Hour)})
+		cl, cerr := e.st.ClaimReviewJob(ws.ID, j.ID, tok, 20)
+		if cerr != nil {
+			t.Fatalf("ClaimReviewJob(%s): %v", tok.ReviewerDiscord, cerr)
+		}
+		_, _ = e.st.SubmitReviewJob(j.ID, cl.ClaimID, tok, "OK", "Report", tok.ReviewerModel)
+	}
+	p100, p5, p86, p14 := 100, 5, 86, 14
+	cdUntil := time.Now().Add(12 * time.Hour)
+	_, _ = e.st.UpdateReviewerStatus(tokCD.ID, store.ReviewerStatusUpdate{
+		State: "cooldown", ShortPct: &p100, WeeklyPct: &p5,
+		CooldownUntil: &cdUntil, Note: "Auto-paused at <=5% quota",
+	})
+	_, _ = e.st.UpdateReviewerStatus(tokLQ.ID, store.ReviewerStatusUpdate{
+		State: "ready", ShortPct: &p86, WeeklyPct: &p14,
+	})
+
+	cAdmin := e.signIn("admin")
+	code, provHTML := cAdmin.get("/providers")
+	if code != http.StatusOK {
+		t.Fatalf("GET /providers: %d", code)
+	}
+	for _, want := range []string{"@easyx163", ">Cooldown<", "@_glitch14", ">Low quota<"} {
+		if !strings.Contains(provHTML, want) {
+			t.Fatalf("/providers missing %q", want)
+		}
+	}
+
+	anon := e.browser()
+	code, lbHTML := anon.get("/contribute/leaderboard?invite=" + inv.Slug)
+	if code != http.StatusOK {
+		t.Fatalf("GET /contribute/leaderboard: %d", code)
+	}
+	for _, want := range []string{"@easyx163", ">Cooldown<", "@_glitch14", ">Low quota<"} {
+		if !strings.Contains(lbHTML, want) {
+			t.Fatalf("/contribute/leaderboard missing %q", want)
+		}
+	}
+}
