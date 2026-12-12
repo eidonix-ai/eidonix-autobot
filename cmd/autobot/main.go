@@ -49,6 +49,7 @@ const usage = `Usage:
   autobot pool-model [-db FILE] MODEL              switch pinned provider refs for MODEL to pooled (provider=0) on live canvases
   autobot wire-owner-decision [-db FILE]           add & link an Owner Decision trigger block onto live PR canvases missing one
   autobot revert-overview-section [-db FILE]       remove Overview block from GitHub PR review/summary prompts on live canvases
+  autobot sync-testing-workflows [-db FILE]        sync direct Test Engineer Testing canvases and critical-only Test Recommendation gates on live repos
 
 The first visitor to the web interface creates the first admin account. useradd and passwd
 are for recovery; they read the password from the terminal, or from the first line of stdin.
@@ -86,6 +87,8 @@ func main() {
 		err = wireOwnerDecisionCmd(os.Args[2:])
 	case "revert-overview-section":
 		err = revertOverviewSectionCmd(os.Args[2:])
+	case "sync-testing-workflows":
+		err = syncTestingWorkflowsCmd(os.Args[2:])
 	case "help", "-h", "-help", "--help":
 		fmt.Print(usage)
 	default:
@@ -860,6 +863,260 @@ func revertOverviewSectionCmd(args []string) error {
 			return fmt.Errorf("%s/pr: save failed: %w", ws.Name, err)
 		}
 		fmt.Printf("reverted Overview section on %s (%d nodes): v%d -> v%d\n", ws.Name, changedNodes, wf.Version, newVer)
+	}
+	return nil
+}
+
+// syncTestingWorkflowsCmd deploys the streamlined direct Test Engineer Testing canvas (any_machine: true)
+// and tightens/wires the critical-only Decision to Test -> Test Recommendation -> Publish Test Recommendation
+// chain (merge-ready drawer only, zero GitHub comment noise) on every workspace with a live PR canvas.
+func syncTestingWorkflowsCmd(args []string) error {
+	fs := flag.NewFlagSet("sync-testing-workflows", flag.ContinueOnError)
+	dbPath := fs.String("db", "autobot.db", "SQLite database file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	st, err := store.Open(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	admin, err := firstAdmin(st)
+	if err != nil {
+		return err
+	}
+	wss, err := st.Workspaces(admin)
+	if err != nil {
+		return err
+	}
+
+	const decQuestion = "Does this Ready-to-Merge PR carry a CRITICAL, unverified runtime/hardware breakage risk that is genuinely likely to break in production and cannot be ruled out by existing PR/CI tests?"
+	const decContext = `STRICT DEFAULT: Answer 'no' for ~85-90% of PRs. Recommend hardware testing ONLY for CRITICAL items that are genuinely likely to break in production.
+
+ALWAYS answer 'no' when ANY of the following holds:
+- The PR verdict is Changes Requested or Close (fix code blockers first — never recommend hardware tests before code review passes).
+- The diff is docs, comments, tests, CI/build scripts, tooling, formatting, logging, or small isolated refactors.
+- The author or CI ALREADY ran tests covering the modified runtime path.
+- The only concern is a speculative micro-edge-case (e.g. contrived subnormal floats like 1e-45, unreachable inputs, or theoretical issues unlikely in real workloads).
+- The PR is low-risk or easily verified by code inspection alone.
+
+Answer 'yes' ONLY when ALL of the following hold:
+1. The PR verdict is Ready to Merge.
+2. It modifies critical execution paths likely to fail on real hardware (CUDA/GPU kernels, numerical correctness/quantization, memory/VMM/KV-cache lifetime, captured CUDA graph replay, ABI/core-format backward compatibility, multi-rank/RoCE synchronization, deadlocks/hangs, or hot-path regressions).
+3. A concrete, high-impact breakage scenario remains UNVERIFIED by PR/CI tests and can be falsified by targeted testing on hardware.
+
+Available Hardware:
+{machines}
+
+Discovery Summary:
+{explore.summary}
+
+Verified Final Review:
+{input.report}
+
+PR Description:
+{pr:body}`
+
+	const recInstruction = `Write a concise, executive-scannable **Critical Test Recommendation** report for PR #{pr:number} ({pr:title}) grounded strictly in unverified critical breakage risks.
+
+Rules:
+- Recommend ONLY critical items genuinely likely to break in production that are NOT already proven in PR comments, PR description, or CI.
+- Omit speculative micro-edge-cases and routine checks.
+- Keep the report crisp (~120-200 words) using ONLY these sections:
+
+**Summary:** <1 crisp sentence naming the critical breakage risk and the exact targeted test to run>
+
+**What to cover (critical breakage risks)**
+- 1-2 concrete, high-impact breakage hypotheses (what is likely to fail in production and the minimal test that confirms or rules it out)
+
+**Estimated time**
+- Realistic wall-clock estimate (e.g. ~5-10 min)
+
+**Hardware required**
+- Exact suitable machine(s) from Available Hardware below (or target GPU class if none is attached yet)
+
+**Expected benefit**
+- 1 sentence on the specific production failure prevented beyond existing PR/CI checks.
+
+Available Hardware:
+{machines}
+
+Verified Final Review:
+{input.report}
+
+PR Description:
+{pr:body}
+
+Case File:
+{case}`
+	const recGoal = "A crisp critical-only test recommendation report starting with **Summary:** followed by what to cover, estimated time, hardware required, and expected benefit."
+
+	mustMarshal := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			panic(err)
+		}
+		return b
+	}
+
+	for _, ws := range wss {
+		prWF, err := st.Workflow(ws.ID, workflow.PR)
+		if err != nil || !prWF.Live || prWF.Graph == "" {
+			continue
+		}
+		var prG workflow.Graph
+		if err := json.Unmarshal([]byte(prWF.Graph), &prG); err != nil {
+			return fmt.Errorf("%s/pr: unmarshal: %w", ws.Name, err)
+		}
+
+		// 1. Deploy streamlined direct Test Engineer Testing canvas (archiving any existing Testing canvas first).
+		if existingTest, terr := st.Workflow(ws.ID, workflow.Testing); terr == nil && existingTest.Graph != "" {
+			_, _ = st.SaveWorkflowSnapshot(ws.ID, workflow.Testing, fmt.Sprintf("archive: testing v%d (pre-direct-test-engineer)", existingTest.Version), "Archived prior Testing workflow before switching to direct Test Engineer (any_machine) flow.", existingTest.Graph, existingTest.Version, admin)
+		}
+		var testG workflow.Graph
+		if err := json.Unmarshal([]byte(workflow.StarterGraph(workflow.Testing, ws.Name, "")), &testG); err != nil {
+			return fmt.Errorf("%s/testing: starter unmarshal: %w", ws.Name, err)
+		}
+		testG.Defaults = prG.Defaults
+		for i := range testG.Nodes {
+			switch testG.Nodes[i].Type {
+			case workflow.MergeQueue:
+				var mq workflow.MergeQueueSettings
+				_ = json.Unmarshal(testG.Nodes[i].Settings, &mq)
+				mq.Trial = false
+				testG.Nodes[i].Settings = mustMarshal(mq)
+			case workflow.Post:
+				var ps workflow.PostSettings
+				_ = json.Unmarshal(testG.Nodes[i].Settings, &ps)
+				ps.Trial = false
+				testG.Nodes[i].Settings = mustMarshal(ps)
+			}
+		}
+		if err := testG.Check(workflow.Testing); err != nil {
+			return fmt.Errorf("%s/testing: check failed: %w", ws.Name, err)
+		}
+		testOut, err := json.Marshal(testG)
+		if err != nil {
+			return err
+		}
+		curTestVer := 0
+		if curTest, cerr := st.Workflow(ws.ID, workflow.Testing); cerr == nil {
+			curTestVer = curTest.Version
+		}
+		newTestVer, err := st.SaveWorkflow(ws.ID, workflow.Testing, curTestVer, string(testOut), admin)
+		if err != nil {
+			return fmt.Errorf("%s/testing: save failed: %w", ws.Name, err)
+		}
+		if err := st.SetWorkflowLive(ws.ID, workflow.Testing, true, admin); err != nil {
+			return fmt.Errorf("%s/testing: set live failed: %w", ws.Name, err)
+		}
+		fmt.Printf("synced live Testing canvas on %s: v%d -> v%d (direct Test Engineer, any_machine=true)\n", ws.Name, curTestVer, newTestVer)
+
+		// 2. Archive PR canvas, tighten/wire critical-only Decision to Test -> Test Recommendation -> Publish Test Recommendation (merge-ready drawer only).
+		_, _ = st.SaveWorkflowSnapshot(ws.ID, workflow.PR, fmt.Sprintf("archive: pr v%d (pre-critical-test-rec)", prWF.Version), "Archived prior PR workflow before tightening critical-only Test Recommendation gate.", prWF.Graph, prWF.Version, admin)
+
+		// Find Gather Final Review junction node.
+		gatherID := ""
+		for _, n := range prG.Nodes {
+			if n.ID == "prverifyjnc1" || (n.Type == workflow.Junction && strings.Contains(strings.ToLower(n.Name), "final review")) {
+				gatherID = n.ID
+				break
+			}
+		}
+		if gatherID == "" {
+			fmt.Printf("skipping PR Test Recommendation wiring on %s: no Gather Final Review junction found\n", ws.Name)
+			continue
+		}
+
+		decSettings := mustMarshal(workflow.DecisionSettings{
+			Question: decQuestion,
+			Context:  decContext,
+			Choices: []workflow.Choice{
+				{Name: "yes", Description: "CRITICAL breakage risk only: PR is Ready to Merge, touches a high-risk runtime/kernel/memory/compatibility path, and has a concrete likely-to-break failure mode not covered by PR/CI tests."},
+				{Name: "no", Description: "Default: no critical unverified breakage risk warrants scarce hardware testing (PR is not Ready to Merge, already tested by author/CI, low-risk/code-only/docs, or only speculative/minor edge cases)."},
+			},
+			Output:   "decision",
+			OutputTo: "decision_to_test",
+		})
+		recSettings := mustMarshal(workflow.AgentSettings{
+			Persona:     "custom",
+			Instruction: recInstruction,
+			Goal:        recGoal,
+			NoTools:     true,
+			MaxTurns:    8,
+			MaxMinutes:  5,
+			OutputTo:    "test_recommendation",
+			Rerun:       "fresh",
+		})
+		mqRecSettings := mustMarshal(workflow.MergeQueueSettings{
+			ReviewReport:       "",
+			TestRecommendation: "{input.report}",
+			Trial:              false,
+		})
+
+		upsertNode := func(node workflow.Node) {
+			for i := range prG.Nodes {
+				if prG.Nodes[i].ID == node.ID {
+					prG.Nodes[i].Name = node.Name
+					prG.Nodes[i].Settings = node.Settings
+					return
+				}
+			}
+			prG.Nodes = append(prG.Nodes, node)
+		}
+		upsertNode(workflow.Node{ID: "f3y7ta1tjeru", Type: workflow.Decision, Name: "Decision to Test", X: 3642, Y: -410, Settings: decSettings})
+		upsertNode(workflow.Node{ID: "uczq2ucuz8l6", Type: workflow.Agent, Name: "Test Recommendation", X: 4017, Y: -410, Settings: recSettings})
+		upsertNode(workflow.Node{ID: "mqtestrec001", Type: workflow.MergeQueue, Name: "Publish Test Recommendation", X: 4400, Y: -410, Settings: mqRecSettings})
+
+		// Remove noisy optional GitHub comment post node (posttestrec1) so recommendations live cleanly in the /merge-ready drawer.
+		keptNodes := make([]workflow.Node, 0, len(prG.Nodes))
+		for _, n := range prG.Nodes {
+			if n.ID == "posttestrec1" {
+				continue
+			}
+			keptNodes = append(keptNodes, n)
+		}
+		prG.Nodes = keptNodes
+
+		keptLinks := make([]workflow.Link, 0, len(prG.Links))
+		for _, l := range prG.Links {
+			if l.From == "posttestrec1" || l.To == "posttestrec1" {
+				continue
+			}
+			keptLinks = append(keptLinks, l)
+		}
+		prG.Links = keptLinks
+
+		ensureLink := func(from, out, to, in string) {
+			for _, l := range prG.Links {
+				if l.From == from && l.Out == out && l.To == to && l.In == in {
+					return
+				}
+			}
+			prG.Links = append(prG.Links, workflow.Link{From: from, Out: out, To: to, In: in})
+		}
+		ensureLink(gatherID, "out", "f3y7ta1tjeru", "in")
+		ensureLink("f3y7ta1tjeru", "yes", "uczq2ucuz8l6", "in")
+		ensureLink("uczq2ucuz8l6", "out", "mqtestrec001", "in")
+
+		if err := prG.Check(workflow.PR); err != nil {
+			return fmt.Errorf("%s/pr: check failed: %w", ws.Name, err)
+		}
+		if err := prG.CheckNodeTemplates(workflow.PR, "f3y7ta1tjeru", decQuestion, decContext); err != nil {
+			return fmt.Errorf("%s/pr: decision template check failed: %w", ws.Name, err)
+		}
+		if err := prG.CheckNodeTemplates(workflow.PR, "uczq2ucuz8l6", recInstruction, recGoal); err != nil {
+			return fmt.Errorf("%s/pr: rec template check failed: %w", ws.Name, err)
+		}
+		prOut, err := json.Marshal(prG)
+		if err != nil {
+			return err
+		}
+		newPRVer, err := st.SaveWorkflow(ws.ID, workflow.PR, prWF.Version, string(prOut), admin)
+		if err != nil {
+			return fmt.Errorf("%s/pr: save failed: %w", ws.Name, err)
+		}
+		fmt.Printf("synced critical-only Test Recommendation on %s/pr: v%d -> v%d\n", ws.Name, prWF.Version, newPRVer)
 	}
 	return nil
 }
