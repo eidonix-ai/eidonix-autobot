@@ -670,10 +670,13 @@ type mergeCard struct {
 	GitHubGatePills     []gatePill
 	PurposePlain        string // 2-line plain-English purpose of the PR
 	AssessmentLine      string // e.g. "gemini-4-neon reviewed, ready to merge"
-	HasTests                bool
-	ShowExperimentalTesting bool
-	TestRecommended         bool
-	TestRecommendationHTML  template.HTML
+	HasTests                   bool
+	ShowExperimentalTesting    bool
+	TestRecommended            bool
+	TestRecommendationSummary  string
+	TestRecommendationEstTime  string
+	TestRecommendationHardware string
+	TestRecommendationHTML     template.HTML
 	TestOutcome             string // "passed", "failed", "inconclusive", "running", "recommended", ""
 	TestAlreadyPassed       bool
 	TestFailed              bool
@@ -1861,6 +1864,11 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 	if shaMatches(it.HeadSHA, it.TestRecommendationSHA) {
 		testRecMD = strings.TrimSpace(it.TestRecommendation)
 	}
+	parsedRec := parseTestRecSummary(testRecMD)
+	testRecSummary := strings.TrimSpace(parsedRec.WhatNeeded)
+	if testRecSummary == "" && testRecMD != "" {
+		testRecSummary = firstSummaryParagraph(testRecMD)
+	}
 	hasTests := it.TestRunID > 0 || reportApplies
 	testState := ""
 	testTone := "muted"
@@ -1993,9 +2001,12 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		PurposePlain:            plainPurpose(motivationMD, recMD),
 		AssessmentLine:          assessment,
 		HasTests:                hasTests,
-		ShowExperimentalTesting: hasTests || testRecMD != "" || it.ActiveTestRunID > 0 || testingRequired,
-		TestRecommended:         testRecMD != "",
-		TestRecommendationHTML:  s.renderMarkdownSafe(testRecMD),
+		ShowExperimentalTesting:    hasTests || testRecMD != "" || it.ActiveTestRunID > 0 || testingRequired,
+		TestRecommended:            testRecMD != "",
+		TestRecommendationSummary:  testRecSummary,
+		TestRecommendationEstTime:  parsedRec.EstTime,
+		TestRecommendationHardware: parsedRec.Hardware,
+		TestRecommendationHTML:     s.renderMarkdownSafe(testRecMD),
 		TestOutcome:             testOutcome,
 		TestAlreadyPassed:       testOutcome == "passed",
 		TestFailed:              testOutcome == "failed",

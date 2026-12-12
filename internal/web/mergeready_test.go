@@ -1465,7 +1465,7 @@ func TestTestingCanvasEndToEndAndFailedTestDemotesReady(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("GET /merge-ready: %d", code)
 	}
-	for _, want := range []string{"#810", "Experimental", "Testing recommended (optional)", "Test Recommendation (optional)", "KV page eviction under backpressure", "Send to Test", `id="send-test-dialog"`} {
+	for _, want := range []string{"#810", "Experimental", "Testing recommended (optional)", "Recommended test:", "Test Recommendation Report", "KV page eviction under backpressure", "Send to Test", `id="send-test-dialog"`} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("GET /merge-ready missing %q", want)
 		}

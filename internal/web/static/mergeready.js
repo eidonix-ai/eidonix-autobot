@@ -126,8 +126,27 @@
       }
       const postCb = dlg.querySelector('input[name="post_gh"]');
       if (postCb) postCb.checked = true;
+      const useRecBtn = dlg.querySelector('[data-send-test-use-rec]');
+      const recText = (btn.dataset.testRec || '').trim();
+      if (useRecBtn) {
+        useRecBtn.dataset.recText = recText;
+        useRecBtn.hidden = !recText;
+      }
     });
   });
+  (function wireSendTestRecChip() {
+    const dlg = document.getElementById('send-test-dialog');
+    if (!dlg) return;
+    const useRecBtn = dlg.querySelector('[data-send-test-use-rec]');
+    const inputEl = dlg.querySelector('textarea[name="note"]');
+    if (!useRecBtn || !inputEl) return;
+    useRecBtn.addEventListener('click', function () {
+      const rec = (useRecBtn.dataset.recText || '').trim();
+      if (!rec) return;
+      inputEl.value = rec;
+      inputEl.focus();
+    });
+  })();
 
   document.querySelectorAll('form[data-confirm]').forEach(function (f) {
     f.addEventListener('submit', function (e) {

@@ -1,5 +1,5 @@
 {{template "layout" .}}
-{{define "head"}}<script src="/static/mergeready.js?v=4" defer></script>{{end}}
+{{define "head"}}<script src="/static/mergeready.js?v=5" defer></script>{{end}}
 {{define "content"}}
 {{with .WS}}
 <p class="crumbs"><a href="/">Workspaces</a> / <a href="{{.Path}}">{{.Name}}</a> / Merge ready</p>
@@ -598,11 +598,22 @@
               <strong>Testing requested{{with .TestingRequiredBy}} by {{.}}{{end}}:</strong> {{.TestingRequiredNote}}
             </div>
             {{end}}
+            {{if .TestRecommendationSummary}}
+            <div class="sc-test-rec-summary">
+              <p class="sc-test-rec-line"><strong>Recommended test:</strong> {{.TestRecommendationSummary}}</p>
+              {{if or .TestRecommendationEstTime .TestRecommendationHardware}}
+              <div class="sc-test-rec-meta">
+                {{with .TestRecommendationEstTime}}<span class="sc-stat">Est. {{.}}</span>{{end}}
+                {{with .TestRecommendationHardware}}<span class="sc-stat">Hardware: {{.}}</span>{{end}}
+              </div>
+              {{end}}
+            </div>
+            {{end}}
             {{if or .TestRecommendationHTML .HasTests}}
             <div class="sc-drawer-stack">
               {{if .TestRecommendationHTML}}
               <details class="sc-drawer-row">
-                <summary>Test Recommendation (optional)</summary>
+                <summary>Test Recommendation Report</summary>
                 <div class="sc-drawer-body markdown">{{.TestRecommendationHTML}}</div>
               </details>
               {{end}}
@@ -697,7 +708,7 @@
         {{if .ActiveTestRunURL}}
         <a class="button btn-subtle" href="{{.ActiveTestRunURL}}" target="_blank" rel="noopener noreferrer" title="Testing workflow run #{{.ActiveTestRunID}} is currently {{.ActiveTestRunStatus}}">Tests Running… ↗</a>
         {{else if .CanSendToTest}}
-        <button type="button" class="{{if .TestAlreadyPassed}}btn-subtle{{else}}btn-teal{{end}}" data-send-test-open data-action="{{.WorkspacePath}}/merge-ready/{{.Number}}/test" data-heading="{{if .TestAlreadyPassed}}Re-run Testing{{else}}Send to Test{{end}} — [{{.RepoShort}}] #{{.Number}}" data-pr-title="{{.Title}}" data-hardware="{{.TestHardwareHint}}" title="{{if .TestAlreadyPassed}}Tests already passed on {{.ShortSHA}} — click to re-run Testing workflow with custom instructions (online hardware: {{.TestHardwareHint}}){{else}}Request hardware testing with instructions, mark Testing Required, and dispatch to the Test Engineer (online hardware: {{.TestHardwareHint}}){{end}}">{{if .TestAlreadyPassed}}Re-run Testing{{else}}Send to Test{{end}}</button>
+        <button type="button" class="{{if .TestAlreadyPassed}}btn-subtle{{else}}btn-teal{{end}}" data-send-test-open data-action="{{.WorkspacePath}}/merge-ready/{{.Number}}/test" data-heading="{{if .TestAlreadyPassed}}Re-run Testing{{else}}Send to Test{{end}} — [{{.RepoShort}}] #{{.Number}}" data-pr-title="{{.Title}}" data-hardware="{{.TestHardwareHint}}" data-test-rec="{{.TestRecommendationSummary}}" title="{{if .TestAlreadyPassed}}Tests already passed on {{.ShortSHA}} — click to re-run Testing workflow with custom instructions (online hardware: {{.TestHardwareHint}}){{else}}Request hardware testing with instructions, mark Testing Required, and dispatch to the Test Engineer (online hardware: {{.TestHardwareHint}}){{end}}">{{if .TestAlreadyPassed}}Re-run Testing{{else}}Send to Test{{end}}</button>
         {{end}}
       </div>
 
@@ -854,6 +865,7 @@
       <p class="hint">Describe what the Test Engineer should build, verify, or benchmark on available hardware. This marks the PR as <strong>Testing Required</strong> (moving it into the <strong>Testing required</strong> tab until tests pass) and starts the Testing workflow with your instructions.</p>
       <p class="mr-modal-hw" data-send-test-hw hidden></p>
       <div class="mr-modal-presets" aria-label="Quick testing instructions">
+        <button type="button" data-send-test-use-rec hidden>Use recommended test</button>
         <button type="button" data-send-test-preset="Build the PR and run targeted runtime/integration tests to verify the core behavior and catch regressions.">Runtime &amp; regression check</button>
         <button type="button" data-send-test-preset="Benchmark latency and throughput against main and verify there is no performance or memory regression.">Perf &amp; memory benchmark</button>
         <button type="button" data-send-test-preset="Write a focused test reproducing the edge cases / failure modes touched by this PR and verify they pass.">Edge-case &amp; failure test</button>
