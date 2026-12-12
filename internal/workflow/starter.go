@@ -36,6 +36,8 @@ func starterGraph(kind, repoName, botLogin string) (Graph, bool) {
 		return starterPRGraph(repo, summon), true
 	case Issue:
 		return starterIssueGraph(repo, summon), true
+	case Testing:
+		return starterTestingGraph(repo), true
 	default:
 		return Graph{}, false
 	}
@@ -814,6 +816,64 @@ End your report with:
 			{From: "issmanual001", Out: "out", To: "issexplore01", In: "in"},
 			{From: "issexplore01", Out: "out", To: "issplan00001", In: "in"},
 			{From: "issplan00001", Out: "out", To: "issposttri01", In: "in"},
+		},
+	}
+}
+
+func starterTestingGraph(repo string) Graph {
+	return Graph{
+		Nodes: []Node{
+			{ID: "treq00000001", Type: TestRequested, Name: "Test Requested", X: 100, Y: 240, Settings: mustRaw(EventSettings{})},
+			{ID: "teng00000001", Type: Agent, Name: "Test Engineer", X: 460, Y: 240, Settings: mustRaw(AgentSettings{
+				Persona:        "custom",
+				ModelTier:      "super",
+				AnyMachine:     true,
+				NoPatchCapture: true,
+				Closing:        "report",
+				MaxTurns:       50,
+				MaxMinutes:     45,
+				Rerun:          "fresh",
+				OutputTo:       "test_engineer",
+				Goal:           "Concise measured hardware test report starting with explicit Verdict (PASS/FAIL/INCONCLUSIVE) and Post-Test Risk headers answering the maintainer's testing request.",
+				Instruction: fmt.Sprintf(`Build and run a focused test for PR #{pr:number} ({pr:title}) in %s on whichever workspace hardware is available.
+
+Objective:
+- Collect the minimum concrete evidence needed to validate the maintainer's requested testing purpose below and confirm whether the PR works cleanly without regressions. Stop as soon as the question is answered.
+- Inspect the PR diff, existing tests, and the sandbox hardware environment first; design a targeted test, reproduction, or benchmark tailored directly to the request (do not duplicate tests already proven by CI unless runtime hardware verification is required).
+- Execute the test cleanly inside your hardware sandbox, monitor memory and thermals safely, and capture exact commands and measured results.
+
+Maintainer's Requested Testing Purpose (requested by {run:requested_by}):
+{run:question}
+
+Prior Test Recommendation (if any):
+{test:recommendation}
+
+Available Hardware:
+{machines}
+
+PR Case File:
+{case}
+
+Required report header (first two lines of your final report):
+- **Verdict:** PASS (or FAIL, or INCONCLUSIVE if blocked by environment/tooling)
+- **Post-Test Risk:** Low (or Medium, High, or Do Not Merge)
+
+Follow with: the test you created/selected, exact commands executed, measured output/metrics, and a clear conclusion answering the maintainer's testing request.`, repo),
+			})},
+			{ID: "mqtestrep001", Type: MergeQueue, Name: "Publish Test Report", X: 860, Y: 140, Settings: mustRaw(MergeQueueSettings{
+				TestReport: "{input.report}",
+				Trial:      true,
+			})},
+			{ID: "posttestres1", Type: Post, Name: "Post Test Results", X: 860, Y: 360, Settings: mustRaw(PostSettings{
+				Message: "## Hardware Test Results\n[[test_engineer.report|Full Test Report]]\n{test_engineer.summary}",
+				GitHub:  true,
+				Trial:   true,
+			})},
+		},
+		Links: []Link{
+			{From: "treq00000001", Out: "out", To: "teng00000001", In: "in"},
+			{From: "teng00000001", Out: "out", To: "mqtestrep001", In: "in"},
+			{From: "teng00000001", Out: "out", To: "posttestres1", In: "in"},
 		},
 	}
 }

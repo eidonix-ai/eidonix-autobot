@@ -885,3 +885,32 @@ dialog.mr-modal::backdrop { background: rgba(0, 0, 0, 0.58); backdrop-filter: bl
 .mr-modal-status { margin: 0 0 0.6rem; padding: 0.45rem 0.65rem; border-radius: 6px; font-size: 0.84rem; border: 1px solid var(--line); }
 .mr-modal-status.ok { color: #4ade80; border-color: color-mix(in srgb, #22c55e 45%, var(--line)); background: color-mix(in srgb, #22c55e 12%, transparent); }
 .mr-modal-status.bad { color: #f87171; border-color: color-mix(in srgb, #ef4444 45%, var(--line)); background: color-mix(in srgb, #ef4444 12%, transparent); }
+
+/* Merge Approved batch workflow */
+.mr-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.mr-approved-bar { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+.mr-approved-bar[hidden] { display: none; }
+.mr-copy-btn { padding: 0.42rem 0.85rem; font-size: 0.86rem; font-weight: 600; border-radius: 6px; cursor: pointer; }
+.mr-preview-btn { padding: 0.4rem 0.7rem; font-size: 0.84rem; font-weight: 600; border-radius: 6px; cursor: pointer; }
+article.scorecard.is-merge-approved { border-color: color-mix(in srgb, #2ea043 60%, var(--line)); box-shadow: inset 3px 0 0 #2ea043; }
+article.scorecard.sc-card-hiding { opacity: 0; transform: translateY(-4px); transition: opacity 0.18s ease, transform 0.18s ease; pointer-events: none; }
+.sc-approve-toggle { display: inline-flex; align-items: center; gap: 0.42rem; padding: 0.4rem 0.78rem; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 0.86rem; font-weight: 600;
+  cursor: pointer; user-select: none; transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease; }
+.sc-approve-toggle:hover { border-color: #2ea043; }
+.sc-approve-toggle input[type="checkbox"] { margin: 0; width: 1rem; height: 1rem; accent-color: #2ea043; cursor: pointer; }
+.sc-approve-toggle.is-checked,
+.sc-approve-toggle:has(input:checked) { border-color: color-mix(in srgb, #2ea043 65%, var(--line)); background: color-mix(in srgb, #2ea043 16%, var(--panel)); color: #3fb950; }
+.sc-approve-by { font-size: 0.76rem; font-weight: 500; color: var(--muted); }
+.sc-approve-by[hidden] { display: none; }
+.sc-approve-err { margin: 0; padding: 0.35rem 1.05rem 0.6rem; font-size: 0.82rem; color: #f87171; }
+.sc-approve-err[hidden] { display: none; }
+.mr-modal-foot-split { justify-content: space-between; align-items: center; }
+.mr-modal-foot-right { display: inline-flex; align-items: center; gap: 0.55rem; }
+.sc-pill.testing { background: color-mix(in srgb, #14b8a6 16%, transparent); border-color: color-mix(in srgb, #14b8a6 50%, var(--line)); color: #2dd4bf; }
+.sc-test-purpose { padding: 0.45rem 0.65rem; border-left: 3px solid #14b8a6; border-radius: 4px; background: var(--bg); font-size: 0.85rem; line-height: 1.45; }
+.mr-modal-hw { margin: 0; font-size: 0.82rem; color: #2dd4bf; font-weight: 600; }
+.mr-modal-hw[hidden] { display: none; }
+.mr-modal-check { display: inline-flex; align-items: center; gap: 0.45rem; font-size: 0.84rem; color: var(--muted); cursor: pointer; }
+.mr-modal-check input[type="checkbox"] { margin: 0; accent-color: #14b8a6; }
+.btn-xs { padding: 0.22rem 0.55rem; font-size: 0.78rem; }

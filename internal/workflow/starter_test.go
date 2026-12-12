@@ -13,7 +13,7 @@ func TestStarterGraphsValid(t *testing.T) {
 		Decision: ModelRef{Provider: 1, Model: "decision-model"},
 	}
 
-	for _, kind := range []string{PR, Issue} {
+	for _, kind := range []string{PR, Issue, Testing} {
 		t.Run(kind, func(t *testing.T) {
 			raw := StarterGraph(kind, "org/sample-repo", "my-bot")
 			if raw == "" {
@@ -26,7 +26,7 @@ func TestStarterGraphsValid(t *testing.T) {
 			if err := g.Check(kind); err != nil {
 				t.Fatalf("graph.Check: %v", err)
 			}
-			if !strings.Contains(raw, "@my-bot") {
+			if kind != Testing && !strings.Contains(raw, "@my-bot") {
 				t.Errorf("expected custom summon handle @my-bot in starter graph")
 			}
 			for _, n := range g.Nodes {

@@ -659,6 +659,13 @@ type mergeCard struct {
 	MaintainerCanModify bool
 	CanPush             bool
 	RebaseRequested     bool
+	MergeApproved       bool   // true when a maintainer checked "Merge Approved" on HeadSHA
+	MergeApprovedBy     string // actor who marked Merge Approved on HeadSHA
+	MergeApprovedURL    string // POST endpoint to toggle Merge Approved
+	TestingRequired     bool   // true when PR is in "Testing Required" status (active test run or explicit maintainer hold)
+	TestingRequiredBy   string // actor who requested testing on HeadSHA
+	TestingRequiredNote string // maintainer's requested testing purpose/instructions
+	TestingClearURL     string // POST endpoint to clear Testing Required hold
 	CIURL               string
 	GitHubGatePills     []gatePill
 	PurposePlain        string // 2-line plain-English purpose of the PR
@@ -1295,16 +1302,21 @@ func (s *Server) workspaceTestingHardware(ws *store.Workspace, g workflow.Graph,
 	}
 	allowedSet := map[int64]bool{}
 	hasFilter := false
+	allowsAny := false
 	for _, n := range g.Nodes {
 		if len(reach) > 0 && !reach[n.ID] {
 			continue
 		}
 		switch n.Type {
 		case workflow.Agent:
-			if a, err := s.agentSettings(n, workflow.Testing); err == nil && len(a.Machines) > 0 {
-				hasFilter = true
-				for _, id := range a.Machines {
-					allowedSet[id] = true
+			if a, err := s.agentSettings(n, workflow.Testing); err == nil {
+				if a.AnyMachine {
+					allowsAny = true
+				} else if len(a.Machines) > 0 {
+					hasFilter = true
+					for _, id := range a.Machines {
+						allowedSet[id] = true
+					}
 				}
 			}
 		case workflow.TestRun:
@@ -1319,7 +1331,7 @@ func (s *Server) workspaceTestingHardware(ws *store.Workspace, g workflow.Graph,
 		if !mv.Enabled || !mv.Online || mv.Live.Problem != "" {
 			continue
 		}
-		if hasFilter && !allowedSet[mv.ID] {
+		if hasFilter && !allowsAny && !allowedSet[mv.ID] {
 			continue
 		}
 		online = append(online, mv.Name)
@@ -1819,15 +1831,21 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 	if leadModel == "" && len(modelChips) > 0 {
 		leadModel = modelChips[0].Model
 	}
+	testReqRec, testingRequired := isTestingRequired(it, testOutcome)
+	testingReqBy, testingReqNote := "", ""
+	if testingRequired && testReqRec != nil {
+		testingReqBy = testReqRec.By
+		testingReqNote = testReqRec.Note
+	}
 	verdictPhrase := strings.ToLower(vlabel)
 	if stale {
 		verdictPhrase = "stale — new commits pushed since review"
 	} else if testOutcome == "failed" {
 		verdictPhrase = "rework required — hardware test failed on this commit"
+	} else if testingRequired {
+		verdictPhrase = "testing required"
 	} else if verdict == "ready" && testOutcome == "passed" {
 		verdictPhrase = "ready to merge (tests passed)"
-	} else if verdict == "ready" && testOutcome == "running" {
-		verdictPhrase = "ready to merge (optional tests running)"
 	} else if verdict == "ready" && testOutcome == "recommended" {
 		verdictPhrase = "ready to merge (optional testing recommended)"
 	}
@@ -1854,13 +1872,21 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 	case "failed":
 		testState, testTone = "Failed · rework needed", "bad"
 	case "running":
-		testState, testTone = "Running", "warn"
+		testState, testTone = "Testing Required · Running", "warn"
 	case "passed":
 		testState, testTone = "Passed", "ok"
 	case "inconclusive":
-		testState, testTone = "Inconclusive · check report", "warn"
+		if testingRequired {
+			testState, testTone = "Testing Required · Inconclusive", "warn"
+		} else {
+			testState, testTone = "Inconclusive · check report", "warn"
+		}
 	case "recommended":
 		testState, testTone = "Testing recommended (optional)", "warn"
+	default:
+		if testingRequired {
+			testState, testTone = "Testing Required", "warn"
+		}
 	}
 	postTestRiskRaw := ""
 	if reportApplies {
@@ -1910,6 +1936,11 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 			DiffURL:   prURL + "/files#diff-" + hex.EncodeToString(sum[:]),
 		})
 	}
+	mergeAppRec, mergeApproved := parseMergeApproval(it.MergeApprovedRaw, it.HeadSHA)
+	mergeApprovedBy := ""
+	if mergeApproved && mergeAppRec != nil {
+		mergeApprovedBy = mergeAppRec.By
+	}
 	card := mergeCard{
 		WorkspaceID:         it.WorkspaceID,
 		WorkspaceName:       it.WorkspaceName,
@@ -1930,6 +1961,13 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		ShortSHA:            shortSHA,
 		ReviewedSHA:         it.ReviewedSHA,
 		Stale:               stale,
+		MergeApproved:       mergeApproved && !testingRequired,
+		MergeApprovedBy:     mergeApprovedBy,
+		MergeApprovedURL:    fmt.Sprintf("%s/merge-ready/%d/merge-approve", ws.Path(), it.Number),
+		TestingRequired:     testingRequired,
+		TestingRequiredBy:   testingReqBy,
+		TestingRequiredNote: testingReqNote,
+		TestingClearURL:     fmt.Sprintf("%s/merge-ready/%d/test-clear", ws.Path(), it.Number),
 		Additions:           it.Additions,
 		Deletions:           it.Deletions,
 		FileCount:           len(touchedFiles),
@@ -1955,7 +1993,7 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		PurposePlain:            plainPurpose(motivationMD, recMD),
 		AssessmentLine:          assessment,
 		HasTests:                hasTests,
-		ShowExperimentalTesting: hasTests || testRecMD != "" || it.ActiveTestRunID > 0,
+		ShowExperimentalTesting: hasTests || testRecMD != "" || it.ActiveTestRunID > 0 || testingRequired,
 		TestRecommended:         testRecMD != "",
 		TestRecommendationHTML:  s.renderMarkdownSafe(testRecMD),
 		TestOutcome:             testOutcome,
@@ -2198,7 +2236,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		decisionType = ""
 	}
 	show := strings.TrimSpace(q.Get("show"))
-	if show != "all" && show != "changes" && show != "stale" && show != "blocked" && show != "awaiting_ci" && show != "decisions" {
+	if show != "all" && show != "changes" && show != "stale" && show != "blocked" && show != "awaiting_ci" && show != "decisions" && show != "approved" && show != "testing" {
 		show = "ready"
 	}
 
@@ -2250,14 +2288,18 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 	}
 	gatesByKey := s.fetchPRGates(r.Context(), wsByID, readyCandidates, 400*time.Millisecond)
 
-	matchesStatus := func(verdict string, stale, ghBlocked, awaitingCI, hasConflict bool, mode string) bool {
+	matchesStatus := func(verdict string, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, testingReq bool, mode string) bool {
 		switch mode {
 		case "ready":
-			return verdict == "ready" && !stale && !ghBlocked
+			return verdict == "ready" && !stale && !ghBlocked && !testingReq
+		case "approved":
+			return mergeApproved && !testingReq
+		case "testing":
+			return testingReq
 		case "awaiting_ci":
-			return verdict == "ready" && !stale && awaitingCI && !hasConflict
+			return verdict == "ready" && !stale && awaitingCI && !hasConflict && !testingReq
 		case "blocked":
-			return verdict == "ready" && !stale && ghBlocked && (hasConflict || !awaitingCI)
+			return verdict == "ready" && !stale && ghBlocked && (hasConflict || !awaitingCI) && !testingReq
 		case "stale":
 			return verdict == "ready" && stale
 		case "changes":
@@ -2297,7 +2339,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 
 	// Phase 1: compute tab counts, repo counts, and tag facets from the lightweight batch rows
 	// (zero scratchpad reads, zero Goldmark rendering on filtered-out PRs).
-	var freshReadyCount, awaitingCICount, blockedCount, staleReadyCount, changesCount, allCount int
+	var freshReadyCount, mergeApprovedCount, testingRequiredCount, awaitingCICount, blockedCount, staleReadyCount, changesCount, allCount int
 	var pendingTestItems []store.MergeReadyItem
 	var ownerDecisionItems []store.MergeReadyItem
 	repoCounts := map[string]int{}
@@ -2344,9 +2386,11 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 				needsOwner = false
 			}
 		}
+		_, mergeApproved := parseMergeApproval(it.MergeApprovedRaw, it.HeadSHA)
+		_, testingReq := isTestingRequired(it, tOut)
 		inDecisions := needsTestDecision || needsOwner
 
-		if ((searchQ != "" && matchesSearch) || (searchQ == "" && ((show == "decisions" && inDecisions) || matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, show)))) && hasLabel(it.Labels, filterLabel) {
+		if ((searchQ != "" && matchesSearch) || (searchQ == "" && ((show == "decisions" && inDecisions) || matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, testingReq, show)))) && hasLabel(it.Labels, filterLabel) {
 			repoCounts[it.WorkspaceName]++
 		}
 		if filterWS != "" && !strings.EqualFold(it.WorkspaceName, filterWS) {
@@ -2354,11 +2398,17 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		}
 		if hasLabel(it.Labels, filterLabel) && matchesSearch {
 			allCount++
-			if verdict == "ready" && !stale && !ghBlocked {
+			if testingReq {
+				testingRequiredCount++
+			}
+			if mergeApproved && !testingReq {
+				mergeApprovedCount++
+			}
+			if verdict == "ready" && !stale && !ghBlocked && !testingReq {
 				freshReadyCount++
-			} else if verdict == "ready" && !stale && awaitingCI && !hasConflict {
+			} else if verdict == "ready" && !stale && awaitingCI && !hasConflict && !testingReq {
 				awaitingCICount++
-			} else if verdict == "ready" && !stale && ghBlocked {
+			} else if verdict == "ready" && !stale && ghBlocked && !testingReq {
 				blockedCount++
 			} else if verdict == "ready" && stale {
 				staleReadyCount++
@@ -2376,7 +2426,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			if !matchesSearch {
 				continue
 			}
-		} else if !matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, show) {
+		} else if !matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, testingReq, show) {
 			continue
 		}
 		for _, l := range it.Labels {
@@ -2808,23 +2858,35 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		"DecisionOwnerCount":     decOwnerCount,
 		"DecisionTestCount":      decTestCount,
 		"BasePath":               basePath,
-		"RefreshURL":           basePath + "/refresh",
-		"CurrentURL":           r.URL.RequestURI(),
-		"Show":                 show,
-		"Cards":                cards,
-		"PendingApprovals":     pendingApprovalCards,
-		"OwnerDecisions":       ownerDecisionCards,
-		"PendingBriefCount":    pendingBriefCount,
-		"PendingTests":         pendingTestCards,
-		"FreshReadyCount":      freshReadyCount,
-		"DecisionsCount":       decisionsCount,
-		"AwaitingCICount":      awaitingCICount,
-		"BlockedCount":         blockedCount,
-		"StaleReadyCount":      staleReadyCount,
-		"ChangesCount":         changesCount,
-		"AllCount":             allCount,
-		"ReadyTabURL":          mergeFilterURL(basePath, "ready", filterWS, filterLabel, ""),
-		"DecisionsTabURL":      mergeFilterURL(basePath, "decisions", filterWS, filterLabel, ""),
+		"RefreshURL":             basePath + "/refresh",
+		"ApprovedPromptURL": func() string {
+			u := basePath + "/approved-prompt"
+			if single == nil && filterWS != "" {
+				u = appendQueryParam(u, "ws", filterWS)
+			}
+			return u
+		}(),
+		"ApprovedClearURL":       basePath + "/approved-clear",
+		"CurrentURL":             r.URL.RequestURI(),
+		"Show":                   show,
+		"Cards":                  cards,
+		"PendingApprovals":       pendingApprovalCards,
+		"OwnerDecisions":         ownerDecisionCards,
+		"PendingBriefCount":      pendingBriefCount,
+		"PendingTests":           pendingTestCards,
+		"FreshReadyCount":        freshReadyCount,
+		"MergeApprovedCount":     mergeApprovedCount,
+		"TestingRequiredCount":   testingRequiredCount,
+		"DecisionsCount":         decisionsCount,
+		"AwaitingCICount":        awaitingCICount,
+		"BlockedCount":           blockedCount,
+		"StaleReadyCount":        staleReadyCount,
+		"ChangesCount":           changesCount,
+		"AllCount":               allCount,
+		"ReadyTabURL":            mergeFilterURL(basePath, "ready", filterWS, filterLabel, ""),
+		"ApprovedTabURL":         mergeFilterURL(basePath, "approved", filterWS, filterLabel, ""),
+		"TestingTabURL":          mergeFilterURL(basePath, "testing", filterWS, filterLabel, ""),
+		"DecisionsTabURL":        mergeFilterURL(basePath, "decisions", filterWS, filterLabel, ""),
 		"AwaitingCITabURL":     mergeFilterURL(basePath, "awaiting_ci", filterWS, filterLabel, ""),
 		"BlockedTabURL":        mergeFilterURL(basePath, "blocked", filterWS, filterLabel, ""),
 		"StaleTabURL":          mergeFilterURL(basePath, "stale", filterWS, filterLabel, ""),
@@ -3198,6 +3260,9 @@ func (s *Server) sendPRToTesting(w http.ResponseWriter, r *http.Request) {
 		back = ws.Path() + "/merge-ready"
 	}
 	stay := r.PostForm.Get("stay") == "1"
+	postGHStr := strings.ToLower(strings.TrimSpace(r.PostForm.Get("post_gh")))
+	postGH := postGHStr == "1" || postGHStr == "true" || postGHStr == "on"
+	note := strings.TrimSpace(r.PostForm.Get("note"))
 	wantJSON := wantsJSON(r)
 	redirectErr := func(msg string) {
 		if wantJSON {
@@ -3210,7 +3275,7 @@ func (s *Server) sendPRToTesting(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Redirect(w, r, back+sep+"error="+url.QueryEscape(msg), http.StatusSeeOther)
 	}
-	markTestAccepted := func(sha, caseUUID string, runID int64) {
+	markTestAccepted := func(sha, caseUUID string, runID int64) string {
 		if sha == "" {
 			if meta, merr := s.st.ItemMeta(ws.ID, num); merr == nil && meta != nil {
 				sha = strings.TrimSpace(meta.HeadSHA)
@@ -3222,18 +3287,53 @@ func (s *Server) sendPRToTesting(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		_ = s.st.AcceptPRQueueTest(ws.ID, num, caseUUID, sha)
-		if stay || wantJSON {
+		actor := formatDecisionActor(me(r))
+		if caseUUID != "" {
+			rec := testingRequiredRecord{
+				SHA:   sha,
+				By:    actor,
+				At:    s.clockNow().UTC().Unix(),
+				RunID: runID,
+				Note:  note,
+			}
+			if b, merr := json.Marshal(rec); merr == nil {
+				_ = s.st.SetCaseValue(caseUUID, "merge_ready:testing_required", string(b), "testing_required")
+			}
+			// Clear any prior Merge Approved checkmark when sending a PR back to testing so
+			// it cannot remain in a batch merge prompt before verification finishes.
+			_ = s.st.SetCaseValue(caseUUID, "merge_ready:merge_approved", "", "merge_approved")
+		}
+		if stay || wantJSON || note != "" {
 			shortSHA := sha
 			if len(shortSHA) > 7 {
 				shortSHA = shortSHA[:7]
 			}
-			note := fmt.Sprintf("Hardware testing accepted and queued by %s on %s (run #%d", formatDecisionActor(me(r)), s.clockNow().UTC().Format("2006-01-02 15:04 UTC"), runID)
+			caseNote := fmt.Sprintf("Testing required — queued by %s on %s (run #%d", actor, s.clockNow().UTC().Format("2006-01-02 15:04 UTC"), runID)
 			if shortSHA != "" {
-				note += fmt.Sprintf(", commit `%s`", shortSHA)
+				caseNote += fmt.Sprintf(", commit `%s`", shortSHA)
 			}
-			note += ")."
-			_, _ = s.appendCaseNote(ws, num, "pr", fmt.Sprintf("PR #%d", num), "Testing Decision", note)
+			caseNote += ")."
+			if note != "" {
+				caseNote += "\n\nRequested testing purpose: " + note
+			}
+			_, _ = s.appendCaseNote(ws, num, "pr", fmt.Sprintf("PR #%d", num), "Testing Requested", caseNote)
 		}
+		if postGH {
+			tok, terr := s.token(ws)
+			if terr != nil || tok == "" {
+				return " (GitHub comment skipped: no workspace GitHub token configured)"
+			}
+			ghBody := "Maintainer has requested testing."
+			if note != "" {
+				ghBody = "Maintainer has requested testing: " + note
+			}
+			cctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+			defer cancel()
+			if _, _, cerr := s.gh.Comment(cctx, tok, ws.Name, num, ghBody); cerr != nil {
+				return fmt.Sprintf(" (warning: GitHub comment failed: %v)", cerr)
+			}
+		}
+		return ""
 	}
 	// Prefer the dedicated Testing canvas (Test Requested event block) when live and linked;
 	// fall back to legacy mid-graph PR Test Engineer cloning only for unmigrated workspaces.
@@ -3243,15 +3343,14 @@ func (s *Server) sendPRToTesting(w http.ResponseWriter, r *http.Request) {
 			redirectErr("No suitable testing hardware is currently online for this workspace.")
 			return
 		}
-		note := strings.TrimSpace(r.PostForm.Get("note"))
 		id, terr := s.startTestingWorkflow(r.Context(), ws, evID, num, note, me(r).Username, me(r))
 		if terr != nil {
 			redirectErr(terr.Error())
 			return
 		}
-		markTestAccepted("", "", id)
+		ghWarn := markTestAccepted("", "", id)
 		_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("sent pull request #%d to Testing workflow (run #%d)", num, id))
-		msg := fmt.Sprintf("Sent %s #%d to hardware testing (run #%d).", discordRepoPrefix(ws.Name), num, id)
+		msg := fmt.Sprintf("Marked %s #%d as Testing Required and started Testing run #%d.%s", discordRepoPrefix(ws.Name), num, id, ghWarn)
 		if wantJSON {
 			writeDecisionJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg, "run_id": id})
 			return
@@ -3339,9 +3438,9 @@ func (s *Server) sendPRToTesting(w http.ResponseWriter, r *http.Request) {
 	if free {
 		go s.startQueued(id)
 	}
-	markTestAccepted(it.HeadSHA, it.CaseUUID, id)
+	ghWarn := markTestAccepted(it.HeadSHA, it.CaseUUID, id)
 	_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("sent pull request #%d to testing (run #%d)", num, id))
-	msg := fmt.Sprintf("Sent %s #%d to hardware testing (run #%d).", discordRepoPrefix(ws.Name), num, id)
+	msg := fmt.Sprintf("Marked %s #%d as Testing Required and started Testing run #%d.%s", discordRepoPrefix(ws.Name), num, id, ghWarn)
 	if wantJSON {
 		writeDecisionJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg, "run_id": id})
 		return

@@ -52,6 +52,7 @@ const mcpEngineeringGuide = `# Autobot Workflow Engineering Playbook
   - **Testing canvas** (kind="testing") — **Test Requested** (test_requested) fires on demand when a maintainer clicks "Send to Testing" on /merge-ready; **Test Recommended** (test_recommended) optionally fires automatically whenever a PR's Merge Queue block publishes a non-empty test_recommendation. Both expose {test:recommendation}, {run:question}, {run:requested_by}, {machines}, {case}, and {pr:*}.
 - **Agent**: LLM with tools (or no_tools=true for pure formatting/synthesis). Produces outputs under its slug tag {tag}:
   - {tag} (combined), {tag.summary}, {tag.report}, {tag.scratchpad}, {tag.model} (the actual model that ran).
+  - machines ([<machine_id>, ...]) pins specific test hardware, or set any_machine=true to run on whichever enabled, online workspace machine is available (ideal for Test Engineer flows).
   - continue_of links a follow-up Agent (e.g. Re-review) to an earlier Agent's thread/scratchpad.
   - no_case_entry=true keeps tags in memory for this run without auto-opening a new case file (also supported on Decision, Classify, and Apply Labels — set no_case_entry=true on lightweight draft labeling chains).
 - **Decision**: chooses one named choice using /v1/decisions. Each choice name is an output port! Also exposes {tag}, {tag.confidence}, {tag.reason}.

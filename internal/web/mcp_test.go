@@ -1040,3 +1040,55 @@ func TestExternalReviewMCPWorkerEndToEnd(t *testing.T) {
 		t.Fatalf("expected multi-select workspace allowlist [ws, ws2], got tok=%+v err=%v", tokRec, terr)
 	}
 }
+
+func TestMCPAgentAnyMachineSetting(t *testing.T) {
+	e := newEnv(t)
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := e.st.CreateProvider(store.ProviderEdit{
+		Name: "MockLLM", Kind: store.KindOpenAI, Endpoint: "http://127.0.0.1:1", Key: "k",
+	}, derek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = e.st.SetProviderModels(p.ID, []string{"m"})
+	_ = e.st.LendProvider(p, []int64{ws.ID}, derek)
+
+	_, rawTok, err := e.st.CreateAPIToken(derek, "mcp-any-machine", store.TokenScopeDraft, ws.ID, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isErr, _, txt := mcpToolCall(t, e.srv, rawTok, "edit_workflow", map[string]any{
+		"workspace": ws.Name,
+		"kind":      "testing",
+		"ops": []map[string]any{
+			{"op": "set_defaults", "agent": fmt.Sprintf("%d:m", p.ID)},
+			{"op": "add_node", "node_id": "treq1", "type": "test_requested", "name": "Test Requested"},
+			{"op": "add_node", "node_id": "teng1", "type": "agent", "name": "Test Engineer", "settings": map[string]any{
+				"persona":     "custom",
+				"any_machine": true,
+				"instruction": "Test PR #{pr:number}: {run:question}",
+				"goal":        "Verdict report.",
+			}},
+			{"op": "add_link", "from": "treq1", "out": "out", "to": "teng1", "in": "in"},
+		},
+	})
+	if isErr {
+		t.Fatalf("edit_workflow with any_machine failed: %s", txt)
+	}
+	isErr, nodeRes, nodeTxt := mcpToolCall(t, e.srv, rawTok, "get_node", map[string]any{
+		"workspace": ws.Name,
+		"kind":      "testing",
+		"node_id":   "teng1",
+	})
+	if isErr {
+		t.Fatalf("get_node failed: %s", nodeTxt)
+	}
+	settings, _ := nodeRes["settings"].(map[string]any)
+	if settings["any_machine"] != true {
+		t.Fatalf("expected get_node to return any_machine=true; got %+v", settings)
+	}
+}

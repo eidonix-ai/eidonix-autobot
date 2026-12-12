@@ -31,15 +31,28 @@ type mergeCall struct {
 	Method string
 }
 
+type postedGHComment struct {
+	num  int
+	body string
+}
+
 type recordingMergeGH struct {
 	fakeGitHub
-	mu        sync.Mutex
-	calls     []mergeCall
-	closed    []int
-	closeErr  error
-	gates     map[int]*github.PRGate
-	listed    []github.Listed
-	conflicts []github.OpenPRConflict
+	mu             sync.Mutex
+	calls          []mergeCall
+	closed         []int
+	closeErr       error
+	gates          map[int]*github.PRGate
+	listed         []github.Listed
+	conflicts      []github.OpenPRConflict
+	postedComments []postedGHComment
+}
+
+func (g *recordingMergeGH) Comment(_ context.Context, token, name string, n int, body string) (int64, string, error) {
+	g.mu.Lock()
+	g.postedComments = append(g.postedComments, postedGHComment{num: n, body: body})
+	g.mu.Unlock()
+	return g.fakeGitHub.Comment(context.Background(), token, name, n, body)
 }
 
 func (g *recordingMergeGH) OpenPRConflicts(_ context.Context, _, _ string) ([]github.OpenPRConflict, error) {
@@ -553,9 +566,9 @@ func TestMergeReadyDashboardAndActions(t *testing.T) {
 			t.Errorf("GET /merge-ready missing %q", want)
 		}
 	}
-	// No test hardware is online in this workspace, so "Send to Testing" MUST NOT appear!
-	if strings.Contains(body, "Send to Testing") {
-		t.Errorf("GET /merge-ready should hide Send to Testing when no suitable online hardware is present")
+	// No test hardware is online in this workspace, so "Send to Test" MUST NOT appear on PR cards!
+	if strings.Contains(body, "data-send-test-open") {
+		t.Errorf("GET /merge-ready should hide Send to Test button when no suitable online hardware is present")
 	}
 	// Raw HTML <details> or raw markdown headings must NOT leak into rendered scorecard!
 	if strings.Contains(body, "&lt;details&gt;") || strings.Contains(body, "### Recommendation:") {
@@ -1452,7 +1465,7 @@ func TestTestingCanvasEndToEndAndFailedTestDemotesReady(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("GET /merge-ready: %d", code)
 	}
-	for _, want := range []string{"#810", "Experimental", "Testing recommended (optional)", "Test Recommendation (optional)", "KV page eviction under backpressure", "Send to Testing"} {
+	for _, want := range []string{"#810", "Experimental", "Testing recommended (optional)", "Test Recommendation (optional)", "KV page eviction under backpressure", "Send to Test", `id="send-test-dialog"`} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("GET /merge-ready missing %q", want)
 		}
@@ -2533,5 +2546,202 @@ func TestOwnerDecisionExecutiveBriefAndNuanceChips(t *testing.T) {
 	vals901, _ := e.st.CaseValues(c901.UUID)
 	if _, ok := parseCachedPatchOverview(vals901["merge_ready:patch_overview"], "ffffffffffffffffffffffffffffffffffffffff"); ok {
 		t.Fatalf("expected cached patch overview to invalidate on newer head_sha")
+	}
+}
+
+func TestMergeApprovedAndSendToTestRequired(t *testing.T) {
+	e := newEnv(t)
+	sha1 := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	sha2 := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	gh := &recordingMergeGH{
+		conflicts: []github.OpenPRConflict{
+			{Number: 910, Title: "feat: batch kv cache compaction", Author: "alice", HeadSHA: sha1, BaseRef: "main", Mergeable: "MERGEABLE"},
+			{Number: 920, Title: "perf: gb10 graph replay fast path", Author: "bob", HeadSHA: sha2, BaseRef: "main", Mergeable: "MERGEABLE"},
+		},
+	}
+	e.ui.gh = gh
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("o/r", derek, "flare-autobot", "tok-good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Register an online hardware machine (NOT pinned by ID on the Testing canvas — uses any_machine: true!).
+	m, _, err := e.st.AddMachine(ws.ID, "cn7", derek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.ui.live.set(m.ID, protocol.Status{})
+	rawJSON := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+
+	// Save a live Testing canvas using any_machine: true (no hardcoded machine IDs).
+	tg := workflow.Graph{
+		Nodes: []workflow.Node{
+			{ID: "treq1", Type: workflow.TestRequested, Name: "Test Requested"},
+			{ID: "teng1", Type: workflow.Agent, Name: "Test Engineer", Settings: rawJSON(workflow.AgentSettings{
+				Persona:     "custom",
+				AnyMachine:  true,
+				MaxTurns:    10,
+				MaxMinutes:  10,
+				Instruction: "Run maintainer test: {run:question}",
+				Goal:        "Report verdict.",
+			})},
+		},
+		Links: []workflow.Link{
+			{From: "treq1", Out: "out", To: "teng1", In: "in"},
+		},
+	}
+	rawTG, _ := json.Marshal(tg)
+	if _, err := e.st.SaveWorkflow(ws.ID, workflow.Testing, 0, string(rawTG), derek); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetWorkflowLive(ws.ID, workflow.Testing, true, derek); err != nil {
+		t.Fatal(err)
+	}
+
+	c910, run910, _ := seedPRReview(t, e, ws, 910, struct {
+		title, author, association, headSHA, reviewedSHA string
+		draft                                            bool
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
+		finalModel, lensModel, superModel                string
+	}{
+		title: "feat: batch kv cache compaction", author: "alice", association: "CONTRIBUTOR",
+		headSHA: sha1, reviewedSHA: sha1,
+		summary: "### Recommendation: Ready To Merge\n\nLooks great.",
+		risk:    "low",
+	})
+	_ = e.st.SaveFiles(ws.ID, 910, []store.ItemFile{{Path: "helios/src/kv.rs", Additions: 30, Deletions: 5}})
+	_ = e.st.UpsertPRQueueReview(ws.ID, 910, store.PRQueueReviewUpdate{
+		CaseUUID: c910.UUID, ReviewedSHA: sha1, RunID: run910, ReviewedAt: time.Now().UTC(),
+		ReviewSummary: "### Recommendation: Ready To Merge\n\nLooks great.",
+		ReviewReport:  "### Recommendation: Ready To Merge\n\nLooks great.",
+		HasMergeRisk:  true, MergeRisk: "low",
+	})
+
+	c920, run920, _ := seedPRReview(t, e, ws, 920, struct {
+		title, author, association, headSHA, reviewedSHA string
+		draft                                            bool
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
+		finalModel, lensModel, superModel                string
+	}{
+		title: "perf: gb10 graph replay fast path", author: "bob", association: "CONTRIBUTOR",
+		headSHA: sha2, reviewedSHA: sha2,
+		summary: "### Recommendation: Ready To Merge\n\nSolid.",
+		risk:    "medium",
+	})
+	_ = e.st.SaveFiles(ws.ID, 920, []store.ItemFile{{Path: "ignition/graph.py", Additions: 80, Deletions: 12}})
+	_ = e.st.UpsertPRQueueReview(ws.ID, 920, store.PRQueueReviewUpdate{
+		CaseUUID: c920.UUID, ReviewedSHA: sha2, RunID: run920, ReviewedAt: time.Now().UTC(),
+		ReviewSummary: "### Recommendation: Ready To Merge\n\nSolid.",
+		ReviewReport:  "### Recommendation: Ready To Merge\n\nSolid.",
+		HasMergeRisk:  true, MergeRisk: "medium",
+	})
+
+	c := e.signIn("derek")
+
+	// 1. Toggle Merge Approved ON for #910 and #920 via JSON API.
+	for _, tc := range []struct {
+		num int
+		sha string
+	}{{910, sha1}, {920, sha2}} {
+		form := url.Values{"csrf": {c.csrf()}, "sha": {tc.sha}, "approved": {"1"}}
+		req, _ := http.NewRequest(http.MethodPost, e.srv.URL+fmt.Sprintf("/w/o/r/merge-ready/%d/merge-approve", tc.num), strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Accept", "application/json")
+		resp, err := c.c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(b), `"approved":true`) {
+			t.Fatalf("merge-approve #%d failed: code=%d body=%s", tc.num, resp.StatusCode, string(b))
+		}
+	}
+
+	// 2. Verify ?show=approved lists both PRs and /merge-ready/approved-prompt formats the agent prompt cleanly.
+	code, appHTML := c.get("/merge-ready?show=approved")
+	if code != http.StatusOK || !strings.Contains(appHTML, "#910") || !strings.Contains(appHTML, "#920") || !strings.Contains(appHTML, "Copy Agent Prompt for Approved Merges") {
+		t.Fatalf("GET /merge-ready?show=approved missing expected PRs or copy button; code=%d", code)
+	}
+	pcode, promptText := c.get("/merge-ready/approved-prompt")
+	if pcode != http.StatusOK {
+		t.Fatalf("GET /merge-ready/approved-prompt: code=%d", pcode)
+	}
+	for _, want := range []string{
+		"I have approved the following PRs for merging into their respective repositories.",
+		"### o/r",
+		"- #910 — feat: batch kv cache compaction (https://github.com/o/r/pull/910)",
+		"Approved SHA: " + sha1,
+		"Files: helios/src/kv.rs",
+		"- #920 — perf: gb10 graph replay fast path (https://github.com/o/r/pull/920)",
+	} {
+		if !strings.Contains(promptText, want) {
+			t.Fatalf("approved-prompt missing %q;\ngot:\n%s", want, promptText)
+		}
+	}
+
+	// 3. Verify SHA invalidation: if a newer commit arrives on #910, parseMergeApproval returns false.
+	vals910, _ := e.st.CaseValues(c910.UUID)
+	if _, ok := parseMergeApproval(vals910["merge_ready:merge_approved"], "cccccccccccccccccccccccccccccccccccccccc"); ok {
+		t.Fatalf("expected Merge Approved to invalidate on newer head_sha")
+	}
+
+	// 4. Send #920 to Test via the modal POST (stay=1, post_gh=1, note="Verify CUDA graph replay on GB10"):
+	//    - posts "Maintainer has requested testing: Verify CUDA graph replay on GB10" on GitHub
+	//    - clears Merge Approved on #920
+	//    - moves #920 OUT of Ready to merge and INTO Testing required (?show=testing)!
+	// Pause workspace so the queued Testing workflow stays active for inspection.
+	_ = e.st.SetMaintenanceMode(ws, true, derek)
+	tcode, tloc, _ := c.post("/w/o/r/merge-ready/920/test", url.Values{
+		"csrf":    {c.csrf()},
+		"from":    {"/w/o/r/merge-ready"},
+		"stay":    {"1"},
+		"post_gh": {"1"},
+		"note":    {"Verify CUDA graph replay on GB10"},
+	})
+	if tcode != http.StatusSeeOther || !strings.Contains(tloc, "Testing+Required") {
+		t.Fatalf("POST /merge-ready/920/test: code=%d loc=%q", tcode, tloc)
+	}
+	foundGHComment := false
+	for _, cm := range gh.postedComments {
+		if cm.num == 920 && cm.body == "Maintainer has requested testing: Verify CUDA graph replay on GB10" {
+			foundGHComment = true
+		}
+	}
+	if !foundGHComment {
+		t.Fatalf("expected GitHub comment 'Maintainer has requested testing: Verify CUDA graph replay on GB10'; got %+v", gh.postedComments)
+	}
+	// #920 must now be OUT of Ready to merge and OUT of approved-prompt, and IN Testing required!
+	_, readyHTML := c.get("/w/o/r/merge-ready?show=ready")
+	if strings.Contains(readyHTML, "perf: gb10 graph replay fast path") {
+		t.Fatalf("PR #920 marked Testing Required must NOT remain in Ready to merge tab")
+	}
+	_, testingHTML := c.get("/w/o/r/merge-ready?show=testing")
+	for _, want := range []string{"#920", "Testing Required", "Verify CUDA graph replay on GB10"} {
+		if !strings.Contains(testingHTML, want) {
+			t.Fatalf("GET ?show=testing missing %q", want)
+		}
+	}
+	_, promptAfterTest := c.get("/merge-ready/approved-prompt")
+	if strings.Contains(promptAfterTest, "#920") {
+		t.Fatalf("PR #920 sent to testing must be removed from approved-prompt; got:\n%s", promptAfterTest)
+	}
+
+	// 5. Clear all remaining Merge Approved checkmarks via POST /merge-ready/approved-clear.
+	ccode, _, _ := c.post("/merge-ready/approved-clear", url.Values{"csrf": {c.csrf()}, "from": {"/merge-ready"}})
+	if ccode != http.StatusSeeOther {
+		t.Fatalf("POST /merge-ready/approved-clear: code=%d", ccode)
+	}
+	_, promptCleared := c.get("/merge-ready/approved-prompt")
+	if !strings.Contains(promptCleared, "No pull requests are currently marked Merge Approved.") {
+		t.Fatalf("expected empty approved-prompt after clear; got:\n%s", promptCleared)
+	}
+
+	// 6. Verify regression guard: mergeready.js still never accesses form.action directly.
+	_, jsBody := c.get("/static/mergeready.js")
+	if strings.Contains(jsBody, "form.action") {
+		t.Fatalf("mergeready.js must never read form.action directly")
 	}
 }

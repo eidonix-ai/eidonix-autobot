@@ -96,6 +96,39 @@
     busyLabel: 'Starting follow-up…',
   });
 
+  wireModal({
+    dialogId: 'send-test-dialog',
+    openSel: '[data-send-test-open]',
+    titleSel: '[data-send-test-title]',
+    subSel: '[data-send-test-sub]',
+    inputSel: 'textarea[name="note"]',
+    cancelSel: '[data-send-test-cancel]',
+    presetSel: '[data-send-test-preset]',
+    presetKey: 'sendTestPreset',
+    defaultTitle: 'Send to Test',
+    submitLabel: 'Send to Test',
+    busyLabel: 'Sending to test…',
+  });
+  document.querySelectorAll('[data-send-test-open]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      const dlg = document.getElementById('send-test-dialog');
+      if (!dlg) return;
+      const hwEl = dlg.querySelector('[data-send-test-hw]');
+      const hw = (btn.dataset.hardware || '').trim();
+      if (hwEl) {
+        if (hw) {
+          hwEl.textContent = 'Available online hardware: ' + hw;
+          hwEl.hidden = false;
+        } else {
+          hwEl.textContent = '';
+          hwEl.hidden = true;
+        }
+      }
+      const postCb = dlg.querySelector('input[name="post_gh"]');
+      if (postCb) postCb.checked = true;
+    });
+  });
+
   document.querySelectorAll('form[data-confirm]').forEach(function (f) {
     f.addEventListener('submit', function (e) {
       if (!window.confirm(f.dataset.confirm)) {
@@ -347,5 +380,277 @@
           });
       });
     });
+  })();
+
+  (function wireMergeApproved() {
+    const bar = document.querySelector('[data-approved-bar]');
+    const copyBtn = document.querySelector('[data-approved-copy]');
+    const previewBtn = document.querySelector('[data-approved-preview]');
+    const tabsNav = document.querySelector('.mr-tabs');
+    const activeShow = tabsNav ? (tabsNav.dataset.activeShow || '') : '';
+    const dlg = document.getElementById('approved-prompt-dialog');
+    const modalText = dlg ? dlg.querySelector('[data-approved-modal-text]') : null;
+    const modalStatus = dlg ? dlg.querySelector('[data-approved-modal-status]') : null;
+    const modalCopy = dlg ? dlg.querySelector('[data-approved-modal-copy]') : null;
+    const modalClose = dlg ? dlg.querySelector('[data-approved-modal-close]') : null;
+    const clearBtn = dlg ? dlg.querySelector('[data-approved-clear]') : null;
+
+    function currentApprovedCount() {
+      const el = document.querySelector('[data-approved-count="btn"]') || document.querySelector('[data-approved-count="tab"]');
+      if (!el) return 0;
+      const m = (el.textContent || '').match(/\d+/);
+      return m ? parseInt(m[0], 10) : 0;
+    }
+
+    function setApprovedCount(next) {
+      const n = Math.max(0, next);
+      const btnCount = document.querySelector('[data-approved-count="btn"]');
+      if (btnCount) btnCount.textContent = String(n);
+      const tabCount = document.querySelector('[data-approved-count="tab"]');
+      if (tabCount) tabCount.textContent = '(' + n + ')';
+      if (bar) bar.hidden = n === 0;
+    }
+
+    function setModalStatus(msg, tone) {
+      if (!modalStatus) return;
+      if (!msg) {
+        modalStatus.hidden = true;
+        modalStatus.textContent = '';
+        modalStatus.className = 'mr-modal-status';
+        return;
+      }
+      modalStatus.hidden = false;
+      modalStatus.textContent = msg;
+      modalStatus.className = 'mr-modal-status' + (tone ? ' ' + tone : '');
+    }
+
+    function fetchPrompt(url) {
+      return fetch(url, { headers: { Accept: 'application/json' } }).then(parseActionResponse);
+    }
+
+    function copyTextToClipboard(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        return navigator.clipboard.writeText(text);
+      }
+      return Promise.reject(new Error('Clipboard API unavailable'));
+    }
+
+    function openPreviewModal(promptURL, preloaded) {
+      if (!dlg || !modalText) return;
+      setModalStatus('', '');
+      if (preloaded && typeof preloaded.prompt === 'string') {
+        modalText.value = preloaded.prompt;
+        if (typeof preloaded.count === 'number') setApprovedCount(preloaded.count);
+        dlg.showModal();
+        modalText.focus();
+        modalText.select();
+        return;
+      }
+      modalText.value = 'Loading approved PRs…';
+      dlg.showModal();
+      fetchPrompt(promptURL)
+        .then(function (res) {
+          const data = res.data || {};
+          if (res.redirected || !res.ok || data.ok !== true) {
+            setModalStatus(res.redirected ? 'Your session expired — please reload and sign in again.' : (data.error || res.plainErr || 'Could not load approved merges prompt.'), 'bad');
+            modalText.value = '';
+            return;
+          }
+          modalText.value = data.prompt || '';
+          if (typeof data.count === 'number') setApprovedCount(data.count);
+        })
+        .catch(function (err) {
+          setModalStatus((err && err.message) ? err.message : 'Network error loading prompt.', 'bad');
+          modalText.value = '';
+        });
+    }
+
+    document.querySelectorAll('input[data-merge-approve]').forEach(function (cb) {
+      cb.addEventListener('change', function () {
+        const want = cb.checked;
+        const card = cb.closest('[data-pr-card]');
+        const toggle = cb.closest('.sc-approve-toggle');
+        const byEl = toggle ? toggle.querySelector('[data-approve-by]') : null;
+        const errEl = card ? card.querySelector('[data-approve-err]') : null;
+        if (errEl) {
+          errEl.hidden = true;
+          errEl.textContent = '';
+        }
+        cb.disabled = true;
+
+        const params = new URLSearchParams();
+        params.set('csrf', cb.dataset.csrf || '');
+        params.set('sha', cb.dataset.sha || '');
+        params.set('approved', want ? '1' : '0');
+
+        fetch(cb.dataset.url || '', {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          },
+          body: params.toString(),
+        })
+          .then(parseActionResponse)
+          .then(function (res) {
+            cb.disabled = false;
+            const data = res.data || {};
+            if (res.redirected || !res.ok || data.ok !== true) {
+              cb.checked = !want;
+              if (errEl) {
+                errEl.hidden = false;
+                errEl.textContent = res.redirected
+                  ? 'Your session expired — please reload the page and sign in again.'
+                  : (data.error || res.plainErr || ('Could not update Merge Approved (HTTP ' + res.status + ').'));
+              }
+              return;
+            }
+            const isApproved = !!data.approved;
+            if (toggle) toggle.classList.toggle('is-checked', isApproved);
+            if (card) card.classList.toggle('is-merge-approved', isApproved);
+            if (byEl) {
+              if (isApproved && data.by) {
+                byEl.textContent = '· ' + data.by;
+                byEl.hidden = false;
+              } else {
+                byEl.textContent = '';
+                byEl.hidden = true;
+              }
+            }
+            setApprovedCount(currentApprovedCount() + (isApproved ? 1 : -1));
+            if (!isApproved && activeShow === 'approved' && card) {
+              card.classList.add('sc-card-hiding');
+              window.setTimeout(function () { card.remove(); }, 180);
+            }
+          })
+          .catch(function (err) {
+            cb.disabled = false;
+            cb.checked = !want;
+            if (errEl) {
+              errEl.hidden = false;
+              errEl.textContent = (err && err.message) ? err.message : 'Network error updating Merge Approved.';
+            }
+          });
+      });
+    });
+
+    if (copyBtn) {
+      copyBtn.addEventListener('click', function () {
+        const promptURL = copyBtn.dataset.promptUrl || '';
+        const origHTML = copyBtn.innerHTML;
+        copyBtn.disabled = true;
+        fetchPrompt(promptURL)
+          .then(function (res) {
+            const data = res.data || {};
+            if (res.redirected || !res.ok || data.ok !== true) {
+              copyBtn.disabled = false;
+              openPreviewModal(promptURL, null);
+              return;
+            }
+            const count = typeof data.count === 'number' ? data.count : currentApprovedCount();
+            setApprovedCount(count);
+            if (!count || !data.prompt) {
+              copyBtn.disabled = false;
+              openPreviewModal(promptURL, data);
+              return;
+            }
+            copyTextToClipboard(data.prompt)
+              .then(function () {
+                copyBtn.textContent = '✓ Copied prompt (' + count + ' ' + (count === 1 ? 'PR' : 'PRs') + ')';
+                window.setTimeout(function () {
+                  copyBtn.innerHTML = origHTML;
+                  setApprovedCount(count);
+                  copyBtn.disabled = false;
+                }, 2000);
+              })
+              .catch(function () {
+                copyBtn.disabled = false;
+                openPreviewModal(promptURL, data);
+                setModalStatus('Select all and press Cmd/Ctrl+C to copy the prompt.', '');
+              });
+          })
+          .catch(function () {
+            copyBtn.disabled = false;
+            openPreviewModal(promptURL, null);
+          });
+      });
+    }
+
+    if (previewBtn) {
+      previewBtn.addEventListener('click', function () {
+        openPreviewModal(previewBtn.dataset.promptUrl || '', null);
+      });
+    }
+
+    if (modalClose && dlg) {
+      modalClose.addEventListener('click', function () { dlg.close(); });
+    }
+    if (dlg) {
+      dlg.addEventListener('click', function (e) {
+        if (e.target === dlg) dlg.close();
+      });
+    }
+    if (modalCopy && modalText) {
+      modalCopy.addEventListener('click', function () {
+        const text = modalText.value || '';
+        if (!text) return;
+        copyTextToClipboard(text)
+          .then(function () {
+            setModalStatus('Copied agent prompt to clipboard.', 'ok');
+          })
+          .catch(function () {
+            modalText.focus();
+            modalText.select();
+            setModalStatus('Clipboard access blocked — press Cmd/Ctrl+C to copy.', '');
+          });
+      });
+    }
+    if (clearBtn) {
+      clearBtn.addEventListener('click', function () {
+        if (!window.confirm('Clear the Merge Approved checkmark from all approved PRs in this view?')) {
+          return;
+        }
+        clearBtn.disabled = true;
+        const params = new URLSearchParams();
+        params.set('csrf', clearBtn.dataset.csrf || '');
+        if (clearBtn.dataset.ws) params.set('ws', clearBtn.dataset.ws);
+        fetch(clearBtn.dataset.clearUrl || '', {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          },
+          body: params.toString(),
+        })
+          .then(parseActionResponse)
+          .then(function (res) {
+            clearBtn.disabled = false;
+            const data = res.data || {};
+            if (res.redirected || !res.ok || data.ok !== true) {
+              setModalStatus(data.error || res.plainErr || 'Could not clear approvals.', 'bad');
+              return;
+            }
+            document.querySelectorAll('input[data-merge-approve]').forEach(function (cb) {
+              cb.checked = false;
+              const toggle = cb.closest('.sc-approve-toggle');
+              if (toggle) toggle.classList.remove('is-checked');
+              const byEl = toggle ? toggle.querySelector('[data-approve-by]') : null;
+              if (byEl) { byEl.textContent = ''; byEl.hidden = true; }
+              const card = cb.closest('[data-pr-card]');
+              if (card) {
+                card.classList.remove('is-merge-approved');
+                if (activeShow === 'approved') card.remove();
+              }
+            });
+            setApprovedCount(0);
+            if (modalText) modalText.value = 'No pull requests are currently marked Merge Approved.';
+            setModalStatus(data.message || 'Cleared all approvals.', 'ok');
+          })
+          .catch(function (err) {
+            clearBtn.disabled = false;
+            setModalStatus((err && err.message) ? err.message : 'Network error clearing approvals.', 'bad');
+          });
+      });
+    }
   })();
 })();

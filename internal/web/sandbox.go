@@ -24,23 +24,43 @@ var machinePoll = 5 * time.Second
 const sandboxSetup = 15 * time.Minute
 
 // openSandbox opens a session for an agent on the least-recently-used machine among its settings
-// list that is enabled, online and idle, for the repository at commit (or, with none, the default
-// branch's head). It returns the session and a note for the agent's system prompt saying where it
-// is. With no machines listed it returns nil. When none is free it says so, and why.
+// list (or all enabled workspace machines when a.AnyMachine is true) that is enabled, online and
+// idle, for the repository at commit (or, with none, the default branch's head). It returns the
+// session and a note for the agent's system prompt saying where it is. With no machines configured
+// it returns nil. When none is free it says so, and why.
 func (s *Server) openSandbox(ctx context.Context, ws *store.Workspace, a workflow.AgentSettings, token, commit string, by *store.User, waitBusy bool) (*Session, string, error) {
-	if len(a.Machines) == 0 {
+	if !a.UsesAnyHardware() {
 		return nil, "", nil
+	}
+	var candidates []store.Machine
+	if a.AnyMachine {
+		all, err := s.st.Machines(ws.ID)
+		if err != nil {
+			return nil, "", err
+		}
+		for _, m := range all {
+			if m.Enabled {
+				candidates = append(candidates, m)
+			}
+		}
+		if len(candidates) == 0 {
+			return nil, "", fmt.Errorf("no enabled test hardware is attached to %s; lend or register a machine in Resources", ws.Name)
+		}
+	} else {
+		for _, id := range a.Machines {
+			m, err := s.st.MachineForWorkspace(id, ws.ID)
+			if err != nil {
+				continue
+			}
+			candidates = append(candidates, *m)
+		}
 	}
 	var chosen *machineView
 	var chosenRank uint64
 	var why []string
 	anyBusy := false
-	for _, id := range a.Machines {
-		m, err := s.st.MachineForWorkspace(id, ws.ID)
-		if err != nil {
-			continue
-		}
-		v, err := s.machineView(ws, *m)
+	for _, m := range candidates {
+		v, err := s.machineView(ws, m)
 		if err != nil {
 			return nil, "", err
 		}

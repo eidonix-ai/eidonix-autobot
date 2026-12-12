@@ -99,6 +99,7 @@ type AgentSettings struct {
 	// is told so, once; 0 for no warning. A block saved before it was set (nil) uses DefaultTimeWarn (20).
 	TimeWarnPercent *int     `json:"time_warn_percent,omitempty"`
 	Machines        []int64  `json:"machines"`                    // the workspace machines it may use
+	AnyMachine      bool     `json:"any_machine,omitempty"`       // when true, run on whichever enabled workspace hardware is available
 	NoPatchCapture  bool     `json:"no_patch_capture,omitempty"`  // verify-only sandbox: apply {run:patch} for testing, never overwrite it on exit
 	Verify          ModelRef `json:"verify"`                 // a decision model that checks a finish claiming the goal is met; unset for none
 	MaxTurns        int      `json:"max_turns"`              // model calls before it must have finished
@@ -142,6 +143,10 @@ func (s AgentSettings) FreshWithoutConversation() bool { return s.NoConversation
 
 // UsesMachine reports whether the agent may use a machine, for the settings form.
 func (s AgentSettings) UsesMachine(id int64) bool { return slices.Contains(s.Machines, id) }
+
+// UsesAnyHardware reports whether the agent runs inside a workspace hardware sandbox
+// (either on any available workspace machine or on explicitly selected machine IDs).
+func (s AgentSettings) UsesAnyHardware() bool { return s.AnyMachine || len(s.Machines) > 0 }
 
 // Choice is one answer a decision can give, and one output of its node.
 type Choice struct {
@@ -470,6 +475,7 @@ func AgentFromForm(get func(string) string, all func(string) []string) AgentSett
 		Closing:       get("closing"),
 		FollowUp:      strings.TrimSpace(get("follow_up")),
 		NoCaseEntry:    get("case_entry") != "on",
+		AnyMachine:     get("any_machine") == "on",
 		NoPatchCapture: get("no_patch_capture") == "on",
 		Machines:       []int64{},
 	}

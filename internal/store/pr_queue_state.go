@@ -476,6 +476,19 @@ func (s *Store) AcceptPRQueueTest(workspaceID int64, number int, caseUUID, sha s
 	return err
 }
 
+// ClearPRQueueTestQueued resets a queued test_outcome back to '' when a maintainer waives a
+// Testing Required hold (never lifting a recorded passed or failed verdict).
+func (s *Store) ClearPRQueueTestQueued(workspaceID int64, number int) error {
+	if workspaceID <= 0 || number <= 0 {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE pr_queue_state
+		SET test_outcome = '', updated_at = ?
+		WHERE workspace_id = ? AND number = ? AND test_outcome = 'queued'`,
+		now(), workspaceID, number)
+	return err
+}
+
 // GetPRQueueState loads the canonical queue projection for one PR, or ErrNotFound if none exists yet.
 func (s *Store) GetPRQueueState(workspaceID int64, number int) (*PRQueueState, error) {
 	var st PRQueueState

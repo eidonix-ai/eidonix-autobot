@@ -1,24 +1,36 @@
 {{template "layout" .}}
-{{define "head"}}<script src="/static/mergeready.js?v=3" defer></script>{{end}}
+{{define "head"}}<script src="/static/mergeready.js?v=4" defer></script>{{end}}
 {{define "content"}}
 {{with .WS}}
 <p class="crumbs"><a href="/">Workspaces</a> / <a href="{{.Path}}">{{.Name}}</a> / Merge ready</p>
 {{end}}
 <div class="mr-head">
   <h1>{{if .WS}}Merge ready · {{.WS.Name}}{{else}}Merge ready{{end}}</h1>
-  {{if or .FilterWS .FilterLabel .FilterQuery}}
-  <a class="mr-chip" href="{{.ClearFiltersURL}}">× Clear filters</a>
-  {{end}}
-  <form method="post" action="{{.RefreshURL}}" class="mr-inline-form">
-    <input type="hidden" name="csrf" value="{{.CSRF}}">
-    <input type="hidden" name="from" value="{{.CurrentURL}}">
-    <button type="submit" class="mr-btn secondary" title="Check GitHub right now for merged, closed, or newly updated PRs">↻ Sync from GitHub</button>
-  </form>
+  <div class="mr-head-actions">
+    {{if or .FilterWS .FilterLabel .FilterQuery}}
+    <a class="mr-chip" href="{{.ClearFiltersURL}}">× Clear filters</a>
+    {{end}}
+    <div class="mr-approved-bar" data-approved-bar{{if eq .MergeApprovedCount 0}} hidden{{end}}>
+      <button type="button" class="merge-primary mr-copy-btn" data-approved-copy data-prompt-url="{{.ApprovedPromptURL}}" title="Copy a ready-to-paste prompt with all Merge Approved PRs grouped by repository for your merge agent">Copy Agent Prompt for Approved Merges (<span data-approved-count="btn">{{.MergeApprovedCount}}</span>)</button>
+      <button type="button" class="btn-subtle mr-preview-btn" data-approved-preview data-prompt-url="{{.ApprovedPromptURL}}" title="Preview or clear the approved merges prompt">Preview</button>
+    </div>
+    <form method="post" action="{{.RefreshURL}}" class="mr-inline-form">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <input type="hidden" name="from" value="{{.CurrentURL}}">
+      <button type="submit" class="mr-btn secondary" title="Check GitHub right now for merged, closed, or newly updated PRs">↻ Sync from GitHub</button>
+    </form>
+  </div>
 </div>
 
-<nav class="mr-tabs" aria-label="Review queue filter">
+<nav class="mr-tabs" aria-label="Review queue filter" data-active-show="{{.Show}}">
   <a class="mr-tab{{if and (eq .Show "ready") (not .FilterQuery)}} active{{end}}" href="{{.ReadyTabURL}}">
     <span class="dot on"></span>Ready to merge <span class="count">({{.FreshReadyCount}})</span>
+  </a>
+  <a class="mr-tab{{if and (eq .Show "approved") (not .FilterQuery)}} active{{end}}" href="{{.ApprovedTabURL}}" title="PRs checked off as Merge Approved for batch merging by your agent">
+    <span class="dot on"></span>Merge approved <span class="count" data-approved-count="tab">({{.MergeApprovedCount}})</span>
+  </a>
+  <a class="mr-tab{{if and (eq .Show "testing") (not .FilterQuery)}} active{{end}}" href="{{.TestingTabURL}}" title="PRs sent to hardware testing by a maintainer — held out of Ready to merge until tests pass">
+    <span class="dot busy"></span>Testing required <span class="count">({{.TestingRequiredCount}})</span>
   </a>
   <a class="mr-tab{{if and (eq .Show "decisions") (not .FilterQuery)}} active{{end}}" href="{{.DecisionsTabURL}}" title="Non-merge owner decisions: workflow approvals, scope/charter sign-offs, and optional hardware test recommendations">
     <span class="dot busy"></span>Pending decisions <span class="count" data-dec-count="tab">({{.DecisionsCount}})</span>
@@ -320,6 +332,8 @@
   <p class="muted">
     {{if .FilterQuery}}No open reviewed pull requests match <strong>{{.FilterQuery}}</strong>.
     {{else if eq .Show "ready"}}No open pull requests are currently fresh, CI-clean, and ready to merge{{if .FilterLabel}} with label <strong>{{.FilterLabel}}</strong>{{end}}{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}.
+    {{else if eq .Show "approved"}}No open pull requests are currently checked off as <strong>Merge Approved</strong>{{if .FilterLabel}} with label <strong>{{.FilterLabel}}</strong>{{end}}{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}. Check <strong>Merge Approved</strong> on any PR card to queue it for your merge agent.
+    {{else if eq .Show "testing"}}No open pull requests currently have <strong>Testing Required</strong>{{if .FilterLabel}} with label <strong>{{.FilterLabel}}</strong>{{end}}{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}. Use <strong>Send to Test</strong> on any PR card to request hardware verification.
     {{else if eq .Show "awaiting_ci"}}No Autobot-approved pull requests are currently waiting for GitHub Actions CI approval.
     {{else if eq .Show "blocked"}}No Autobot-approved pull requests are currently blocked by GitHub conflicts or failing/running CI.
     {{else if eq .Show "stale"}}No previously ready pull requests have newer commits waiting for re-review.
@@ -375,7 +389,7 @@
 {{end}}
 
 {{range .Cards}}
-<article class="scorecard" id="pr-{{.Number}}">
+<article class="scorecard{{if .MergeApproved}} is-merge-approved{{end}}" id="pr-{{.Number}}" data-pr-card>
   <header class="sc-head">
     <div class="sc-head-top">
       <div class="sc-title">
@@ -497,6 +511,8 @@
             <div class="sc-status-row">
               {{if .Stale}}
               <span class="sc-pill stale">New commits since review</span>
+              {{else if .TestingRequired}}
+              <span class="sc-pill testing">Testing Required</span>
               {{else if .GitHubBlocked}}
               <span class="sc-pill stale">Blocked on GitHub</span>
               {{else if eq .Verdict "ready"}}
@@ -569,7 +585,19 @@
               {{if .TestState}}<span class="sc-stat {{.TestStateTone}}">{{.TestState}}</span>{{end}}
               {{if .ActiveTestRunURL}}<a class="sc-meta-link" href="{{.ActiveTestRunURL}}" target="_blank" rel="noopener noreferrer">Testing Run #{{.ActiveTestRunID}} ({{.ActiveTestRunStatus}}) ↗</a>{{end}}
               {{if .TestRunURL}}<a class="sc-meta-link" href="{{.TestRunURL}}" target="_blank" rel="noopener noreferrer">Hardware Run #{{.TestRunID}} ↗</a>{{end}}
+              {{if and .TestingRequired (not .ActiveTestRunURL)}}
+              <form method="post" action="{{.TestingClearURL}}" class="sc-inline-form">
+                <input type="hidden" name="csrf" value="{{$.CSRF}}">
+                <input type="hidden" name="from" value="{{$.CurrentURL}}">
+                <button type="submit" class="btn-subtle btn-xs" title="Remove Testing Required status from this PR">Clear Testing Required</button>
+              </form>
+              {{end}}
             </div>
+            {{if .TestingRequiredNote}}
+            <div class="sc-test-purpose">
+              <strong>Testing requested{{with .TestingRequiredBy}} by {{.}}{{end}}:</strong> {{.TestingRequiredNote}}
+            </div>
+            {{end}}
             {{if or .TestRecommendationHTML .HasTests}}
             <div class="sc-drawer-stack">
               {{if .TestRecommendationHTML}}
@@ -669,19 +697,18 @@
         {{if .ActiveTestRunURL}}
         <a class="button btn-subtle" href="{{.ActiveTestRunURL}}" target="_blank" rel="noopener noreferrer" title="Testing workflow run #{{.ActiveTestRunID}} is currently {{.ActiveTestRunStatus}}">Tests Running… ↗</a>
         {{else if .CanSendToTest}}
-        <form method="post" action="{{.WorkspacePath}}/merge-ready/{{.Number}}/test" class="sc-inline-form">
-          <input type="hidden" name="csrf" value="{{$.CSRF}}">
-          <input type="hidden" name="from" value="{{$.BasePath}}{{if ne $.Show "ready"}}?show={{$.Show}}{{end}}">
-          {{if .TestAlreadyPassed}}
-          <button class="btn-subtle" title="Tests already passed on {{.ShortSHA}} — click to re-run Testing workflow (online hardware: {{.TestHardwareHint}})">Re-run Testing</button>
-          {{else}}
-          <button class="btn-teal" title="{{if .TestRecommended}}Run recommended optional tests{{else}}Dispatch to Testing workflow{{end}} (online hardware: {{.TestHardwareHint}})">Send to Testing</button>
-          {{end}}
-        </form>
+        <button type="button" class="{{if .TestAlreadyPassed}}btn-subtle{{else}}btn-teal{{end}}" data-send-test-open data-action="{{.WorkspacePath}}/merge-ready/{{.Number}}/test" data-heading="{{if .TestAlreadyPassed}}Re-run Testing{{else}}Send to Test{{end}} — [{{.RepoShort}}] #{{.Number}}" data-pr-title="{{.Title}}" data-hardware="{{.TestHardwareHint}}" title="{{if .TestAlreadyPassed}}Tests already passed on {{.ShortSHA}} — click to re-run Testing workflow with custom instructions (online hardware: {{.TestHardwareHint}}){{else}}Request hardware testing with instructions, mark Testing Required, and dispatch to the Test Engineer (online hardware: {{.TestHardwareHint}}){{end}}">{{if .TestAlreadyPassed}}Re-run Testing{{else}}Send to Test{{end}}</button>
         {{end}}
       </div>
 
       <div class="sc-action-group">
+        {{if .HeadSHA}}
+        <label class="sc-approve-toggle{{if .MergeApproved}} is-checked{{end}}" title="Mark this PR at commit {{.ShortSHA}} as Merge Approved for your merge agent (automatically clears if new commits are pushed)">
+          <input type="checkbox" data-merge-approve data-url="{{.MergeApprovedURL}}" data-sha="{{.HeadSHA}}" data-csrf="{{$.CSRF}}"{{if .MergeApproved}} checked{{end}}>
+          <span class="sc-approve-lbl">Merge Approved</span>
+          <span class="sc-approve-by" data-approve-by{{if not .MergeApprovedBy}} hidden{{end}}>{{with .MergeApprovedBy}}· {{.}}{{end}}</span>
+        </label>
+        {{end}}
         {{if and .CIAwaitingApproval (not .HasConflicts)}}
         <a class="button merge-primary" href="{{.PRURL}}#partial-pull-merging" target="_blank" rel="noopener noreferrer" title="Jump to the PR's Approve and run CI banner on GitHub">Approve CI on GitHub ↗</a>
         {{else if and (eq .Verdict "ready") (not .GitHubBlocked)}}
@@ -691,6 +718,7 @@
         {{end}}
       </div>
     </div>
+    <p class="sc-approve-err" data-approve-err hidden></p>
   </footer>
 </article>
 {{end}}
@@ -811,5 +839,54 @@
       <button type="submit" data-charter-submit>Save Charter</button>
     </footer>
   </form>
+</dialog>
+
+<dialog id="send-test-dialog" class="mr-modal" aria-labelledby="send-test-dialog-title">
+  <form method="post" action="">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="from" value="{{.CurrentURL}}">
+    <input type="hidden" name="stay" value="1">
+    <header class="mr-modal-head">
+      <h2 id="send-test-dialog-title" data-send-test-title>Send to Test</h2>
+      <p data-send-test-sub></p>
+    </header>
+    <div class="mr-modal-body">
+      <p class="hint">Describe what the Test Engineer should build, verify, or benchmark on available hardware. This marks the PR as <strong>Testing Required</strong> (moving it into the <strong>Testing required</strong> tab until tests pass) and starts the Testing workflow with your instructions.</p>
+      <p class="mr-modal-hw" data-send-test-hw hidden></p>
+      <div class="mr-modal-presets" aria-label="Quick testing instructions">
+        <button type="button" data-send-test-preset="Build the PR and run targeted runtime/integration tests to verify the core behavior and catch regressions.">Runtime &amp; regression check</button>
+        <button type="button" data-send-test-preset="Benchmark latency and throughput against main and verify there is no performance or memory regression.">Perf &amp; memory benchmark</button>
+        <button type="button" data-send-test-preset="Write a focused test reproducing the edge cases / failure modes touched by this PR and verify they pass.">Edge-case &amp; failure test</button>
+        <button type="button" data-send-test-preset="Verify end-to-end model load, inference output correctness, and clean shutdown on available GPU hardware.">End-to-end GPU smoke test</button>
+      </div>
+      <textarea name="note" required placeholder="e.g. Verify CUDA graph replay with batch sizes 1, 8, 32 on GB10 and confirm no memory leak across 100 iterations…"></textarea>
+      <label class="mr-modal-check">
+        <input type="checkbox" name="post_gh" value="1" checked>
+        <span>Post comment on GitHub PR (<code>Maintainer has requested testing: …</code>)</span>
+      </label>
+    </div>
+    <footer class="mr-modal-foot">
+      <button type="button" class="secondary" data-send-test-cancel>Cancel</button>
+      <button type="submit" class="btn-teal">Send to Test</button>
+    </footer>
+  </form>
+</dialog>
+
+<dialog id="approved-prompt-dialog" class="mr-modal mr-modal-wide" aria-labelledby="approved-prompt-title">
+  <header class="mr-modal-head">
+    <h2 id="approved-prompt-title">Agent Prompt for Approved Merges</h2>
+    <p data-approved-modal-sub>Paste this prompt into your merge agent to assess the cleanest merge order and apply the approved PRs under your GitHub account.</p>
+  </header>
+  <div class="mr-modal-body">
+    <p class="mr-modal-status" data-approved-modal-status hidden></p>
+    <textarea class="charter-modal-editor" rows="16" readonly data-approved-modal-text placeholder="Loading approved PRs…"></textarea>
+  </div>
+  <footer class="mr-modal-foot mr-modal-foot-split">
+    <button type="button" class="btn-subtle" data-approved-clear data-clear-url="{{.ApprovedClearURL}}" data-csrf="{{.CSRF}}" data-ws="{{.FilterWS}}">Clear All Approvals</button>
+    <div class="mr-modal-foot-right">
+      <button type="button" class="secondary" data-approved-modal-close>Close</button>
+      <button type="button" class="merge-primary" data-approved-modal-copy>Copy Prompt</button>
+    </div>
+  </footer>
 </dialog>
 {{end}}

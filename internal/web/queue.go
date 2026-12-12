@@ -120,7 +120,7 @@ func nodeNeedsSlot(n workflow.Node, kind string) bool {
 	if err != nil {
 		return true
 	}
-	return len(a.Machines) == 0 && !a.NoTools
+	return !a.UsesAnyHardware() && !a.NoTools
 }
 
 // graphNeedsSlot reports whether any node reachable from eventNode in graphJSON requires a

@@ -59,9 +59,10 @@
     <label class="check"><input type="checkbox" name="limit_sub_agents" data-limit-subs{{if .S.SubAgentsPerRun}} checked{{end}}> Limit sub-agents per run</label>
     <label data-when-limit{{if not .S.SubAgentsPerRun}} hidden{{end}}>Sub-agents in a run <input type="number" name="sub_agents_per_run" min="1" max="500" value="{{if .S.SubAgentsPerRun}}{{.S.SubAgentsPerRun}}{{else}}8{{end}}"></label>
   </div>
-  {{if and .Machines (ne .Kind "discord")}}
+  {{if ne .Kind "discord"}}
   <fieldset>
     <legend>Machines it may use</legend>
+    <label class="check"><input type="checkbox" name="any_machine"{{if .S.AnyMachine}} checked{{end}}> Any available workspace hardware <span class="info" tabindex="0" data-tip="Automatically picks the least-recently-used enabled, online machine attached to this workspace instead of pinning specific machines.">ⓘ</span></label>
     {{range .Machines}}<label class="check"><input type="checkbox" name="machine" value="{{.ID}}"{{if $.S.UsesMachine .ID}} checked{{end}}> {{.Name}}</label>{{end}}
     <label class="check"><input type="checkbox" name="no_patch_capture"{{if .S.NoPatchCapture}} checked{{end}}> Verify only (do not overwrite {run:patch}) <span class="info" tabindex="0" data-tip="Still applies any earlier {run:patch} into /work/source for testing, but does not capture or overwrite {run:patch} when this step finishes.">ⓘ</span></label>
   </fieldset>
