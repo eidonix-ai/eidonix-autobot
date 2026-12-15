@@ -2688,9 +2688,53 @@ func TestMergeApprovedAndSendToTestRequired(t *testing.T) {
 		t.Fatalf("expected Merge Approved to invalidate on newer head_sha")
 	}
 
+	// 3b. Toggle "Close" ON for #920 via JSON API: MUST enforce mutual exclusion (clears Merge Approved on #920),
+	//     render #920 under ?show=close, show combined "Copy Agent Prompt (1 Merge · 1 Close)", and emit BOTH sections in prompt!
+	{
+		form := url.Values{"csrf": {c.csrf()}, "sha": {sha2}, "closed": {"1"}}
+		req, _ := http.NewRequest(http.MethodPost, e.srv.URL+"/w/o/r/merge-ready/920/close-queue", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Accept", "application/json")
+		resp, err := c.c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(b), `"closed":true`) || !strings.Contains(string(b), `"cleared_other":true`) {
+			t.Fatalf("close-queue #920 failed or did not enforce mutual exclusion: code=%d body=%s", resp.StatusCode, string(b))
+		}
+	}
+	vals920, _ := e.st.CaseValues(c920.UUID)
+	if vals920["merge_ready:merge_approved"] != "" {
+		t.Fatalf("checking Close on #920 must clear merge_ready:merge_approved, got %q", vals920["merge_ready:merge_approved"])
+	}
+	if _, ok := parseMergeApproval(vals920["merge_ready:close_queued"], "dddddddddddddddddddddddddddddddddddddddd"); ok {
+		t.Fatalf("expected Close flag to invalidate on newer head_sha")
+	}
+	_, closeHTML := c.get("/merge-ready?show=close")
+	for _, want := range []string{"#920", "Copy Agent Prompt (1 Merge · 1 Close)", "is-close-queued"} {
+		if !strings.Contains(closeHTML, want) {
+			t.Fatalf("GET /merge-ready?show=close missing %q", want)
+		}
+	}
+	_, bothPrompt := c.get("/merge-ready/approved-prompt")
+	for _, want := range []string{
+		"## Approved for Merge",
+		"- #910 — feat: batch kv cache compaction (https://github.com/o/r/pull/910)",
+		"Approved SHA: " + sha1,
+		"## Queued to Close",
+		"- #920 — perf: gb10 graph replay fast path (https://github.com/o/r/pull/920)",
+		"Head SHA: " + sha2,
+	} {
+		if !strings.Contains(bothPrompt, want) {
+			t.Fatalf("combined merge+close prompt missing %q;\ngot:\n%s", want, bothPrompt)
+		}
+	}
+
 	// 4. Send #920 to Test via the modal POST (stay=1, post_gh=1, note="Verify CUDA graph replay on GB10"):
 	//    - posts "Maintainer has requested testing: Verify CUDA graph replay on GB10" on GitHub
-	//    - clears Merge Approved on #920
+	//    - clears Merge Approved & Close on #920
 	//    - moves #920 OUT of Ready to merge and INTO Testing required (?show=testing)!
 	// Pause workspace so the queued Testing workflow stays active for inspection.
 	_ = e.st.SetMaintenanceMode(ws, true, derek)
@@ -2729,13 +2773,13 @@ func TestMergeApprovedAndSendToTestRequired(t *testing.T) {
 		t.Fatalf("PR #920 sent to testing must be removed from approved-prompt; got:\n%s", promptAfterTest)
 	}
 
-	// 5. Clear all remaining Merge Approved checkmarks via POST /merge-ready/approved-clear.
+	// 5. Clear all remaining Merge Approved / Close checkmarks via POST /merge-ready/approved-clear.
 	ccode, _, _ := c.post("/merge-ready/approved-clear", url.Values{"csrf": {c.csrf()}, "from": {"/merge-ready"}})
 	if ccode != http.StatusSeeOther {
 		t.Fatalf("POST /merge-ready/approved-clear: code=%d", ccode)
 	}
 	_, promptCleared := c.get("/merge-ready/approved-prompt")
-	if !strings.Contains(promptCleared, "No pull requests are currently marked Merge Approved.") {
+	if !strings.Contains(promptCleared, "No pull requests are currently marked Merge Approved or Close.") {
 		t.Fatalf("expected empty approved-prompt after clear; got:\n%s", promptCleared)
 	}
 

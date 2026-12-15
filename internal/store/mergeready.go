@@ -64,6 +64,7 @@ type MergeReadyItem struct {
 	OwnerBriefRaw         string // JSON cache in case_values['merge_ready:owner_brief']
 	PatchOverviewRaw      string // JSON cache in case_values['merge_ready:patch_overview'] (Ready-to-Merge plain-English overview)
 	MergeApprovedRaw      string // JSON in case_values['merge_ready:merge_approved'] (SHA-bound owner merge approval)
+	CloseQueuedRaw        string // JSON in case_values['merge_ready:close_queued'] (SHA-bound owner close selection)
 	TestingRequiredRaw    string // JSON in case_values['merge_ready:testing_required'] (SHA-bound maintainer testing request)
 	NeedsOwnerDecision    bool   // true when the latest review report flags missing owner/maintainer sign-off
 }
@@ -239,12 +240,12 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 	}
 	mqFresh := map[int]mqFreshness{}
 	vrows, err := s.ro().Query(`SELECT cv.case_uuid, cv.name,
-			CASE WHEN cv.name IN ('merge_ready:merge_approved','merge_ready:testing_required') THEN cv.value ELSE SUBSTR(cv.value, 1, 320) END
+			CASE WHEN cv.name IN ('merge_ready:merge_approved','merge_ready:close_queued','merge_ready:testing_required') THEN cv.value ELSE SUBSTR(cv.value, 1, 320) END
 		FROM case_values cv
 		JOIN cases c ON c.uuid = cv.case_uuid AND c.dry_run_of = 0
 		JOIN items i ON i.workspace_id = c.workspace_id AND i.number = c.number
 		WHERE c.workspace_id IN (`+placeholders+`) AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0
-		  AND cv.name IN ('merge_queue:review_summary','merge_queue:review_report','merge_queue:reviewed_sha','merge_queue:run_id','merge_queue:reviewed_at','merge_ready:owner_decision_sha','merge_ready:owner_brief','merge_ready:merge_approved','merge_ready:testing_required','re_review_summary','post_summary','re_review.summary','final_review.summary','re_review.report','final_review.report','re_review','final_review')`, args...)
+		  AND cv.name IN ('merge_queue:review_summary','merge_queue:review_report','merge_queue:reviewed_sha','merge_queue:run_id','merge_queue:reviewed_at','merge_ready:owner_decision_sha','merge_ready:owner_brief','merge_ready:merge_approved','merge_ready:close_queued','merge_ready:testing_required','re_review_summary','post_summary','re_review.summary','final_review.summary','re_review.report','final_review.report','re_review','final_review')`, args...)
 	if err == nil {
 		verdictMap := map[int]map[string]string{}
 		for vrows.Next() {
@@ -267,6 +268,7 @@ func (s *Store) MergeReadyPRs(workspaceIDs []int64) ([]MergeReadyItem, error) {
 			items[idx].OwnerDecisionSHA = strings.TrimSpace(vals["merge_ready:owner_decision_sha"])
 			items[idx].OwnerBriefRaw = strings.TrimSpace(vals["merge_ready:owner_brief"])
 			items[idx].MergeApprovedRaw = strings.TrimSpace(vals["merge_ready:merge_approved"])
+			items[idx].CloseQueuedRaw = strings.TrimSpace(vals["merge_ready:close_queued"])
 			items[idx].TestingRequiredRaw = strings.TrimSpace(vals["merge_ready:testing_required"])
 			if sha := strings.TrimSpace(vals["merge_queue:reviewed_sha"]); sha != "" {
 				var f mqFreshness
@@ -505,7 +507,7 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 			'merge_risk','merge_risk.confidence',
 			're_review.model','final_review.model',
 			'test_engineer.report','test_engineer.summary','test_engineer',
-			'rebase_requested_sha','merge_ready:followups','merge_ready:owner_decision_sha','merge_ready:owner_brief','merge_ready:patch_overview','merge_ready:merge_approved','merge_ready:testing_required'
+			'rebase_requested_sha','merge_ready:followups','merge_ready:owner_decision_sha','merge_ready:owner_brief','merge_ready:patch_overview','merge_ready:merge_approved','merge_ready:close_queued','merge_ready:testing_required'
 		)`, it.CaseUUID)
 	if err == nil {
 		for cvrows.Next() {
@@ -531,6 +533,7 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 	it.OwnerBriefRaw = strings.TrimSpace(vals["merge_ready:owner_brief"])
 	it.PatchOverviewRaw = strings.TrimSpace(vals["merge_ready:patch_overview"])
 	it.MergeApprovedRaw = strings.TrimSpace(vals["merge_ready:merge_approved"])
+	it.CloseQueuedRaw = strings.TrimSpace(vals["merge_ready:close_queued"])
 	it.TestingRequiredRaw = strings.TrimSpace(vals["merge_ready:testing_required"])
 
 	// 3. Matching completed non-session test_runs row on head_sha (excludes session=1 agent sandboxes

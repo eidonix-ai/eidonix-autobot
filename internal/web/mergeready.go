@@ -662,6 +662,9 @@ type mergeCard struct {
 	MergeApproved       bool   // true when a maintainer checked "Merge Approved" on HeadSHA
 	MergeApprovedBy     string // actor who marked Merge Approved on HeadSHA
 	MergeApprovedURL    string // POST endpoint to toggle Merge Approved
+	CloseQueued         bool   // true when a maintainer checked "Close" on HeadSHA
+	CloseQueuedBy       string // actor who marked Close on HeadSHA
+	CloseQueuedURL      string // POST endpoint to toggle Close
 	TestingRequired     bool   // true when PR is in "Testing Required" status (active test run or explicit maintainer hold)
 	TestingRequiredBy   string // actor who requested testing on HeadSHA
 	TestingRequiredNote string // maintainer's requested testing purpose/instructions
@@ -1949,6 +1952,15 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 	if mergeApproved && mergeAppRec != nil {
 		mergeApprovedBy = mergeAppRec.By
 	}
+	closeQRec, closeQueued := parseMergeApproval(it.CloseQueuedRaw, it.HeadSHA)
+	closeQueuedBy := ""
+	if closeQueued && closeQRec != nil {
+		closeQueuedBy = closeQRec.By
+	}
+	if mergeApproved {
+		closeQueued = false
+		closeQueuedBy = ""
+	}
 	card := mergeCard{
 		WorkspaceID:         it.WorkspaceID,
 		WorkspaceName:       it.WorkspaceName,
@@ -1972,6 +1984,9 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		MergeApproved:       mergeApproved && !testingRequired,
 		MergeApprovedBy:     mergeApprovedBy,
 		MergeApprovedURL:    fmt.Sprintf("%s/merge-ready/%d/merge-approve", ws.Path(), it.Number),
+		CloseQueued:         closeQueued && !testingRequired,
+		CloseQueuedBy:       closeQueuedBy,
+		CloseQueuedURL:      fmt.Sprintf("%s/merge-ready/%d/close-queue", ws.Path(), it.Number),
 		TestingRequired:     testingRequired,
 		TestingRequiredBy:   testingReqBy,
 		TestingRequiredNote: testingReqNote,
@@ -2247,7 +2262,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		decisionType = ""
 	}
 	show := strings.TrimSpace(q.Get("show"))
-	if show != "all" && show != "changes" && show != "stale" && show != "blocked" && show != "awaiting_ci" && show != "decisions" && show != "approved" && show != "testing" {
+	if show != "all" && show != "changes" && show != "stale" && show != "blocked" && show != "awaiting_ci" && show != "decisions" && show != "approved" && show != "close" && show != "testing" {
 		show = "ready"
 	}
 
@@ -2299,12 +2314,14 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 	}
 	gatesByKey := s.fetchPRGates(r.Context(), wsByID, readyCandidates, 400*time.Millisecond)
 
-	matchesStatus := func(verdict string, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, testingReq bool, mode string) bool {
+	matchesStatus := func(verdict string, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, closeQueued, testingReq bool, mode string) bool {
 		switch mode {
 		case "ready":
 			return verdict == "ready" && !stale && !ghBlocked && !testingReq
 		case "approved":
 			return mergeApproved && !testingReq
+		case "close":
+			return closeQueued && !testingReq
 		case "testing":
 			return testingReq
 		case "awaiting_ci":
@@ -2350,7 +2367,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 
 	// Phase 1: compute tab counts, repo counts, and tag facets from the lightweight batch rows
 	// (zero scratchpad reads, zero Goldmark rendering on filtered-out PRs).
-	var freshReadyCount, mergeApprovedCount, testingRequiredCount, awaitingCICount, blockedCount, staleReadyCount, changesCount, allCount int
+	var freshReadyCount, mergeApprovedCount, closeQueuedCount, testingRequiredCount, awaitingCICount, blockedCount, staleReadyCount, changesCount, allCount int
 	var pendingTestItems []store.MergeReadyItem
 	var ownerDecisionItems []store.MergeReadyItem
 	repoCounts := map[string]int{}
@@ -2398,10 +2415,14 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			}
 		}
 		_, mergeApproved := parseMergeApproval(it.MergeApprovedRaw, it.HeadSHA)
+		_, closeQueued := parseMergeApproval(it.CloseQueuedRaw, it.HeadSHA)
+		if mergeApproved {
+			closeQueued = false
+		}
 		_, testingReq := isTestingRequired(it, tOut)
 		inDecisions := needsTestDecision || needsOwner
 
-		if ((searchQ != "" && matchesSearch) || (searchQ == "" && ((show == "decisions" && inDecisions) || matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, testingReq, show)))) && hasLabel(it.Labels, filterLabel) {
+		if ((searchQ != "" && matchesSearch) || (searchQ == "" && ((show == "decisions" && inDecisions) || matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, closeQueued, testingReq, show)))) && hasLabel(it.Labels, filterLabel) {
 			repoCounts[it.WorkspaceName]++
 		}
 		if filterWS != "" && !strings.EqualFold(it.WorkspaceName, filterWS) {
@@ -2414,6 +2435,9 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			}
 			if mergeApproved && !testingReq {
 				mergeApprovedCount++
+			}
+			if closeQueued && !testingReq {
+				closeQueuedCount++
 			}
 			if verdict == "ready" && !stale && !ghBlocked && !testingReq {
 				freshReadyCount++
@@ -2437,7 +2461,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			if !matchesSearch {
 				continue
 			}
-		} else if !matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, testingReq, show) {
+		} else if !matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, closeQueued, testingReq, show) {
 			continue
 		}
 		for _, l := range it.Labels {
@@ -2887,6 +2911,8 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		"PendingTests":           pendingTestCards,
 		"FreshReadyCount":        freshReadyCount,
 		"MergeApprovedCount":     mergeApprovedCount,
+		"CloseQueuedCount":       closeQueuedCount,
+		"BatchActionCount":       mergeApprovedCount + closeQueuedCount,
 		"TestingRequiredCount":   testingRequiredCount,
 		"DecisionsCount":         decisionsCount,
 		"AwaitingCICount":        awaitingCICount,
@@ -2896,6 +2922,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		"AllCount":               allCount,
 		"ReadyTabURL":            mergeFilterURL(basePath, "ready", filterWS, filterLabel, ""),
 		"ApprovedTabURL":         mergeFilterURL(basePath, "approved", filterWS, filterLabel, ""),
+		"CloseTabURL":            mergeFilterURL(basePath, "close", filterWS, filterLabel, ""),
 		"TestingTabURL":          mergeFilterURL(basePath, "testing", filterWS, filterLabel, ""),
 		"DecisionsTabURL":        mergeFilterURL(basePath, "decisions", filterWS, filterLabel, ""),
 		"AwaitingCITabURL":     mergeFilterURL(basePath, "awaiting_ci", filterWS, filterLabel, ""),
@@ -3310,9 +3337,10 @@ func (s *Server) sendPRToTesting(w http.ResponseWriter, r *http.Request) {
 			if b, merr := json.Marshal(rec); merr == nil {
 				_ = s.st.SetCaseValue(caseUUID, "merge_ready:testing_required", string(b), "testing_required")
 			}
-			// Clear any prior Merge Approved checkmark when sending a PR back to testing so
-			// it cannot remain in a batch merge prompt before verification finishes.
+			// Clear any prior Merge Approved / Close checkmark when sending a PR back to testing so
+			// it cannot remain in a batch merge/close prompt before verification finishes.
 			_ = s.st.SetCaseValue(caseUUID, "merge_ready:merge_approved", "", "merge_approved")
+			_ = s.st.SetCaseValue(caseUUID, "merge_ready:close_queued", "", "close_queued")
 		}
 		if stay || wantJSON || note != "" {
 			shortSHA := sha

@@ -241,6 +241,7 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/approved-clear", s.auth(s.clearMergeApprovedWorkspace))
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/merge", s.auth(s.mergePR))
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/merge-approve", s.auth(s.toggleMergeApproved))
+	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/close-queue", s.auth(s.toggleCloseQueued))
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/close", s.auth(s.closePR))
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/rework", s.auth(s.requestReworkPR))
 	s.mux.Handle("POST /w/{owner}/{repo}/merge-ready/{number}/rebase", s.auth(s.askAuthorToRebase))

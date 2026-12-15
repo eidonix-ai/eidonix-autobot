@@ -401,7 +401,7 @@
     });
   })();
 
-  (function wireMergeApproved() {
+  (function wireBatchActions() {
     const bar = document.querySelector('[data-approved-bar]');
     const copyBtn = document.querySelector('[data-approved-copy]');
     const previewBtn = document.querySelector('[data-approved-preview]');
@@ -414,20 +414,34 @@
     const modalClose = dlg ? dlg.querySelector('[data-approved-modal-close]') : null;
     const clearBtn = dlg ? dlg.querySelector('[data-approved-clear]') : null;
 
-    function currentApprovedCount() {
-      const el = document.querySelector('[data-approved-count="btn"]') || document.querySelector('[data-approved-count="tab"]');
-      if (!el) return 0;
-      const m = (el.textContent || '').match(/\d+/);
-      return m ? parseInt(m[0], 10) : 0;
+    let mergeCount = bar ? Math.max(0, parseInt(bar.dataset.mergeCount || '0', 10) || 0) : 0;
+    let closeCount = bar ? Math.max(0, parseInt(bar.dataset.closeCount || '0', 10) || 0) : 0;
+
+    function formatCopyBtnLabel(mc, cc) {
+      if (mc > 0 && cc > 0) {
+        return 'Copy Agent Prompt (' + mc + ' Merge · ' + cc + ' Close)';
+      }
+      if (cc > 0) {
+        return 'Copy Agent Prompt for Closes (' + cc + ')';
+      }
+      return 'Copy Agent Prompt for Approved Merges (' + mc + ')';
     }
 
-    function setApprovedCount(next) {
-      const n = Math.max(0, next);
-      const btnCount = document.querySelector('[data-approved-count="btn"]');
-      if (btnCount) btnCount.textContent = String(n);
-      const tabCount = document.querySelector('[data-approved-count="tab"]');
-      if (tabCount) tabCount.textContent = '(' + n + ')';
-      if (bar) bar.hidden = n === 0;
+    function syncCounts(nextMerge, nextClose) {
+      mergeCount = Math.max(0, nextMerge);
+      closeCount = Math.max(0, nextClose);
+      if (bar) {
+        bar.dataset.mergeCount = String(mergeCount);
+        bar.dataset.closeCount = String(closeCount);
+        bar.hidden = (mergeCount + closeCount) === 0;
+      }
+      const mergeTab = document.querySelector('[data-approved-count="tab"]');
+      if (mergeTab) mergeTab.textContent = '(' + mergeCount + ')';
+      const closeTab = document.querySelector('[data-close-count="tab"]');
+      if (closeTab) closeTab.textContent = '(' + closeCount + ')';
+      if (copyBtn && !copyBtn.disabled) {
+        copyBtn.textContent = formatCopyBtnLabel(mergeCount, closeCount);
+      }
     }
 
     function setModalStatus(msg, tone) {
@@ -454,29 +468,36 @@
       return Promise.reject(new Error('Clipboard API unavailable'));
     }
 
+    function applyServerCounts(data) {
+      if (data && typeof data.merge_count === 'number' && typeof data.close_count === 'number') {
+        syncCounts(data.merge_count, data.close_count);
+      } else if (data && typeof data.count === 'number') {
+        syncCounts(data.count, closeCount);
+      }
+    }
+
     function openPreviewModal(promptURL, preloaded) {
       if (!dlg || !modalText) return;
       setModalStatus('', '');
       if (preloaded && typeof preloaded.prompt === 'string') {
         modalText.value = preloaded.prompt;
-        if (typeof preloaded.count === 'number') setApprovedCount(preloaded.count);
+        applyServerCounts(preloaded);
         dlg.showModal();
         modalText.focus();
-        modalText.select();
         return;
       }
-      modalText.value = 'Loading approved PRs…';
+      modalText.value = 'Loading queued PRs…';
       dlg.showModal();
       fetchPrompt(promptURL)
         .then(function (res) {
           const data = res.data || {};
           if (res.redirected || !res.ok || data.ok !== true) {
-            setModalStatus(res.redirected ? 'Your session expired — please reload and sign in again.' : (data.error || res.plainErr || 'Could not load approved merges prompt.'), 'bad');
+            setModalStatus(res.redirected ? 'Your session expired — please reload and sign in again.' : (data.error || res.plainErr || 'Could not load queued agent prompt.'), 'bad');
             modalText.value = '';
             return;
           }
           modalText.value = data.prompt || '';
-          if (typeof data.count === 'number') setApprovedCount(data.count);
+          applyServerCounts(data);
         })
         .catch(function (err) {
           setModalStatus((err && err.message) ? err.message : 'Network error loading prompt.', 'bad');
@@ -484,79 +505,139 @@
         });
     }
 
-    document.querySelectorAll('input[data-merge-approve]').forEach(function (cb) {
-      cb.addEventListener('change', function () {
-        const want = cb.checked;
-        const card = cb.closest('[data-pr-card]');
-        const toggle = cb.closest('.sc-approve-toggle');
-        const byEl = toggle ? toggle.querySelector('[data-approve-by]') : null;
-        const errEl = card ? card.querySelector('[data-approve-err]') : null;
-        if (errEl) {
-          errEl.hidden = true;
-          errEl.textContent = '';
-        }
-        cb.disabled = true;
+    function clearToggleVisual(cb, toggleSel, bySel, cardClass) {
+      if (!cb) return;
+      cb.checked = false;
+      const t = cb.closest(toggleSel);
+      if (t) t.classList.remove('is-checked');
+      const byEl = t ? t.querySelector(bySel) : null;
+      if (byEl) { byEl.textContent = ''; byEl.hidden = true; }
+      const card = cb.closest('[data-pr-card]');
+      if (card) card.classList.remove(cardClass);
+    }
 
-        const params = new URLSearchParams();
-        params.set('csrf', cb.dataset.csrf || '');
-        params.set('sha', cb.dataset.sha || '');
-        params.set('approved', want ? '1' : '0');
+    function wireBatchCheckbox(opts) {
+      document.querySelectorAll(opts.selector).forEach(function (cb) {
+        cb.addEventListener('change', function () {
+          const want = cb.checked;
+          const card = cb.closest('[data-pr-card]');
+          const toggle = cb.closest(opts.toggleSel);
+          const byEl = toggle ? toggle.querySelector(opts.bySel) : null;
+          const otherCb = card ? card.querySelector(opts.otherSelector) : null;
+          const errEl = card ? card.querySelector('[data-approve-err]') : null;
+          if (errEl) {
+            errEl.hidden = true;
+            errEl.textContent = '';
+          }
+          cb.disabled = true;
+          if (otherCb) otherCb.disabled = true;
 
-        fetch(cb.dataset.url || '', {
-          method: 'POST',
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-          },
-          body: params.toString(),
-        })
-          .then(parseActionResponse)
-          .then(function (res) {
-            cb.disabled = false;
-            const data = res.data || {};
-            if (res.redirected || !res.ok || data.ok !== true) {
+          const params = new URLSearchParams();
+          params.set('csrf', cb.dataset.csrf || '');
+          params.set('sha', cb.dataset.sha || '');
+          params.set(opts.paramName, want ? '1' : '0');
+
+          fetch(cb.dataset.url || '', {
+            method: 'POST',
+            headers: {
+              Accept: 'application/json',
+              'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+            },
+            body: params.toString(),
+          })
+            .then(parseActionResponse)
+            .then(function (res) {
+              cb.disabled = false;
+              if (otherCb) otherCb.disabled = false;
+              const data = res.data || {};
+              if (res.redirected || !res.ok || data.ok !== true) {
+                cb.checked = !want;
+                if (errEl) {
+                  errEl.hidden = false;
+                  errEl.textContent = res.redirected
+                    ? 'Your session expired — please reload the page and sign in again.'
+                    : (data.error || res.plainErr || ('Could not update ' + opts.label + ' (HTTP ' + res.status + ').'));
+                }
+                return;
+              }
+              const isOn = !!data[opts.respKey];
+              const hadOther = !!(otherCb && otherCb.checked) || !!data.cleared_other;
+              if (toggle) toggle.classList.toggle('is-checked', isOn);
+              if (card) card.classList.toggle(opts.cardClass, isOn);
+              if (byEl) {
+                if (isOn && data.by) {
+                  byEl.textContent = '· ' + data.by;
+                  byEl.hidden = false;
+                } else {
+                  byEl.textContent = '';
+                  byEl.hidden = true;
+                }
+              }
+              if (isOn && otherCb) {
+                clearToggleVisual(otherCb, opts.otherToggleSel, opts.otherBySel, opts.otherCardClass);
+              }
+              if (opts.kind === 'merge') {
+                syncCounts(mergeCount + (isOn ? 1 : -1), closeCount - (isOn && hadOther ? 1 : 0));
+              } else {
+                syncCounts(mergeCount - (isOn && hadOther ? 1 : 0), closeCount + (isOn ? 1 : -1));
+              }
+              if ((!isOn && activeShow === opts.tabShow) || (isOn && hadOther && activeShow === opts.otherTabShow)) {
+                if (card) {
+                  card.classList.add('sc-card-hiding');
+                  window.setTimeout(function () { card.remove(); }, 180);
+                }
+              }
+            })
+            .catch(function (err) {
+              cb.disabled = false;
+              if (otherCb) otherCb.disabled = false;
               cb.checked = !want;
               if (errEl) {
                 errEl.hidden = false;
-                errEl.textContent = res.redirected
-                  ? 'Your session expired — please reload the page and sign in again.'
-                  : (data.error || res.plainErr || ('Could not update Merge Approved (HTTP ' + res.status + ').'));
+                errEl.textContent = (err && err.message) ? err.message : ('Network error updating ' + opts.label + '.');
               }
-              return;
-            }
-            const isApproved = !!data.approved;
-            if (toggle) toggle.classList.toggle('is-checked', isApproved);
-            if (card) card.classList.toggle('is-merge-approved', isApproved);
-            if (byEl) {
-              if (isApproved && data.by) {
-                byEl.textContent = '· ' + data.by;
-                byEl.hidden = false;
-              } else {
-                byEl.textContent = '';
-                byEl.hidden = true;
-              }
-            }
-            setApprovedCount(currentApprovedCount() + (isApproved ? 1 : -1));
-            if (!isApproved && activeShow === 'approved' && card) {
-              card.classList.add('sc-card-hiding');
-              window.setTimeout(function () { card.remove(); }, 180);
-            }
-          })
-          .catch(function (err) {
-            cb.disabled = false;
-            cb.checked = !want;
-            if (errEl) {
-              errEl.hidden = false;
-              errEl.textContent = (err && err.message) ? err.message : 'Network error updating Merge Approved.';
-            }
-          });
+            });
+        });
       });
+    }
+
+    wireBatchCheckbox({
+      kind: 'merge',
+      label: 'Merge Approved',
+      selector: 'input[data-merge-approve]',
+      toggleSel: '.sc-approve-toggle',
+      bySel: '[data-approve-by]',
+      cardClass: 'is-merge-approved',
+      paramName: 'approved',
+      respKey: 'approved',
+      tabShow: 'approved',
+      otherSelector: 'input[data-close-queue]',
+      otherToggleSel: '.sc-close-toggle',
+      otherBySel: '[data-close-by]',
+      otherCardClass: 'is-close-queued',
+      otherTabShow: 'close',
+    });
+
+    wireBatchCheckbox({
+      kind: 'close',
+      label: 'Close',
+      selector: 'input[data-close-queue]',
+      toggleSel: '.sc-close-toggle',
+      bySel: '[data-close-by]',
+      cardClass: 'is-close-queued',
+      paramName: 'closed',
+      respKey: 'closed',
+      tabShow: 'close',
+      otherSelector: 'input[data-merge-approve]',
+      otherToggleSel: '.sc-approve-toggle',
+      otherBySel: '[data-approve-by]',
+      otherCardClass: 'is-merge-approved',
+      otherTabShow: 'approved',
     });
 
     if (copyBtn) {
       copyBtn.addEventListener('click', function () {
         const promptURL = copyBtn.dataset.promptUrl || '';
-        const origHTML = copyBtn.innerHTML;
         copyBtn.disabled = true;
         fetchPrompt(promptURL)
           .then(function (res) {
@@ -566,8 +647,8 @@
               openPreviewModal(promptURL, null);
               return;
             }
-            const count = typeof data.count === 'number' ? data.count : currentApprovedCount();
-            setApprovedCount(count);
+            applyServerCounts(data);
+            const count = typeof data.count === 'number' ? data.count : (mergeCount + closeCount);
             if (!count || !data.prompt) {
               copyBtn.disabled = false;
               openPreviewModal(promptURL, data);
@@ -577,9 +658,8 @@
               .then(function () {
                 copyBtn.textContent = '✓ Copied prompt (' + count + ' ' + (count === 1 ? 'PR' : 'PRs') + ')';
                 window.setTimeout(function () {
-                  copyBtn.innerHTML = origHTML;
-                  setApprovedCount(count);
                   copyBtn.disabled = false;
+                  copyBtn.textContent = formatCopyBtnLabel(mergeCount, closeCount);
                 }, 2000);
               })
               .catch(function () {
@@ -626,7 +706,7 @@
     }
     if (clearBtn) {
       clearBtn.addEventListener('click', function () {
-        if (!window.confirm('Clear the Merge Approved checkmark from all approved PRs in this view?')) {
+        if (!window.confirm('Clear all Merge Approved and Close checkmarks in this view?')) {
           return;
         }
         clearBtn.disabled = true;
@@ -646,28 +726,26 @@
             clearBtn.disabled = false;
             const data = res.data || {};
             if (res.redirected || !res.ok || data.ok !== true) {
-              setModalStatus(data.error || res.plainErr || 'Could not clear approvals.', 'bad');
+              setModalStatus(data.error || res.plainErr || 'Could not clear queued actions.', 'bad');
               return;
             }
             document.querySelectorAll('input[data-merge-approve]').forEach(function (cb) {
-              cb.checked = false;
-              const toggle = cb.closest('.sc-approve-toggle');
-              if (toggle) toggle.classList.remove('is-checked');
-              const byEl = toggle ? toggle.querySelector('[data-approve-by]') : null;
-              if (byEl) { byEl.textContent = ''; byEl.hidden = true; }
+              clearToggleVisual(cb, '.sc-approve-toggle', '[data-approve-by]', 'is-merge-approved');
               const card = cb.closest('[data-pr-card]');
-              if (card) {
-                card.classList.remove('is-merge-approved');
-                if (activeShow === 'approved') card.remove();
-              }
+              if (card && activeShow === 'approved') card.remove();
             });
-            setApprovedCount(0);
-            if (modalText) modalText.value = 'No pull requests are currently marked Merge Approved.';
-            setModalStatus(data.message || 'Cleared all approvals.', 'ok');
+            document.querySelectorAll('input[data-close-queue]').forEach(function (cb) {
+              clearToggleVisual(cb, '.sc-close-toggle', '[data-close-by]', 'is-close-queued');
+              const card = cb.closest('[data-pr-card]');
+              if (card && activeShow === 'close') card.remove();
+            });
+            syncCounts(0, 0);
+            if (modalText) modalText.value = 'No pull requests are currently marked Merge Approved or Close.';
+            setModalStatus(data.message || 'Cleared all queued selections.', 'ok');
           })
           .catch(function (err) {
             clearBtn.disabled = false;
-            setModalStatus((err && err.message) ? err.message : 'Network error clearing approvals.', 'bad');
+            setModalStatus((err && err.message) ? err.message : 'Network error clearing queued selections.', 'bad');
           });
       });
     }

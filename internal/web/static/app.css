@@ -893,14 +893,19 @@ dialog.mr-modal::backdrop { background: rgba(0, 0, 0, 0.58); backdrop-filter: bl
 .mr-copy-btn { padding: 0.42rem 0.85rem; font-size: 0.86rem; font-weight: 600; border-radius: 6px; cursor: pointer; }
 .mr-preview-btn { padding: 0.4rem 0.7rem; font-size: 0.84rem; font-weight: 600; border-radius: 6px; cursor: pointer; }
 article.scorecard.is-merge-approved { border-color: color-mix(in srgb, #2ea043 60%, var(--line)); box-shadow: inset 3px 0 0 #2ea043; }
+article.scorecard.is-close-queued { border-color: color-mix(in srgb, #da3633 65%, var(--line)); box-shadow: inset 3px 0 0 #da3633; }
 article.scorecard.sc-card-hiding { opacity: 0; transform: translateY(-4px); transition: opacity 0.18s ease, transform 0.18s ease; pointer-events: none; }
-.sc-approve-toggle { display: inline-flex; align-items: center; gap: 0.42rem; padding: 0.4rem 0.78rem; border-radius: 6px;
+.sc-approve-toggle, .sc-close-toggle { display: inline-flex; align-items: center; gap: 0.42rem; padding: 0.4rem 0.78rem; border-radius: 6px;
   border: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 0.86rem; font-weight: 600;
   cursor: pointer; user-select: none; transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease; }
 .sc-approve-toggle:hover { border-color: #2ea043; }
 .sc-approve-toggle input[type="checkbox"] { margin: 0; width: 1rem; height: 1rem; accent-color: #2ea043; cursor: pointer; }
 .sc-approve-toggle.is-checked,
 .sc-approve-toggle:has(input:checked) { border-color: color-mix(in srgb, #2ea043 65%, var(--line)); background: color-mix(in srgb, #2ea043 16%, var(--panel)); color: #3fb950; }
+.sc-close-toggle:hover { border-color: #da3633; color: #f85149; }
+.sc-close-toggle input[type="checkbox"] { margin: 0; width: 1rem; height: 1rem; accent-color: #da3633; cursor: pointer; }
+.sc-close-toggle.is-checked,
+.sc-close-toggle:has(input:checked) { border-color: color-mix(in srgb, #da3633 70%, var(--line)); background: color-mix(in srgb, #da3633 18%, var(--panel)); color: #f85149; }
 .sc-approve-by { font-size: 0.76rem; font-weight: 500; color: var(--muted); }
 .sc-approve-by[hidden] { display: none; }
 .sc-approve-err { margin: 0; padding: 0.35rem 1.05rem 0.6rem; font-size: 0.82rem; color: #f87171; }

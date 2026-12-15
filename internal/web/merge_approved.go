@@ -12,9 +12,10 @@ import (
 	"github.com/eidonix-ai/autobot/internal/store"
 )
 
-// mergeApprovalRecord is stored in case_values['merge_ready:merge_approved'] and binds a
-// maintainer's "Merge Approved" checkmark to the exact commit SHA they approved so any newly
-// pushed commit automatically invalidates the approval.
+// mergeApprovalRecord is stored in case_values['merge_ready:merge_approved'] or
+// case_values['merge_ready:close_queued'] and binds a maintainer's batch selection ("Merge Approved"
+// or "Close") to the exact commit SHA they reviewed so any newly pushed commit automatically
+// invalidates the selection.
 type mergeApprovalRecord struct {
 	SHA string `json:"sha"`
 	By  string `json:"by"`
@@ -38,7 +39,19 @@ func parseMergeApproval(raw, headSHA string) (*mergeApprovalRecord, bool) {
 
 // toggleMergeApproved handles POST /w/{owner}/{repo}/merge-ready/{number}/merge-approve to mark
 // or unmark an open PR at its current head SHA as "Merge Approved" for batch agent merging.
+// Marking a PR "Merge Approved" automatically clears any prior "Close" flag on that PR.
 func (s *Server) toggleMergeApproved(w http.ResponseWriter, r *http.Request) {
+	s.toggleBatchAction(w, r, "merge_approved")
+}
+
+// toggleCloseQueued handles POST /w/{owner}/{repo}/merge-ready/{number}/close-queue to mark
+// or unmark an open PR at its current head SHA as "Close" for batch agent closing.
+// Marking a PR "Close" automatically clears any prior "Merge Approved" flag on that PR.
+func (s *Server) toggleCloseQueued(w http.ResponseWriter, r *http.Request) {
+	s.toggleBatchAction(w, r, "close_queued")
+}
+
+func (s *Server) toggleBatchAction(w http.ResponseWriter, r *http.Request, kind string) {
 	ws, ok := s.openWorkspace(w, r)
 	if !ok {
 		return
@@ -50,8 +63,27 @@ func (s *Server) toggleMergeApproved(w http.ResponseWriter, r *http.Request) {
 	}
 	wantJSON := wantsJSON(r)
 	back := safeReturnPath(r.PostForm.Get("from"), ws.Path()+"/merge-ready")
-	approvedStr := strings.ToLower(strings.TrimSpace(r.PostForm.Get("approved")))
-	approved := approvedStr == "1" || approvedStr == "true" || approvedStr == "on" || approvedStr == "yes"
+
+	isClose := kind == "close_queued"
+	key := "merge_ready:merge_approved"
+	otherKey := "merge_ready:close_queued"
+	label := "Merge Approved"
+	valParam := r.PostForm.Get("approved")
+	if isClose {
+		key = "merge_ready:close_queued"
+		otherKey = "merge_ready:merge_approved"
+		label = "Close"
+		valParam = r.PostForm.Get("closed")
+		if strings.TrimSpace(valParam) == "" {
+			valParam = r.PostForm.Get("close")
+		}
+		if strings.TrimSpace(valParam) == "" {
+			valParam = r.PostForm.Get("approved")
+		}
+	}
+	vStr := strings.ToLower(strings.TrimSpace(valParam))
+	enabled := vStr == "1" || vStr == "true" || vStr == "on" || vStr == "yes"
+
 	headSHA := strings.TrimSpace(r.PostForm.Get("sha"))
 	if headSHA == "" {
 		if meta, merr := s.st.ItemMeta(ws.ID, num); merr == nil && meta != nil {
@@ -75,9 +107,10 @@ func (s *Server) toggleMergeApproved(w http.ResponseWriter, r *http.Request) {
 		shortSHA = shortSHA[:7]
 	}
 
-	if approved {
+	clearedOther := false
+	if enabled {
 		if headSHA == "" {
-			msg := "Cannot mark Merge Approved without a known commit SHA — sync from GitHub first."
+			msg := fmt.Sprintf("Cannot mark %s without a known commit SHA — sync from GitHub first.", label)
 			if wantJSON {
 				writeDecisionJSON(w, http.StatusBadRequest, map[string]any{"error": msg})
 				return
@@ -85,9 +118,14 @@ func (s *Server) toggleMergeApproved(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, appendQueryParam(back, "error", msg), http.StatusSeeOther)
 			return
 		}
+		if vals, verr := s.st.CaseValues(c.UUID); verr == nil {
+			if _, hadOther := parseMergeApproval(vals[otherKey], headSHA); hadOther {
+				clearedOther = true
+			}
+		}
 		rec := mergeApprovalRecord{SHA: headSHA, By: actor, At: nowUnix}
 		b, _ := json.Marshal(rec)
-		if err := s.st.SetCaseValue(c.UUID, "merge_ready:merge_approved", string(b), "merge_approved"); err != nil {
+		if err := s.st.SetCaseValue(c.UUID, key, string(b), kind); err != nil {
 			if wantJSON {
 				writeDecisionJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 				return
@@ -95,9 +133,11 @@ func (s *Server) toggleMergeApproved(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, appendQueryParam(back, "error", err.Error()), http.StatusSeeOther)
 			return
 		}
-		_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("marked pull request #%d as Merge Approved (commit %s)", num, shortSHA))
+		// Enforce strict mutual exclusion between Merge Approved and Close.
+		_ = s.st.SetCaseValue(c.UUID, otherKey, "", kind)
+		_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("marked pull request #%d as %s (commit %s)", num, label, shortSHA))
 	} else {
-		if err := s.st.SetCaseValue(c.UUID, "merge_ready:merge_approved", "", "merge_approved"); err != nil {
+		if err := s.st.SetCaseValue(c.UUID, key, "", kind); err != nil {
 			if wantJSON {
 				writeDecisionJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 				return
@@ -105,22 +145,28 @@ func (s *Server) toggleMergeApproved(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, appendQueryParam(back, "error", err.Error()), http.StatusSeeOther)
 			return
 		}
-		_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("cleared Merge Approved on pull request #%d", num))
+		_ = s.st.AddEvent(ws.ID, me(r), fmt.Sprintf("cleared %s on pull request #%d", label, num))
 	}
 
 	if wantJSON {
-		writeDecisionJSON(w, http.StatusOK, map[string]any{
-			"ok":       true,
-			"approved": approved,
-			"by":       actor,
-			"sha":      headSHA,
-			"short":    shortSHA,
-		})
+		resp := map[string]any{
+			"ok":            true,
+			"by":            actor,
+			"sha":           headSHA,
+			"short":         shortSHA,
+			"cleared_other": clearedOther,
+		}
+		if isClose {
+			resp["closed"] = enabled
+		} else {
+			resp["approved"] = enabled
+		}
+		writeDecisionJSON(w, http.StatusOK, resp)
 		return
 	}
-	msg := fmt.Sprintf("Cleared Merge Approved on %s #%d.", discordRepoPrefix(ws.Name), num)
-	if approved {
-		msg = fmt.Sprintf("Marked %s #%d as Merge Approved (%s).", discordRepoPrefix(ws.Name), num, shortSHA)
+	msg := fmt.Sprintf("Cleared %s on %s #%d.", label, discordRepoPrefix(ws.Name), num)
+	if enabled {
+		msg = fmt.Sprintf("Marked %s #%d as %s (%s).", discordRepoPrefix(ws.Name), num, label, shortSHA)
 	}
 	http.Redirect(w, r, appendQueryParam(back, "notice", msg), http.StatusSeeOther)
 }
@@ -157,6 +203,7 @@ type approvedMergeEntry struct {
 	rec     *mergeApprovalRecord
 	files   []string
 	risk    string
+	verdict string
 	summary string
 }
 
@@ -176,16 +223,18 @@ func (s *Server) serveApprovedMergesPrompt(w http.ResponseWriter, r *http.Reques
 	}
 
 	var approved []approvedMergeEntry
+	var closes []approvedMergeEntry
 	for _, it := range rawItems {
-		rec, ok := parseMergeApproval(it.MergeApprovedRaw, it.HeadSHA)
-		if !ok {
-			continue
-		}
 		if _, testingReq := isTestingRequired(it, testOutcomeForItem(it)); testingReq {
 			continue
 		}
+		mergeRec, isMerge := parseMergeApproval(it.MergeApprovedRaw, it.HeadSHA)
+		closeRec, isClose := parseMergeApproval(it.CloseQueuedRaw, it.HeadSHA)
+		if !isMerge && !isClose {
+			continue
+		}
 		_ = s.st.EnrichMergeReadyItem(&it)
-		files, _ := s.st.ItemFilePaths(it.WorkspaceID, it.Number, 40)
+		_, vlabel := effectiveMergeVerdict(it)
 		riskLbl, _ := formatMergeRisk(it.MergeRisk)
 		if pr := parsePostReviewRisk(it.ReviewSummary, it.ReviewReport); pr != "" {
 			riskLbl, _ = formatMergeRisk(pr)
@@ -194,21 +243,38 @@ func (s *Server) serveApprovedMergesPrompt(w http.ResponseWriter, r *http.Reques
 			riskLbl = "Unspecified"
 		}
 		summary := ""
-		if co, ok := parseCachedPatchOverview(it.PatchOverviewRaw, it.HeadSHA); ok {
-			summary = firstSummaryParagraph(co.Markdown)
-		}
-		if summary == "" {
-			_, motMD := parseExploreBackground(it.ExploreSummary)
+		if isClose {
 			recMD := extractRecommendationMD(it.ReviewSummary, it.ReviewReport)
-			summary = plainPurpose(motMD, recMD)
+			summary = plainPurpose(recMD, "")
+		} else {
+			if co, ok := parseCachedPatchOverview(it.PatchOverviewRaw, it.HeadSHA); ok {
+				summary = firstSummaryParagraph(co.Markdown)
+			}
+			if summary == "" {
+				_, motMD := parseExploreBackground(it.ExploreSummary)
+				recMD := extractRecommendationMD(it.ReviewSummary, it.ReviewReport)
+				summary = plainPurpose(motMD, recMD)
+			}
 		}
-		approved = append(approved, approvedMergeEntry{
-			it:      it,
-			rec:     rec,
-			files:   files,
-			risk:    riskLbl,
-			summary: summary,
-		})
+		if isMerge {
+			files, _ := s.st.ItemFilePaths(it.WorkspaceID, it.Number, 40)
+			approved = append(approved, approvedMergeEntry{
+				it:      it,
+				rec:     mergeRec,
+				files:   files,
+				risk:    riskLbl,
+				verdict: vlabel,
+				summary: summary,
+			})
+		} else if isClose {
+			closes = append(closes, approvedMergeEntry{
+				it:      it,
+				rec:     closeRec,
+				risk:    riskLbl,
+				verdict: vlabel,
+				summary: summary,
+			})
+		}
 	}
 
 	riskRank := func(r string) int {
@@ -239,13 +305,22 @@ func (s *Server) serveApprovedMergesPrompt(w http.ResponseWriter, r *http.Reques
 		}
 		return a.it.Number - b.it.Number
 	})
+	slices.SortStableFunc(closes, func(a, b approvedMergeEntry) int {
+		if c := strings.Compare(strings.ToLower(a.it.WorkspaceName), strings.ToLower(b.it.WorkspaceName)); c != 0 {
+			return c
+		}
+		return a.it.Number - b.it.Number
+	})
 
-	prompt := buildApprovedMergesAgentPrompt(approved, s.clockNow().UTC())
+	prompt := buildBatchActionsAgentPrompt(approved, closes, s.clockNow().UTC())
+	total := len(approved) + len(closes)
 	if wantsJSON(r) {
 		writeDecisionJSON(w, http.StatusOK, map[string]any{
-			"ok":     true,
-			"count":  len(approved),
-			"prompt": prompt,
+			"ok":          true,
+			"count":       total,
+			"merge_count": len(approved),
+			"close_count": len(closes),
+			"prompt":      prompt,
 		})
 		return
 	}
@@ -264,31 +339,73 @@ func firstSummaryParagraph(md string) string {
 	return truncateText(cleanInlineMD(md), 260)
 }
 
-func buildApprovedMergesAgentPrompt(entries []approvedMergeEntry, _ time.Time) string {
-	if len(entries) == 0 {
-		return "No pull requests are currently marked Merge Approved."
+func buildApprovedMergesAgentPrompt(entries []approvedMergeEntry, now time.Time) string {
+	return buildBatchActionsAgentPrompt(entries, nil, now)
+}
+
+func buildBatchActionsAgentPrompt(merges, closes []approvedMergeEntry, _ time.Time) string {
+	if len(merges) == 0 && len(closes) == 0 {
+		return "No pull requests are currently marked Merge Approved or Close."
 	}
 	var b strings.Builder
-	b.WriteString("I have approved the following PRs for merging into their respective repositories. Determine the best order to merge them cleanly (minimizing conflicts), verify each PR's head commit still matches the approved SHA below before merging, and apply the merges for me.\n")
+	switch {
+	case len(merges) > 0 && len(closes) > 0:
+		b.WriteString("I have queued the following PRs across their respective repositories to be merged or closed. For the Approved for Merge list, determine the best order to merge them cleanly (minimizing conflicts), verify each PR's head commit still matches the approved SHA below before merging, and apply the merges for me. For the Queued to Close list, verify each PR's head commit still matches the listed SHA and close them with a concise, polite closing comment explaining why.\n")
+	case len(merges) > 0:
+		b.WriteString("I have approved the following PRs for merging into their respective repositories. Determine the best order to merge them cleanly (minimizing conflicts), verify each PR's head commit still matches the approved SHA below before merging, and apply the merges for me.\n")
+	default:
+		b.WriteString("I have queued the following PRs to be closed in their respective repositories. Verify each PR's head commit still matches the listed SHA below (skip any with new commits since review), and close them for me with a concise, polite closing comment explaining why.\n")
+	}
 
-	curRepo := ""
-	for _, e := range entries {
-		if e.it.WorkspaceName != curRepo {
-			curRepo = e.it.WorkspaceName
-			fmt.Fprintf(&b, "\n### %s\n", curRepo)
+	if len(merges) > 0 {
+		if len(closes) > 0 {
+			b.WriteString("\n## Approved for Merge\n")
 		}
-		base := strings.TrimSpace(e.it.BaseRef)
-		if base == "" {
-			base = "main"
+		curRepo := ""
+		for _, e := range merges {
+			if e.it.WorkspaceName != curRepo {
+				curRepo = e.it.WorkspaceName
+				fmt.Fprintf(&b, "\n### %s\n", curRepo)
+			}
+			base := strings.TrimSpace(e.it.BaseRef)
+			if base == "" {
+				base = "main"
+			}
+			fmt.Fprintf(&b, "- #%d — %s (https://github.com/%s/pull/%d)\n", e.it.Number, strings.TrimSpace(e.it.Title), e.it.WorkspaceName, e.it.Number)
+			fmt.Fprintf(&b, "  - Approved SHA: %s (base: %s, +%d/-%d, risk: %s", e.it.HeadSHA, base, e.it.Additions, e.it.Deletions, e.risk)
+			if e.rec != nil && e.rec.By != "" {
+				fmt.Fprintf(&b, ", approved by %s", e.rec.By)
+			}
+			b.WriteString(")\n")
+			if len(e.files) > 0 {
+				fmt.Fprintf(&b, "  - Files: %s\n", strings.Join(e.files, ", "))
+			}
 		}
-		fmt.Fprintf(&b, "- #%d — %s (https://github.com/%s/pull/%d)\n", e.it.Number, strings.TrimSpace(e.it.Title), e.it.WorkspaceName, e.it.Number)
-		fmt.Fprintf(&b, "  - Approved SHA: %s (base: %s, +%d/-%d, risk: %s", e.it.HeadSHA, base, e.it.Additions, e.it.Deletions, e.risk)
-		if e.rec != nil && e.rec.By != "" {
-			fmt.Fprintf(&b, ", approved by %s", e.rec.By)
-		}
-		b.WriteString(")\n")
-		if len(e.files) > 0 {
-			fmt.Fprintf(&b, "  - Files: %s\n", strings.Join(e.files, ", "))
+	}
+
+	if len(closes) > 0 {
+		b.WriteString("\n## Queued to Close\n")
+		curRepo := ""
+		for _, e := range closes {
+			if e.it.WorkspaceName != curRepo {
+				curRepo = e.it.WorkspaceName
+				fmt.Fprintf(&b, "\n### %s\n", curRepo)
+			}
+			fmt.Fprintf(&b, "- #%d — %s (https://github.com/%s/pull/%d)\n", e.it.Number, strings.TrimSpace(e.it.Title), e.it.WorkspaceName, e.it.Number)
+			fmt.Fprintf(&b, "  - Head SHA: %s", e.it.HeadSHA)
+			if e.verdict != "" {
+				fmt.Fprintf(&b, " (status: %s", e.verdict)
+				if e.rec != nil && e.rec.By != "" {
+					fmt.Fprintf(&b, ", marked to close by %s", e.rec.By)
+				}
+				b.WriteString(")")
+			} else if e.rec != nil && e.rec.By != "" {
+				fmt.Fprintf(&b, " (marked to close by %s)", e.rec.By)
+			}
+			b.WriteString("\n")
+			if e.summary != "" {
+				fmt.Fprintf(&b, "  - Context: %s\n", e.summary)
+			}
 		}
 	}
 	return b.String()
@@ -335,17 +452,33 @@ func (s *Server) runClearMergeApproved(w http.ResponseWriter, r *http.Request, d
 		s.fail(w, err)
 		return
 	}
-	cleared := 0
+	clearedMerge := 0
+	clearedClose := 0
 	for _, it := range rawItems {
-		if _, ok := parseMergeApproval(it.MergeApprovedRaw, it.HeadSHA); ok && it.CaseUUID != "" {
+		if it.CaseUUID == "" {
+			continue
+		}
+		if _, ok := parseMergeApproval(it.MergeApprovedRaw, it.HeadSHA); ok {
 			if serr := s.st.SetCaseValue(it.CaseUUID, "merge_ready:merge_approved", "", "merge_approved"); serr == nil {
-				cleared++
+				clearedMerge++
+			}
+		}
+		if _, ok := parseMergeApproval(it.CloseQueuedRaw, it.HeadSHA); ok {
+			if serr := s.st.SetCaseValue(it.CaseUUID, "merge_ready:close_queued", "", "close_queued"); serr == nil {
+				clearedClose++
 			}
 		}
 	}
-	msg := fmt.Sprintf("Cleared Merge Approved from %d pull request(s).", cleared)
+	cleared := clearedMerge + clearedClose
+	msg := fmt.Sprintf("Cleared queued merge/close selections from %d pull request(s).", cleared)
 	if wantsJSON(r) {
-		writeDecisionJSON(w, http.StatusOK, map[string]any{"ok": true, "cleared": cleared, "message": msg})
+		writeDecisionJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"cleared":       cleared,
+			"cleared_merge": clearedMerge,
+			"cleared_close": clearedClose,
+			"message":       msg,
+		})
 		return
 	}
 	back := safeReturnPath(r.PostForm.Get("from"), defaultBack)

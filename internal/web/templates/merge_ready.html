@@ -1,5 +1,5 @@
 {{template "layout" .}}
-{{define "head"}}<script src="/static/mergeready.js?v=5" defer></script>{{end}}
+{{define "head"}}<script src="/static/mergeready.js?v=6" defer></script>{{end}}
 {{define "content"}}
 {{with .WS}}
 <p class="crumbs"><a href="/">Workspaces</a> / <a href="{{.Path}}">{{.Name}}</a> / Merge ready</p>
@@ -10,9 +10,9 @@
     {{if or .FilterWS .FilterLabel .FilterQuery}}
     <a class="mr-chip" href="{{.ClearFiltersURL}}">× Clear filters</a>
     {{end}}
-    <div class="mr-approved-bar" data-approved-bar{{if eq .MergeApprovedCount 0}} hidden{{end}}>
-      <button type="button" class="merge-primary mr-copy-btn" data-approved-copy data-prompt-url="{{.ApprovedPromptURL}}" title="Copy a ready-to-paste prompt with all Merge Approved PRs grouped by repository for your merge agent">Copy Agent Prompt for Approved Merges (<span data-approved-count="btn">{{.MergeApprovedCount}}</span>)</button>
-      <button type="button" class="btn-subtle mr-preview-btn" data-approved-preview data-prompt-url="{{.ApprovedPromptURL}}" title="Preview or clear the approved merges prompt">Preview</button>
+    <div class="mr-approved-bar" data-approved-bar data-merge-count="{{.MergeApprovedCount}}" data-close-count="{{.CloseQueuedCount}}"{{if eq .BatchActionCount 0}} hidden{{end}}>
+      <button type="button" class="merge-primary mr-copy-btn" data-approved-copy data-prompt-url="{{.ApprovedPromptURL}}" title="Copy a ready-to-paste agent prompt for all queued Merge Approved and Close PRs grouped by repository">{{if and (gt .MergeApprovedCount 0) (gt .CloseQueuedCount 0)}}Copy Agent Prompt ({{.MergeApprovedCount}} Merge · {{.CloseQueuedCount}} Close){{else if gt .CloseQueuedCount 0}}Copy Agent Prompt for Closes ({{.CloseQueuedCount}}){{else}}Copy Agent Prompt for Approved Merges ({{.MergeApprovedCount}}){{end}}</button>
+      <button type="button" class="btn-subtle mr-preview-btn" data-approved-preview data-prompt-url="{{.ApprovedPromptURL}}" title="Preview, edit, or clear the queued agent prompt">Preview</button>
     </div>
     <form method="post" action="{{.RefreshURL}}" class="mr-inline-form">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -28,6 +28,9 @@
   </a>
   <a class="mr-tab{{if and (eq .Show "approved") (not .FilterQuery)}} active{{end}}" href="{{.ApprovedTabURL}}" title="PRs checked off as Merge Approved for batch merging by your agent">
     <span class="dot on"></span>Merge approved <span class="count" data-approved-count="tab">({{.MergeApprovedCount}})</span>
+  </a>
+  <a class="mr-tab{{if and (eq .Show "close") (not .FilterQuery)}} active{{end}}" href="{{.CloseTabURL}}" title="PRs checked off as Close for batch closing by your agent">
+    <span class="dot bad"></span>Close <span class="count" data-close-count="tab">({{.CloseQueuedCount}})</span>
   </a>
   <a class="mr-tab{{if and (eq .Show "testing") (not .FilterQuery)}} active{{end}}" href="{{.TestingTabURL}}" title="PRs sent to hardware testing by a maintainer — held out of Ready to merge until tests pass">
     <span class="dot busy"></span>Testing required <span class="count">({{.TestingRequiredCount}})</span>
@@ -332,7 +335,8 @@
   <p class="muted">
     {{if .FilterQuery}}No open reviewed pull requests match <strong>{{.FilterQuery}}</strong>.
     {{else if eq .Show "ready"}}No open pull requests are currently fresh, CI-clean, and ready to merge{{if .FilterLabel}} with label <strong>{{.FilterLabel}}</strong>{{end}}{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}.
-    {{else if eq .Show "approved"}}No open pull requests are currently checked off as <strong>Merge Approved</strong>{{if .FilterLabel}} with label <strong>{{.FilterLabel}}</strong>{{end}}{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}. Check <strong>Merge Approved</strong> on any PR card to queue it for your merge agent.
+    {{else if eq .Show "approved"}}No open pull requests are currently checked off as <strong>Merge Approved</strong>{{if .FilterLabel}} with label <strong>{{.FilterLabel}}</strong>{{end}}{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}. Check <strong>Merge Approved</strong> on any PR card to queue it for your agent.
+    {{else if eq .Show "close"}}No open pull requests are currently checked off as <strong>Close</strong>{{if .FilterLabel}} with label <strong>{{.FilterLabel}}</strong>{{end}}{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}. Check <strong>Close</strong> on any PR card to queue it for bulk closing by your agent.
     {{else if eq .Show "testing"}}No open pull requests currently have <strong>Testing Required</strong>{{if .FilterLabel}} with label <strong>{{.FilterLabel}}</strong>{{end}}{{if .FilterWS}} in <strong>{{.FilterWS}}</strong>{{end}}. Use <strong>Send to Test</strong> on any PR card to request hardware verification.
     {{else if eq .Show "awaiting_ci"}}No Autobot-approved pull requests are currently waiting for GitHub Actions CI approval.
     {{else if eq .Show "blocked"}}No Autobot-approved pull requests are currently blocked by GitHub conflicts or failing/running CI.
@@ -389,7 +393,7 @@
 {{end}}
 
 {{range .Cards}}
-<article class="scorecard{{if .MergeApproved}} is-merge-approved{{end}}" id="pr-{{.Number}}" data-pr-card>
+<article class="scorecard{{if .MergeApproved}} is-merge-approved{{else if .CloseQueued}} is-close-queued{{end}}" id="pr-{{.Number}}" data-pr-card>
   <header class="sc-head">
     <div class="sc-head-top">
       <div class="sc-title">
@@ -714,10 +718,15 @@
 
       <div class="sc-action-group">
         {{if .HeadSHA}}
-        <label class="sc-approve-toggle{{if .MergeApproved}} is-checked{{end}}" title="Mark this PR at commit {{.ShortSHA}} as Merge Approved for your merge agent (automatically clears if new commits are pushed)">
+        <label class="sc-approve-toggle{{if .MergeApproved}} is-checked{{end}}" title="Mark this PR at commit {{.ShortSHA}} as Merge Approved for your agent (automatically clears if new commits are pushed)">
           <input type="checkbox" data-merge-approve data-url="{{.MergeApprovedURL}}" data-sha="{{.HeadSHA}}" data-csrf="{{$.CSRF}}"{{if .MergeApproved}} checked{{end}}>
           <span class="sc-approve-lbl">Merge Approved</span>
           <span class="sc-approve-by" data-approve-by{{if not .MergeApprovedBy}} hidden{{end}}>{{with .MergeApprovedBy}}· {{.}}{{end}}</span>
+        </label>
+        <label class="sc-close-toggle{{if .CloseQueued}} is-checked{{end}}" title="Mark this PR at commit {{.ShortSHA}} to Close in bulk via your agent (mutually exclusive with Merge Approved; automatically clears if new commits are pushed)">
+          <input type="checkbox" data-close-queue data-url="{{.CloseQueuedURL}}" data-sha="{{.HeadSHA}}" data-csrf="{{$.CSRF}}"{{if .CloseQueued}} checked{{end}}>
+          <span class="sc-close-lbl">Close</span>
+          <span class="sc-approve-by" data-close-by{{if not .CloseQueuedBy}} hidden{{end}}>{{with .CloseQueuedBy}}· {{.}}{{end}}</span>
         </label>
         {{end}}
         {{if and .CIAwaitingApproval (not .HasConflicts)}}
@@ -886,15 +895,15 @@
 
 <dialog id="approved-prompt-dialog" class="mr-modal mr-modal-wide" aria-labelledby="approved-prompt-title">
   <header class="mr-modal-head">
-    <h2 id="approved-prompt-title">Agent Prompt for Approved Merges</h2>
-    <p data-approved-modal-sub>Paste this prompt into your merge agent to assess the cleanest merge order and apply the approved PRs under your GitHub account.</p>
+    <h2 id="approved-prompt-title">Agent Prompt for Queued Actions</h2>
+    <p data-approved-modal-sub>Edit any details below if needed, then paste into your agent to merge approved PRs cleanly and close queued PRs under your GitHub account.</p>
   </header>
   <div class="mr-modal-body">
     <p class="mr-modal-status" data-approved-modal-status hidden></p>
-    <textarea class="charter-modal-editor" rows="16" readonly data-approved-modal-text placeholder="Loading approved PRs…"></textarea>
+    <textarea class="charter-modal-editor" rows="18" data-approved-modal-text placeholder="Loading queued PRs…"></textarea>
   </div>
   <footer class="mr-modal-foot mr-modal-foot-split">
-    <button type="button" class="btn-subtle" data-approved-clear data-clear-url="{{.ApprovedClearURL}}" data-csrf="{{.CSRF}}" data-ws="{{.FilterWS}}">Clear All Approvals</button>
+    <button type="button" class="btn-subtle" data-approved-clear data-clear-url="{{.ApprovedClearURL}}" data-csrf="{{.CSRF}}" data-ws="{{.FilterWS}}">Clear All Queued</button>
     <div class="mr-modal-foot-right">
       <button type="button" class="secondary" data-approved-modal-close>Close</button>
       <button type="button" class="merge-primary" data-approved-modal-copy>Copy Prompt</button>
