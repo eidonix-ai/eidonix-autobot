@@ -882,8 +882,8 @@ func formatLiveModelsLog(models []providers.Model) string {
 		desc := m.ID
 		if m.Root != "" {
 			short := m.Root
-			if len(short) > 12 {
-				short = short[:12]
+			if len(short) > 48 {
+				short = short[:48] + "…"
 			}
 			desc += " root=" + short
 		}
@@ -993,8 +993,8 @@ func (s *Server) providerPage(w http.ResponseWriter, r *http.Request, status int
 	for id := range ids {
 		meta := metaByID[id]
 		sr := meta.Root
-		if len(sr) > 12 {
-			sr = sr[:12]
+		if len(sr) > 48 {
+			sr = sr[:48] + "…"
 		}
 		rows = append(rows, modelRow{
 			ID:        id,

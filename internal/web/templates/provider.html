@@ -77,7 +77,7 @@
   {{else if .Models}}
   <ul class="plain">
     {{range .Models}}
-    <li><code>{{.ID}}</code>{{if .Root}} · core <code title="{{.Root}}">{{if gt (len .Root) 12}}{{slice .Root 0 12}}…{{else}}{{.Root}}{{end}}</code>{{end}}{{if .Window}} · {{.Window}} ctx{{end}}{{if .OwnedBy}} · <span class="muted">{{.OwnedBy}}</span>{{end}}</li>
+    <li><code>{{.ID}}</code>{{if .Root}} · root <code title="{{.Root}}">{{.Root}}</code>{{end}}{{if .Window}} · {{.Window}} ctx{{end}}{{if .OwnedBy}} · <span class="muted">{{.OwnedBy}}</span>{{end}}</li>
     {{end}}
   </ul>
   {{else}}
