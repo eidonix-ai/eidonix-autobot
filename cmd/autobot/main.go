@@ -47,6 +47,8 @@ const usage = `Usage:
   autobot inference [-db FILE] [-key FILE] approve [-max N] ID
                                                    approve a pending inference donation request
   autobot pool-model [-db FILE] MODEL              switch pinned provider refs for MODEL to pooled (provider=0) on live canvases
+  autobot switch-model [-db FILE] [-providers IDs] OLD_MODEL NEW_MODEL
+                                                   migrate OLD_MODEL -> NEW_MODEL on selected providers and live canvases (archiving snapshots)
   autobot wire-owner-decision [-db FILE]           add & link an Owner Decision trigger block onto live PR canvases missing one
   autobot revert-overview-section [-db FILE]       remove Overview block from GitHub PR review/summary prompts on live canvases
   autobot sync-testing-workflows [-db FILE]        sync direct Test Engineer Testing canvases and critical-only Test Recommendation gates on live repos
@@ -83,6 +85,8 @@ func main() {
 		err = inferenceCmd(os.Args[2:])
 	case "pool-model":
 		err = poolModelCmd(os.Args[2:])
+	case "switch-model":
+		err = switchModelCmd(os.Args[2:])
 	case "wire-owner-decision":
 		err = wireOwnerDecisionCmd(os.Args[2:])
 	case "revert-overview-section":
@@ -688,6 +692,136 @@ func poolModelCmd(args []string) error {
 				return fmt.Errorf("%s/%s: save failed: %w", ws.Name, k, err)
 			}
 			fmt.Printf("pooled %s on %s (%s): v%d -> v%d\n", modelName, ws.Name, k, wf.Version, newVer)
+		}
+	}
+	return nil
+}
+
+// switchModelCmd migrates OLD_MODEL -> NEW_MODEL across selected providers (preserving context_window)
+// and all live workflows (archiving snapshots and validating each graph via workflow.Graph.Check).
+func switchModelCmd(args []string) error {
+	fs := flag.NewFlagSet("switch-model", flag.ExitOnError)
+	db := dbFlag(fs)
+	provFlag := fs.String("providers", "", "comma-separated provider IDs to update OLD_MODEL -> NEW_MODEL (empty = skip provider update)")
+	fs.Parse(args)
+	if fs.NArg() != 2 {
+		return errors.New("usage: autobot switch-model [-db FILE] [-providers IDs] OLD_MODEL NEW_MODEL")
+	}
+	oldModel := strings.TrimSpace(fs.Arg(0))
+	newModel := strings.TrimSpace(fs.Arg(1))
+	if oldModel == "" || newModel == "" || oldModel == newModel {
+		return errors.New("OLD_MODEL and NEW_MODEL must be distinct non-empty model IDs")
+	}
+	st, err := store.Open(*db)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	admin, err := firstAdmin(st)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*provFlag) != "" {
+		allMods, merr := st.AllProviderModelsMap()
+		if merr != nil {
+			return fmt.Errorf("AllProviderModelsMap: %w", merr)
+		}
+		for _, tok := range strings.Split(*provFlag, ",") {
+			pid, perr := strconv.ParseInt(strings.TrimSpace(tok), 10, 64)
+			if perr != nil || pid <= 0 {
+				return fmt.Errorf("invalid provider ID %q", tok)
+			}
+			cur := allMods[pid]
+			oldWin := st.ModelWindow(pid, oldModel)
+			next := make([]string, 0, len(cur))
+			replaced := false
+			hasNew := false
+			for _, m := range cur {
+				if m == newModel {
+					hasNew = true
+				}
+				if m == oldModel {
+					replaced = true
+					continue
+				}
+				next = append(next, m)
+			}
+			if !hasNew {
+				next = append(next, newModel)
+			}
+			if err := st.SetProviderModels(pid, next); err != nil {
+				return fmt.Errorf("provider %d SetProviderModels: %w", pid, err)
+			}
+			if oldWin > 0 && st.ModelWindow(pid, newModel) == 0 {
+				_ = st.SetModelWindows(pid, map[string]int{newModel: oldWin})
+			}
+			fmt.Printf("provider %d models updated (replaced=%v): %v (ctx=%d)\n", pid, replaced, next, oldWin)
+		}
+	}
+
+	wss, err := st.Workspaces(admin)
+	if err != nil {
+		return err
+	}
+	kinds := []string{workflow.PR, workflow.Issue, workflow.Discord, workflow.Testing}
+	for _, ws := range wss {
+		for _, k := range kinds {
+			wf, err := st.Workflow(ws.ID, k)
+			if err != nil || !wf.Live || wf.Graph == "" {
+				continue
+			}
+			var g workflow.Graph
+			if err := json.Unmarshal([]byte(wf.Graph), &g); err != nil {
+				return fmt.Errorf("%s/%s: unmarshal: %w", ws.Name, k, err)
+			}
+			changed := false
+			if g.Defaults.Agent.Model == oldModel {
+				g.Defaults.Agent.Model = newModel
+				changed = true
+			}
+			if g.Defaults.Decision.Model == oldModel {
+				g.Defaults.Decision.Model = newModel
+				changed = true
+			}
+			if g.Defaults.Super.Model == oldModel {
+				g.Defaults.Super.Model = newModel
+				changed = true
+			}
+			for i := range g.Nodes {
+				if len(g.Nodes[i].Settings) == 0 {
+					continue
+				}
+				var m map[string]any
+				if err := json.Unmarshal(g.Nodes[i].Settings, &m); err != nil {
+					continue
+				}
+				if rawM, ok := m["model"].(map[string]any); ok {
+					if mn, _ := rawM["model"].(string); mn == oldModel {
+						rawM["model"] = newModel
+						m["model"] = rawM
+						if b, err := json.Marshal(m); err == nil {
+							g.Nodes[i].Settings = b
+							changed = true
+						}
+					}
+				}
+			}
+			if !changed {
+				continue
+			}
+			if err := g.Check(k); err != nil {
+				return fmt.Errorf("%s/%s: check failed: %w", ws.Name, k, err)
+			}
+			_, _ = st.SaveWorkflowSnapshot(ws.ID, k, fmt.Sprintf("archive: %s v%d (pre-%s)", k, wf.Version, newModel), fmt.Sprintf("Archived before switching %s -> %s", oldModel, newModel), wf.Graph, wf.Version, admin)
+			out, err := json.Marshal(g)
+			if err != nil {
+				return err
+			}
+			newVer, err := st.SaveWorkflow(ws.ID, k, wf.Version, string(out), admin)
+			if err != nil {
+				return fmt.Errorf("%s/%s: save failed: %w", ws.Name, k, err)
+			}
+			fmt.Printf("switched %s -> %s on %s (%s): v%d -> v%d\n", oldModel, newModel, ws.Name, k, wf.Version, newVer)
 		}
 	}
 	return nil
