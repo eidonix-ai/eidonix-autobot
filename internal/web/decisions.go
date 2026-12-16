@@ -1385,13 +1385,14 @@ Return JSON matching this exact schema:
 }`,
 			ws.Name, it.Number, it.Title, it.Author, prBodySection, priorSection, vp, report)
 
-		model := &agent.OpenAI{Endpoint: p.Endpoint, Key: apiKey, Model: ref.Model}
+		wireModel, recordedModel := s.resolveProviderModel(p.ID, ref.Model)
+		model := &agent.OpenAI{Endpoint: p.Endpoint, Key: apiKey, Model: wireModel}
 		msg, _, err := model.Complete(ctx, []agent.Message{
 			{Role: "system", Content: "You write ultra-clear, jargon-free executive decision memos for repository owners in strict JSON. Assume the owner has zero prior memory of referenced PR numbers and wants to grasp the real point of contention in 20 seconds."},
 			{Role: "user", Content: prompt},
 		}, nil)
 		if err != nil {
-			log.Printf("owner brief (%s #%d): model.Complete (%s): %v", ws.Name, it.Number, ref.Model, err)
+			log.Printf("owner brief (%s #%d): model.Complete (%s): %v", ws.Name, it.Number, formatModelLog(recordedModel, wireModel), err)
 			return
 		}
 		out := strings.TrimSpace(msg.Content)

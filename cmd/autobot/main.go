@@ -168,6 +168,7 @@ func serve(args []string) error {
 	defer stop()
 	go ui.Watch(ctx)
 	go ui.CheckRoutes(ctx)
+	go ui.ProbeModelsLoop(ctx)
 	go ui.ResumeWorkflows(ctx) // runs that were waiting for a person when Autobot stopped
 	go ui.RunQueue(ctx)        // starts the queued runs that fit, now and every 30 seconds
 	go ui.Poll(ctx)

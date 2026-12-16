@@ -145,15 +145,20 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 	if p.Kind != store.KindOpenAI {
 		return 0, errors.New("agents run on OpenAI-compatible providers for now; Anthropic's API comes next")
 	}
+	wireModel, recordedModel := s.resolveProviderModel(p.ID, ref.Model)
 	poolCand := store.AvailableModel{ProviderID: p.ID, ProviderName: p.Name, Model: ref.Model, MaxConcurrent: p.MaxConcurrent}
-	rawModel := &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: ref.Model}
+	rawModel := &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: wireModel}
 	model := &pooledAgentModel{pool: s.pool, cand: poolCand, inner: rawModel}
 	// The system prompt is only the harness's own preamble; everything about this task is in the
 	// first message, where it can be read on the block: Instruction, Additional instructions, Done when.
 	noTools := a.EffectiveNoTools()
 	closing := !noTools && a.EffectiveClosing(kind) == workflow.ClosingReport
 	base := preambleText(ws.Name, false) // the writing session's: its report is the final one
-	cfg := agent.Config{Model: model, System: agentPreamble(ws.Name, closing, noTools), MaxTurns: a.MaxTurns, Window: s.st.ModelWindow(p.ID, ref.Model),
+	window := s.st.ModelWindow(p.ID, ref.Model)
+	if window == 0 && wireModel != ref.Model {
+		window = s.st.ModelWindow(p.ID, wireModel)
+	}
+	cfg := agent.Config{Model: model, System: agentPreamble(ws.Name, closing, noTools), MaxTurns: a.MaxTurns, Window: window,
 		NoCitationMarks: !a.EffectiveCitationMarks()}
 
 	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
@@ -289,9 +294,9 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 	if !noTools && a.SubAgents > 0 {
 		// Sub-agents have the read-only tools, and the web only if the block allows it: no shell, no sub-agents.
 		subTools := subAgentTools(cfg.Tools, a.Internet)
-		subs = &agent.SubAgents{St: s.st, ModelName: ref.Model, Provider: p.ID, System: fmt.Sprintf(subPreamble, ws.Name), Tools: subTools,
+		subs = &agent.SubAgents{St: s.st, ModelName: recordedModel, Provider: p.ID, System: fmt.Sprintf(subPreamble, ws.Name), Tools: subTools,
 			Model: func(session string) agent.Model {
-				return &pooledAgentModel{pool: s.pool, cand: poolCand, inner: &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: ref.Model, Session: session}}
+				return &pooledAgentModel{pool: s.pool, cand: poolCand, inner: &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: wireModel, Session: session}}
 			},
 			MaxTurns: a.MaxTurns, Window: cfg.Window, AtOnce: a.SubAgents, PerRun: a.SubAgentsPerRun,
 			Context: subAgentContext(kind, values), NoCitationMarks: cfg.NoCitationMarks}
@@ -300,9 +305,9 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 	}
 	var conv *agent.Conversation
 	if noTools {
-		conv = agent.NewPlainConversation(ref.Model, p.ID, cfg.System)
+		conv = agent.NewPlainConversation(recordedModel, p.ID, cfg.System)
 	} else {
-		conv = agent.NewResearchConversation(ref.Model, p.ID, cfg.System, cfg.Tools, closing)
+		conv = agent.NewResearchConversation(recordedModel, p.ID, cfg.System, cfg.Tools, closing)
 	}
 	rawModel.Session = conv.Session
 	var threadID int64
@@ -310,11 +315,11 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 		threadID = th.ID
 	}
 	id, convID, threadID, err := s.st.StartAgentRun(store.AgentRun{WorkspaceID: ws.ID, Kind: kind, NodeID: n.ID, NodeName: workflow.DisplayName(n),
-		Item: item, Test: test, Model: ref.Model, ProviderID: p.ID, ProviderName: p.Name, ProviderOwner: p.Owner, Thread: threadID}, by)
+		Item: item, Test: test, Model: recordedModel, ProviderID: p.ID, ProviderName: p.Name, ProviderOwner: p.Owner, Thread: threadID}, by)
 	if err != nil {
 		return 0, err
 	}
-	log.Printf("agent run %d (%s #%d %s): model=%s provider=%d:%s (%s)", id, ws.Name, item, workflow.DisplayName(n), ref.Model, p.ID, p.Name, p.Owner)
+	log.Printf("agent run %d (%s #%d %s): model=%s provider=%d:%s (%s)", id, ws.Name, item, workflow.DisplayName(n), formatModelLog(recordedModel, wireModel), p.ID, p.Name, p.Owner)
 	pad := s.st.Pad(threadID)
 	cfg.RunID, cfg.Pad = id, pad
 	if subs != nil {
@@ -339,8 +344,8 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 			})
 			wtools = s.withLocalCode(ctx, ws, token, pull, false, wtools)
 		}
-		wconv = agent.NewWriterConversation(ref.Model, p.ID, base, wtools)
-		wmodel := &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: ref.Model, Session: wconv.Session}
+		wconv = agent.NewWriterConversation(recordedModel, p.ID, base, wtools)
+		wmodel := &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: wireModel, Session: wconv.Session}
 		writer = agent.Writer{Config: agent.Config{Model: wmodel, System: base, Tools: wtools, MaxTurns: a.EffectiveReportTurns(), RunID: id, Window: cfg.Window, NoCitationMarks: cfg.NoCitationMarks},
 			Conv: wconv, Intro: intro, SummaryFormat: strings.TrimSpace(workflow.Render(a.EffectiveSummaryFormat(kind), values)), Time: reportMinutes * time.Minute, WarnPercent: a.EffectiveTimeWarn()}
 	}

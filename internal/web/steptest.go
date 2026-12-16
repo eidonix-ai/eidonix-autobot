@@ -319,9 +319,9 @@ func (s *Server) decide(ctx context.Context, ws *store.Workspace, d workflow.Dec
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	var as []decisions.Answer
-	_, err := s.runDecisionWithFailover(ctx, ws, d.Model, "decision", func(p *store.Provider, key string) error {
+	_, err := s.runDecisionWithFailover(ctx, ws, d.Model, "decision", func(p *store.Provider, key, wireModel string) error {
 		var err error
-		as, err = decisions.Ask(ctx, p.DecisionAPI(), p.Endpoint, key, d.Model.Model, input, []decisions.Question{q})
+		as, err = decisions.Ask(ctx, p.DecisionAPI(), p.Endpoint, key, wireModel, input, []decisions.Question{q})
 		return err
 	})
 	if err != nil {
@@ -365,9 +365,9 @@ func (s *Server) verifier(ws *store.Workspace, ref workflow.ModelRef) func(conte
 		ctx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		var as []decisions.Answer
-		_, err := s.runDecisionWithFailover(ctx, ws, ref, "verify", func(p *store.Provider, key string) error {
+		_, err := s.runDecisionWithFailover(ctx, ws, ref, "verify", func(p *store.Provider, key, wireModel string) error {
 			var err error
-			as, err = decisions.Ask(ctx, p.DecisionAPI(), p.Endpoint, key, ref.Model, "Goal: "+goal+"\n\nReport:\n"+report, []decisions.Question{q})
+			as, err = decisions.Ask(ctx, p.DecisionAPI(), p.Endpoint, key, wireModel, "Goal: "+goal+"\n\nReport:\n"+report, []decisions.Question{q})
 			return err
 		})
 		if err != nil {

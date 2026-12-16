@@ -87,9 +87,9 @@ func (s *Server) classify(ctx context.Context, ws *store.Workspace, c workflow.C
 	for start := 0; start < len(qs); start += 32 {
 		end := min(start+32, len(qs))
 		var ans []decisions.Answer
-		_, err := s.runDecisionWithFailover(ctx, ws, c.Model, "classify", func(p *store.Provider, key string) error {
+		_, err := s.runDecisionWithFailover(ctx, ws, c.Model, "classify", func(p *store.Provider, key, wireModel string) error {
 			var err error
-			ans, err = decisions.Ask(ctx, p.DecisionAPI(), p.Endpoint, key, c.Model.Model, input, qs[start:end])
+			ans, err = decisions.Ask(ctx, p.DecisionAPI(), p.Endpoint, key, wireModel, input, qs[start:end])
 			return err
 		})
 		if err != nil {

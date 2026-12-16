@@ -344,7 +344,7 @@ func (m *pooledAgentModel) Complete(ctx context.Context, msgs []agent.Message, t
 
 // runDecisionWithFailover executes a decision/classify/verify call against ref, automatically
 // failing over to up to 3 distinct healthy providers on transient errors when ref is pooled.
-func (s *Server) runDecisionWithFailover(ctx context.Context, ws *store.Workspace, ref workflow.ModelRef, op string, call func(p *store.Provider, key string) error) (*store.Provider, error) {
+func (s *Server) runDecisionWithFailover(ctx context.Context, ws *store.Workspace, ref workflow.ModelRef, op string, call func(p *store.Provider, key, wireModel string) error) (*store.Provider, error) {
 	exclude := map[int64]bool{}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -355,14 +355,15 @@ func (s *Server) runDecisionWithFailover(ctx context.Context, ws *store.Workspac
 			}
 			return nil, err
 		}
-		err = call(p, key)
+		wireModel, recordedModel := s.resolveProviderModel(p.ID, ref.Model)
+		err = call(p, key, wireModel)
 		release(err)
 		if err == nil {
-			log.Printf("%s (%s): model=%s provider=%d:%s (%s)", op, ws.Name, ref.Model, p.ID, p.Name, p.Owner)
+			log.Printf("%s (%s): model=%s provider=%d:%s (%s)", op, ws.Name, formatModelLog(recordedModel, wireModel), p.ID, p.Name, p.Owner)
 			return p, nil
 		}
 		lastErr = err
-		log.Printf("%s (%s): model=%s provider=%d:%s (%s) failed: %v", op, ws.Name, ref.Model, p.ID, p.Name, p.Owner, err)
+		log.Printf("%s (%s): model=%s provider=%d:%s (%s) failed: %v", op, ws.Name, formatModelLog(recordedModel, wireModel), p.ID, p.Name, p.Owner, err)
 		if !ref.Pooled() || ctx.Err() != nil || !agent.IsTransientError(err) || attempt+1 >= total {
 			return p, err
 		}

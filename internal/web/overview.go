@@ -122,13 +122,14 @@ Rules:
 4. Keep it tight (~80–150 words total).`,
 			ws.Name, it.Number, it.Title, it.Author, prBodySection, filesSection, vp, report)
 
-		model := &agent.OpenAI{Endpoint: p.Endpoint, Key: apiKey, Model: ref.Model}
+		wireModel, recordedModel := s.resolveProviderModel(p.ID, ref.Model)
+		model := &agent.OpenAI{Endpoint: p.Endpoint, Key: apiKey, Model: wireModel}
 		msg, _, err := model.Complete(ctx, []agent.Message{
 			{Role: "system", Content: "You write concise, jargon-free plain-English patch overviews for repository maintainers reviewing merge-ready pull requests. Output clean Markdown only (no outer heading, no code fences)."},
 			{Role: "user", Content: prompt},
 		}, nil)
 		if err != nil {
-			log.Printf("patch overview (%s #%d): model.Complete (%s): %v", ws.Name, it.Number, ref.Model, err)
+			log.Printf("patch overview (%s #%d): model.Complete (%s): %v", ws.Name, it.Number, formatModelLog(recordedModel, wireModel), err)
 			return
 		}
 		out := strings.TrimSpace(msg.Content)

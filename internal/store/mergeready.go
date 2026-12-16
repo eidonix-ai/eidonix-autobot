@@ -600,6 +600,8 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 	}
 
 	// 6. All distinct models that ran non-dry completed external frontier reviews and local agent steps.
+	// Group case/v-prefix variants of the same checkpoint (e.g. "deepseek-4.1-flash-1214" and
+	// "DeepSeek-V4.1-Flash-1214") into one chip while keeping distinct checkpoints separate.
 	byModel := map[string]*ReviewedModel{}
 	var order []string
 	addModel := func(m, node string, frontier bool) {
@@ -607,11 +609,12 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 		if m == "" {
 			return
 		}
-		rm := byModel[m]
+		key := canonicalModelChipKey(m)
+		rm := byModel[key]
 		if rm == nil {
 			rm = &ReviewedModel{Model: m}
-			byModel[m] = rm
-			order = append(order, m)
+			byModel[key] = rm
+			order = append(order, key)
 		}
 		if frontier {
 			rm.Frontier = true
@@ -753,4 +756,21 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// canonicalModelChipKey folds minor casing / "v"-prefix variants of the same checkpoint
+// (e.g. "deepseek-4.1-flash-1214" vs "DeepSeek-V4.1-Flash-1214") into one key for /merge-ready
+// chips while keeping different checkpoints (e.g. "-1017" vs "-1214") distinct.
+func canonicalModelChipKey(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == 'v' && i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9' &&
+			(i == 0 || s[i-1] == '-' || s[i-1] == '_' || s[i-1] == '/' || s[i-1] == ' ') {
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }

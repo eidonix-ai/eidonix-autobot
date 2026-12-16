@@ -873,6 +873,138 @@ func (s *Server) getLiveModels(id int64) (liveModelProbe, bool) {
 	return p, ok
 }
 
+// normalizeModelKey canonicalizes a model name for matching across provider aliases
+// such as "DeepSeek-V4.1-Flash-1214" vs "deepseek-4.1-flash-1214".
+func normalizeModelKey(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == 'v' && i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9' &&
+			(i == 0 || s[i-1] == '-' || s[i-1] == '_' || s[i-1] == '/' || s[i-1] == ' ') {
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// isReadableModelName reports whether a /v1/models "root" field looks like a human-readable
+// model identifier (e.g. "DeepSeek-V4.1-Flash-1214") rather than an empty string, a raw hex
+// digest (e.g. Flare's 40-char core hash), or a local filesystem path.
+func isReadableModelName(root string) bool {
+	r := strings.TrimSpace(root)
+	if r == "" {
+		return false
+	}
+	if strings.HasPrefix(r, "/") || strings.HasPrefix(r, ".") || strings.Contains(r, "\\") || strings.Count(r, "/") > 1 {
+		return false
+	}
+	if len(r) >= 16 {
+		allHex := true
+		for i := 0; i < len(r); i++ {
+			c := r[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				allHex = false
+				break
+			}
+		}
+		if allHex {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveProviderModel maps a workflow's canonical requested model (e.g. "deepseek-4.1-flash-1214")
+// using the provider's latest live /v1/models probe into:
+//   - wireModel: the model ID to send in the HTTP request body (matching the provider's advertised ID
+//     even when the provider aliases a checkpoint behind a legacy or generic ID).
+//   - recordedModel: the model name to record in agent_runs, case files, and logs — preferring the
+//     live probed "root" checkpoint name when human-readable (e.g. "DeepSeek-V4.1-Flash-1214"),
+//     falling back to canonical otherwise.
+func (s *Server) resolveProviderModel(provID int64, canonical string) (wireModel, recordedModel string) {
+	wireModel, recordedModel = canonical, canonical
+	probe, ok := s.getLiveModels(provID)
+	if !ok || len(probe.Models) == 0 {
+		return wireModel, recordedModel
+	}
+	var matched *providers.Model
+	// 1. Exact advertised ID match.
+	for i := range probe.Models {
+		if probe.Models[i].ID == canonical {
+			matched = &probe.Models[i]
+			break
+		}
+	}
+	// 2. Case-insensitive advertised ID match.
+	if matched == nil {
+		for i := range probe.Models {
+			if strings.EqualFold(probe.Models[i].ID, canonical) {
+				matched = &probe.Models[i]
+				break
+			}
+		}
+	}
+	// 3. Normalized advertised ID match (e.g. DeepSeek-V4.1-Flash-1214 vs deepseek-4.1-flash-1214).
+	wantNorm := normalizeModelKey(canonical)
+	if matched == nil {
+		for i := range probe.Models {
+			if normalizeModelKey(probe.Models[i].ID) == wantNorm {
+				matched = &probe.Models[i]
+				break
+			}
+		}
+	}
+	// 4. Normalized root checkpoint match (provider advertises an alias, e.g. deepseek-4.1-flash-1017
+	//    or DeepSeek-V4.1-Flash, whose live root is DeepSeek-V4.1-Flash-1214).
+	if matched == nil {
+		for i := range probe.Models {
+			if probe.Models[i].Root != "" && normalizeModelKey(probe.Models[i].Root) == wantNorm {
+				matched = &probe.Models[i]
+				break
+			}
+		}
+	}
+	// 5. Single-model server/proxy fallback: if this provider serves only one model (either a single
+	//    entry in /v1/models or multiple aliases all pointing to the same non-empty root), send its
+	//    advertised ID and record its live root checkpoint.
+	if matched == nil {
+		if len(probe.Models) == 1 {
+			matched = &probe.Models[0]
+		} else if root0 := strings.TrimSpace(probe.Models[0].Root); root0 != "" {
+			allSameRoot := true
+			for i := 1; i < len(probe.Models); i++ {
+				if strings.TrimSpace(probe.Models[i].Root) != root0 {
+					allSameRoot = false
+					break
+				}
+			}
+			if allSameRoot {
+				matched = &probe.Models[0]
+			}
+		}
+	}
+	if matched == nil {
+		return wireModel, recordedModel
+	}
+	if id := strings.TrimSpace(matched.ID); id != "" {
+		wireModel = id
+	}
+	if isReadableModelName(matched.Root) {
+		recordedModel = strings.TrimSpace(matched.Root)
+	}
+	return wireModel, recordedModel
+}
+
+// formatModelLog formats recordedModel with wireModel when an alias rewrite occurred.
+func formatModelLog(recordedModel, wireModel string) string {
+	if wireModel != "" && wireModel != recordedModel {
+		return fmt.Sprintf("%s (wire=%s)", recordedModel, wireModel)
+	}
+	return recordedModel
+}
+
 func formatLiveModelsLog(models []providers.Model) string {
 	if len(models) == 0 {
 		return "(none)"
@@ -1152,6 +1284,47 @@ func (s *Server) CheckRoutes(ctx context.Context) {
 	}
 }
 
+// ProbeModelsLoop periodically re-probes /v1/models on every non-search provider so checkpoint
+// upgrades or reconnected tunnel workers automatically refresh advertised IDs and live root names.
+func (s *Server) ProbeModelsLoop(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			all, err := s.st.Providers(0)
+			if err != nil {
+				continue
+			}
+			for _, p := range all {
+				if store.SearchKind(p.Kind) {
+					continue
+				}
+				if p.IsTunnel && s.infTunnel.OnlineWorkers(p.ID) == 0 {
+					continue
+				}
+				prev, hadPrev := s.getLiveModels(p.ID)
+				prevSig := ""
+				if hadPrev && prev.Err == "" {
+					prevSig = formatLiveModelsLog(prev.Models)
+				}
+				pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				found, derr := s.probeProviderModels(pctx, p)
+				cancel()
+				if derr == nil {
+					newSig := formatLiveModelsLog(found)
+					if newSig != prevSig {
+						log.Printf("provider %d (%s) live /v1/models updated: %s", p.ID, p.Name, newSig)
+					}
+					_ = s.applyDiscoveredWindows(p.ID, found)
+				}
+			}
+		}
+	}
+}
+
 func (s *Server) applyDiscoveredWindows(providerID int64, found []providers.Model) error {
 	known, err := s.st.ModelWindows(providerID)
 	if err != nil {
@@ -1358,14 +1531,15 @@ func (s *Server) tryDecision(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	answers, err := decisions.Ask(r.Context(), api, p.Endpoint, key, model, sampleInput, sampleQuestions(api))
+	wireModel, recordedModel := s.resolveProviderModel(p.ID, model)
+	answers, err := decisions.Ask(r.Context(), api, p.Endpoint, key, wireModel, sampleInput, sampleQuestions(api))
 	data := map[string]any{"Form": r.PostForm}
 	if err != nil {
 		data["Error"] = "The decision failed: " + err.Error() + "."
 		s.providerPage(w, r, http.StatusBadGateway, p, nil, nil, data)
 		return
 	}
-	data["Tried"], data["Notice"] = answers, "Answered by "+model+"."
+	data["Tried"], data["Notice"] = answers, "Answered by "+recordedModel+"."
 	s.providerPage(w, r, http.StatusOK, p, nil, nil, data)
 }
 

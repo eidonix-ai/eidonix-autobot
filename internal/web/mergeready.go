@@ -3143,7 +3143,8 @@ Rules:
 			}
 			return "", "", aerr
 		}
-		reply, _, cerr := (&agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: ref.Model}).Complete(ctx, msgs, nil)
+		wireModel, recordedModel := s.resolveProviderModel(p.ID, ref.Model)
+		reply, _, cerr := (&agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: wireModel}).Complete(ctx, msgs, nil)
 		release(cerr)
 		if cerr == nil {
 			text := strings.TrimSpace(thinkTagRE.ReplaceAllString(reply.Content, ""))
@@ -3151,11 +3152,11 @@ Rules:
 				lastErr = errors.New("model returned an empty re-work comment")
 				continue
 			}
-			log.Printf("rework draft (%s #%d): model=%s provider=%d:%s (%s)", ws.Name, it.Number, ref.Model, p.ID, p.Name, p.Owner)
-			return text, ref.Model, nil
+			log.Printf("rework draft (%s #%d): model=%s provider=%d:%s (%s)", ws.Name, it.Number, formatModelLog(recordedModel, wireModel), p.ID, p.Name, p.Owner)
+			return text, recordedModel, nil
 		}
 		lastErr = cerr
-		log.Printf("rework draft (%s #%d): model=%s provider=%d:%s failed: %v", ws.Name, it.Number, ref.Model, p.ID, p.Name, cerr)
+		log.Printf("rework draft (%s #%d): model=%s provider=%d:%s failed: %v", ws.Name, it.Number, formatModelLog(recordedModel, wireModel), p.ID, p.Name, cerr)
 		if !ref.Pooled() || ctx.Err() != nil || !agent.IsTransientError(cerr) || attempt+1 >= total {
 			return "", "", cerr
 		}
