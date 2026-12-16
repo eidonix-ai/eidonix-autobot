@@ -30,15 +30,19 @@ func TestDiscoverResponseShapes(t *testing.T) {
 	}{
 		"data object, sorted, de-duplicated, Gemini prefix dropped": {
 			`{"object":"list","data":[{"id":"models/gemini-b","name":"Gemini B"},{"id":"a"},{"id":"a","name":"The A"},{"id":"models/gemini-b"}]}`,
-			[]Model{{"a", "The A", 0}, {"gemini-b", "Gemini B", 0}},
+			[]Model{{ID: "a", Name: "The A"}, {ID: "gemini-b", Name: "Gemini B"}},
 		},
 		"bare array (Together)": {
 			`[{"id":"meta/llama","display_name":"Llama"},{"id":"mistral"}]`,
-			[]Model{{"meta/llama", "Llama", 0}, {"mistral", "", 0}},
+			[]Model{{ID: "meta/llama", Name: "Llama"}, {ID: "mistral"}},
 		},
 		"models object with name": {
 			`{"models":[{"name":"models/gemini-pro","display_name":"Gemini Pro"},{"id":"x"}]}`,
-			[]Model{{"gemini-pro", "Gemini Pro", 0}, {"x", "", 0}},
+			[]Model{{ID: "gemini-pro", Name: "Gemini Pro"}, {ID: "x"}},
+		},
+		"Flare server with root core hash and max_model_len": {
+			`{"object":"list","data":[{"id":"DeepSeek-V4.1-Flash-1214","root":"1589ebaad349c28fa53ee02584ff0b48c1728522","owned_by":"local","created":1797390028,"max_model_len":1048576}]}`,
+			[]Model{{ID: "DeepSeek-V4.1-Flash-1214", Window: 1048576, Root: "1589ebaad349c28fa53ee02584ff0b48c1728522", OwnedBy: "local", Created: 1797390028}},
 		},
 	}
 	for name, c := range cases {
@@ -91,7 +95,7 @@ func TestDiscoverAnthropicHeadersAndPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []Model{{"claude-a", "Claude A", 0}, {"claude-b", "Claude B", 0}}
+	want := []Model{{ID: "claude-a", Name: "Claude A"}, {ID: "claude-b", Name: "Claude B"}}
 	if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(asked, []string{"", "claude-b"}) {
 		t.Fatalf("got %+v after asking %q", got, asked)
 	}

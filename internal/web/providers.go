@@ -843,10 +843,123 @@ func (s *Server) lendable(p *store.Provider) ([]store.Workspace, error) {
 	return s.st.Workspaces(owner)
 }
 
+// liveModelProbe stores the latest live /v1/models discovery result for a provider.
+type liveModelProbe struct {
+	Models    []providers.Model
+	CheckedAt time.Time
+	Err       string
+}
+
+func (s *Server) recordLiveModels(id int64, models []providers.Model, err error) {
+	s.liveModelsMu.Lock()
+	defer s.liveModelsMu.Unlock()
+	if s.liveModels == nil {
+		s.liveModels = map[int64]liveModelProbe{}
+	}
+	p := liveModelProbe{Models: models, CheckedAt: s.clockNow().UTC()}
+	if err != nil {
+		p.Err = err.Error()
+	}
+	s.liveModels[id] = p
+}
+
+func (s *Server) getLiveModels(id int64) (liveModelProbe, bool) {
+	s.liveModelsMu.RLock()
+	defer s.liveModelsMu.RUnlock()
+	if s.liveModels == nil {
+		return liveModelProbe{}, false
+	}
+	p, ok := s.liveModels[id]
+	return p, ok
+}
+
+func formatLiveModelsLog(models []providers.Model) string {
+	if len(models) == 0 {
+		return "(none)"
+	}
+	parts := make([]string, 0, len(models))
+	for _, m := range models {
+		desc := m.ID
+		if m.Root != "" {
+			short := m.Root
+			if len(short) > 12 {
+				short = short[:12]
+			}
+			desc += " root=" + short
+		}
+		if m.Window > 0 {
+			desc += fmt.Sprintf(" ctx=%d", m.Window)
+		}
+		if m.OwnedBy != "" {
+			desc += " by=" + m.OwnedBy
+		}
+		parts = append(parts, desc)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (s *Server) probeProviderModels(ctx context.Context, p *store.Provider) ([]providers.Model, error) {
+	key, err := s.st.ProviderKey(p.ID)
+	if err != nil {
+		s.recordLiveModels(p.ID, nil, err)
+		return nil, err
+	}
+	found, err := providers.Discover(ctx, p.Kind, p.Endpoint, key)
+	s.recordLiveModels(p.ID, found, err)
+	return found, err
+}
+
+// probeProviderJSON handles GET /providers/{id}/probe (owner or admin) to live-probe /v1/models
+// and return exact served model IDs, Flare/vLLM root core hashes, owned_by, and context windows.
+func (s *Server) probeProviderJSON(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.viewProvider(w, r)
+	if !ok {
+		return
+	}
+	if store.SearchKind(p.Kind) {
+		writeDecisionJSON(w, http.StatusBadRequest, map[string]any{"error": "search provider has no /v1/models endpoint"})
+		return
+	}
+	found, err := s.probeProviderModels(r.Context(), p)
+	if err != nil {
+		writeDecisionJSON(w, http.StatusBadGateway, map[string]any{
+			"provider_id": p.ID,
+			"name":        p.Name,
+			"permitted":   p.Models,
+			"error":       err.Error(),
+		})
+		return
+	}
+	type jsonModel struct {
+		ID      string `json:"id"`
+		Name    string `json:"name,omitempty"`
+		Root    string `json:"root,omitempty"`
+		OwnedBy string `json:"owned_by,omitempty"`
+		Created int64  `json:"created,omitempty"`
+		Window  int    `json:"window,omitempty"`
+	}
+	out := make([]jsonModel, 0, len(found))
+	for _, m := range found {
+		out = append(out, jsonModel{ID: m.ID, Name: m.Name, Root: m.Root, OwnedBy: m.OwnedBy, Created: m.Created, Window: m.Window})
+	}
+	writeDecisionJSON(w, http.StatusOK, map[string]any{
+		"provider_id": p.ID,
+		"name":        p.Name,
+		"is_tunnel":   p.IsTunnel,
+		"permitted":   p.Models,
+		"models":      out,
+		"checked_at":  s.clockNow().UTC().Format(time.RFC3339),
+	})
+}
+
 // modelRow is one line of the models checklist.
 type modelRow struct {
-	ID, Name string // Name is the provider's friendly name, or ""
-	Checked  bool
+	ID, Name  string // Name is the provider's friendly name, or ""
+	Root      string // full model root/core hash when reported
+	ShortRoot string // first 12 chars of Root for display
+	OwnedBy   string
+	Window    int
+	Checked   bool
 }
 
 // providerPage shows a provider. discovered is the list the provider just offered, if it was asked;
@@ -858,10 +971,17 @@ func (s *Server) providerPage(w http.ResponseWriter, r *http.Request, status int
 			checked[m] = true
 		}
 	}
-	names := map[string]string{}
+	metaByID := map[string]providers.Model{}
 	ids := map[string]bool{}
+	if live, ok := s.getLiveModels(p.ID); ok {
+		for _, m := range live.Models {
+			metaByID[m.ID] = m
+		}
+		data["LiveProbe"] = live
+	}
 	for _, m := range discovered {
-		names[m.ID], ids[m.ID] = m.Name, true
+		metaByID[m.ID] = m
+		ids[m.ID] = true
 	}
 	for _, m := range p.Models {
 		ids[m] = true
@@ -871,7 +991,20 @@ func (s *Server) providerPage(w http.ResponseWriter, r *http.Request, status int
 	}
 	rows := make([]modelRow, 0, len(ids))
 	for id := range ids {
-		rows = append(rows, modelRow{ID: id, Name: names[id], Checked: checked[id]})
+		meta := metaByID[id]
+		sr := meta.Root
+		if len(sr) > 12 {
+			sr = sr[:12]
+		}
+		rows = append(rows, modelRow{
+			ID:        id,
+			Name:      meta.Name,
+			Root:      meta.Root,
+			ShortRoot: sr,
+			OwnedBy:   meta.OwnedBy,
+			Window:    meta.Window,
+			Checked:   checked[id],
+		})
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
 	workspaces, err := s.lendable(p)
@@ -963,28 +1096,77 @@ func (s *Server) checkRoutes(ctx context.Context, p *store.Provider) error {
 	return s.st.SetProviderRoutes(p.ID, d, sys)
 }
 
-// CheckRoutes asks every OpenAI-compatible provider which decision routes it serves. It runs once
-// when Autobot starts, so a route added to a gateway since is found without anyone asking.
+// CheckRoutes asks every OpenAI-compatible provider which decision routes and live models it serves.
+// It runs once when Autobot starts, and schedules a short follow-up probe for tunnel providers so
+// outbound autobot-connector workers have a few seconds to reconnect after a service restart.
 func (s *Server) CheckRoutes(ctx context.Context) {
 	all, err := s.st.Providers(0)
 	if err != nil {
 		log.Printf("checking decision routes: %v", err)
 		return
 	}
-	for _, p := range all {
+	var tunnelRetry []*store.Provider
+	probeOne := func(p *store.Provider) {
 		if store.SearchKind(p.Kind) {
-			continue
+			return
 		}
-		if err := s.fillWindows(ctx, p); err != nil {
-			log.Printf("reading the context windows of provider %d: %v", p.ID, err)
+		found, derr := s.probeProviderModels(ctx, p)
+		if derr != nil {
+			log.Printf("probing live /v1/models of provider %d (%s): %v", p.ID, p.Name, derr)
+			if p.IsTunnel {
+				tunnelRetry = append(tunnelRetry, p)
+			}
+		} else {
+			log.Printf("provider %d (%s) live /v1/models: %s", p.ID, p.Name, formatLiveModelsLog(found))
+			_ = s.applyDiscoveredWindows(p.ID, found)
 		}
 		if p.Kind != store.KindOpenAI {
-			continue
+			return
 		}
 		if err := s.checkRoutes(ctx, p); err != nil {
 			log.Printf("checking decision routes of provider %d: %v", p.ID, err)
 		}
 	}
+	for _, p := range all {
+		probeOne(p)
+	}
+	if len(tunnelRetry) > 0 {
+		go func(retry []*store.Provider) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(12 * time.Second):
+			}
+			for _, p := range retry {
+				pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				found, derr := s.probeProviderModels(pctx, p)
+				cancel()
+				if derr != nil {
+					log.Printf("probing live /v1/models of tunnel provider %d (%s) after reconnect: %v", p.ID, p.Name, derr)
+				} else {
+					log.Printf("provider %d (%s) live /v1/models: %s", p.ID, p.Name, formatLiveModelsLog(found))
+					_ = s.applyDiscoveredWindows(p.ID, found)
+				}
+			}
+		}(tunnelRetry)
+	}
+}
+
+func (s *Server) applyDiscoveredWindows(providerID int64, found []providers.Model) error {
+	known, err := s.st.ModelWindows(providerID)
+	if err != nil {
+		return err
+	}
+	set := map[string]int{}
+	for _, m := range found {
+		if m.Window > 0 && known[m.ID] == 0 {
+			set[m.ID] = m.Window
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return s.st.SetModelWindows(providerID, set)
 }
 
 // fillWindows sets the context window of each permitted model that has none, from what the
@@ -1060,6 +1242,7 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	found, err := providers.Discover(r.Context(), p.Kind, p.Endpoint, key)
+	s.recordLiveModels(p.ID, found, err)
 	if err != nil {
 		s.providerPage(w, r, http.StatusBadGateway, p, nil, nil, map[string]any{
 			"Error": "Could not list the models. " + err.Error() + " You can still enter model IDs by hand."})

@@ -69,6 +69,22 @@
 {{else}}
 <section class="panel">
 <h2>Models</h2>
+{{with .LiveProbe}}
+<div class="spaced">
+  <strong>Live <code>/v1/models</code> probe</strong> <span class="muted">({{ts .CheckedAt}})</span>
+  {{if .Err}}
+  <p class="muted">Probe failed: {{.Err}}</p>
+  {{else if .Models}}
+  <ul class="plain">
+    {{range .Models}}
+    <li><code>{{.ID}}</code>{{if .Root}} · core <code title="{{.Root}}">{{if gt (len .Root) 12}}{{slice .Root 0 12}}…{{else}}{{.Root}}{{end}}</code>{{end}}{{if .Window}} · {{.Window}} ctx{{end}}{{if .OwnedBy}} · <span class="muted">{{.OwnedBy}}</span>{{end}}</li>
+    {{end}}
+  </ul>
+  {{else}}
+  <p class="muted">Endpoint returned no models.</p>
+  {{end}}
+</div>
+{{end}}
 {{if not .IsOwner}}
 {{if .P.Models}}<ul class="plain">{{range .P.Models}}<li>{{.}}</li>{{end}}</ul>{{else}}<p class="muted">No models are permitted, so it cannot be used.</p>{{end}}
 {{else}}
@@ -82,7 +98,7 @@
   <fieldset class="models">
     <legend>Models Autobot may use{{if .Discovered}}: {{len .Rows}} listed{{end}}</legend>
     {{range .Rows}}
-    <label class="check"><input type="checkbox" name="model" value="{{.ID}}"{{if .Checked}} checked{{end}}> {{if .Name}}{{.Name}} <span class="muted">{{.ID}}</span>{{else}}{{.ID}}{{end}}</label>
+    <label class="check"><input type="checkbox" name="model" value="{{.ID}}"{{if .Checked}} checked{{end}}> {{if .Name}}{{.Name}} <span class="muted">{{.ID}}</span>{{else}}{{.ID}}{{end}}{{if .ShortRoot}} <span class="muted" title="core/root: {{.Root}}">(core {{.ShortRoot}})</span>{{end}}</label>
     {{else}}
     <p class="muted">{{if .Discovered}}The provider listed no models.{{else}}No models are permitted yet. Discover them above, or enter their IDs below.{{end}}</p>
     {{end}}

@@ -77,8 +77,10 @@ type Server struct {
 	settingsCache   map[int64]*wsSettingsProbe
 	botIDMu          sync.Mutex               // guards botIDByTok
 	botIDByTok       map[string]string        // bot token -> Discord bot user ID (cached in RAM)
-	infTunnel        *inferenceTunnelHub    // outbound autobot-connector inference proxy hub
-	publicGetLimiter *contributeRateLimiter // per-IP rate limiter for public /c/* and /contribute* GETs (60/min)
+	infTunnel        *inferenceTunnelHub      // outbound autobot-connector inference proxy hub
+	liveModelsMu     sync.RWMutex             // guards liveModels
+	liveModels       map[int64]liveModelProbe // provider ID -> latest live /v1/models probe
+	publicGetLimiter *contributeRateLimiter   // per-IP rate limiter for public /c/* and /contribute* GETs (60/min)
 	contribLimiter   *contributeRateLimiter // per-IP rate limiter for /contribute POSTs
 	inferenceLimiter *contributeRateLimiter // per-IP rate limiter for /contribute/inference POSTs
 	hardwareLimiter  *contributeRateLimiter // per-IP rate limiter for /contribute/hardware POSTs
@@ -361,6 +363,7 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /providers", s.auth(s.createProvider))
 	s.mux.Handle("POST /providers/trusted", s.admin(s.saveTrusted))
 	s.mux.Handle("GET /providers/{id}", s.auth(s.provider))
+	s.mux.Handle("GET /providers/{id}/probe", s.auth(s.probeProviderJSON))
 	s.mux.Handle("POST /providers/{id}", s.auth(s.updateProvider))
 	s.mux.Handle("POST /providers/{id}/discover", s.auth(s.discoverModels))
 	s.mux.Handle("POST /providers/{id}/try", s.auth(s.tryDecision))

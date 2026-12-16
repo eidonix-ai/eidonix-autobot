@@ -26,9 +26,12 @@ const (
 
 // Model is a model a provider offers.
 type Model struct {
-	ID     string // what a request names it
-	Name   string // a friendlier name, or "" when the provider gives none
-	Window int    // its context window in tokens, when the provider says; else 0
+	ID      string // what a request names it
+	Name    string // a friendlier name, or "" when the provider gives none
+	Window  int    // its context window in tokens, when the provider says; else 0
+	Root    string // model root/core hash reported by /v1/models (e.g. Flare core SHA), when present
+	OwnedBy string // owned_by reported by /v1/models, when present
+	Created int64  // unix timestamp reported by /v1/models, when present
 }
 
 // client does not follow redirects, so a key sent to the endpoint cannot be passed on to another site.
@@ -138,6 +141,9 @@ type item struct {
 	Name        string `json:"name"`
 	DisplayName string `json:"display_name"`
 	CamelName   string `json:"displayName"` // System One
+	Root        string `json:"root"`        // Flare / vLLM model core hash or base path
+	OwnedBy     string `json:"owned_by"`
+	Created     int64  `json:"created"`
 
 	// The context window, as OpenAI-compatible servers report it: vLLM's max_model_len, and the
 	// context_length (OpenRouter and others) or context_window some servers use.
@@ -199,25 +205,43 @@ func parse(body []byte) (*page, error) {
 		if strings.TrimPrefix(name, "models/") == id {
 			name = ""
 		}
-		p.models = append(p.models, Model{ID: id, Name: name, Window: it.window()})
+		p.models = append(p.models, Model{
+			ID:      id,
+			Name:    name,
+			Window:  it.window(),
+			Root:    strings.TrimSpace(it.Root),
+			OwnedBy: strings.TrimSpace(it.OwnedBy),
+			Created: it.Created,
+		})
 	}
 	return &p, nil
 }
 
-// tidy sorts models by ID and drops repeats, keeping a friendly name when any copy has one.
+// tidy sorts models by ID and drops repeats, keeping a friendly name and metadata when any copy has them.
 func tidy(models []Model) []Model {
 	byID := map[string]Model{}
 	for _, m := range models {
 		cur, ok := byID[m.ID]
-		if !ok || cur.Name == "" {
-			if cur.Window > 0 && m.Window == 0 {
-				m.Window = cur.Window
-			}
+		if !ok {
 			byID[m.ID] = m
-		} else if cur.Window == 0 {
-			cur.Window = m.Window
-			byID[m.ID] = cur
+			continue
 		}
+		if cur.Name == "" && m.Name != "" {
+			cur.Name = m.Name
+		}
+		if cur.Window == 0 && m.Window > 0 {
+			cur.Window = m.Window
+		}
+		if cur.Root == "" && m.Root != "" {
+			cur.Root = m.Root
+		}
+		if cur.OwnedBy == "" && m.OwnedBy != "" {
+			cur.OwnedBy = m.OwnedBy
+		}
+		if cur.Created == 0 && m.Created > 0 {
+			cur.Created = m.Created
+		}
+		byID[m.ID] = cur
 	}
 	out := make([]Model, 0, len(byID))
 	for _, m := range byID {
