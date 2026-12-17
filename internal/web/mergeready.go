@@ -3157,7 +3157,7 @@ Rules:
 		}
 		lastErr = cerr
 		log.Printf("rework draft (%s #%d): model=%s provider=%d:%s failed: %v", ws.Name, it.Number, formatModelLog(recordedModel, wireModel), p.ID, p.Name, cerr)
-		if !ref.Pooled() || ctx.Err() != nil || !agent.IsTransientError(cerr) || attempt+1 >= total {
+		if !ref.Pooled() || ctx.Err() != nil || !isProviderFailoverError(cerr) || attempt+1 >= total {
 			return "", "", cerr
 		}
 		exclude[p.ID] = true

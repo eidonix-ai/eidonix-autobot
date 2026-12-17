@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -13,8 +14,9 @@ import (
 	"github.com/eidonix-ai/autobot/internal/workflow"
 )
 
-// providerCooldowns is the exponential backoff applied to a provider after consecutive transient
-// failures (429, 5xx, timeout, connection error). A single success resets the streak.
+// providerCooldowns is the exponential backoff applied to a (provider, model) pair after consecutive
+// provider-side failures (429, 5xx, timeout, connection error, or donor 401/403/404 misconfiguration).
+// A single success resets the streak.
 var providerCooldowns = []time.Duration{
 	30 * time.Second,
 	time.Minute,
@@ -24,25 +26,88 @@ var providerCooldowns = []time.Duration{
 
 const defaultPoolWaitCap = 0 // 0 = wait until a concurrency slot frees or ctx is canceled (strict MaxConcurrent)
 
-type providerState struct {
-	inFlight  int
-	byModel   map[string]int
-	lastSeq   uint64
+// isProviderFailoverError reports whether err indicates a provider-side failure where failing over
+// to another healthy backend in the pool is safe and appropriate. This covers both transient errors
+// (429, 5xx, timeouts, network errors) and downstream/donor configuration failures (e.g. a donor's
+// connector rejecting an allowlist with 403 ALLOWED_MODELS, 401 bad local key, or 404 model gone).
+// Context cancellations and prompt-level 400 Bad Request errors return false.
+func isProviderFailoverError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if agent.IsTransientError(err) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"answered 401",
+		"answered 403",
+		"answered 404",
+		"answered 405",
+		"answered 408",
+		"answered 422",
+		"allowed_models",
+		"not in local",
+		"model not found",
+		"unknown model",
+		"does not exist",
+		"local backend unreachable",
+		"no tunnel",
+		"connector",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+type modelHealthState struct {
 	fails     int
 	coolUntil time.Time
 	lastErr   string
 }
 
-// providerSnapshot is a provider's live load and health, shown on the provider settings page.
-type providerSnapshot struct {
-	InFlight  int
-	ByModel   map[string]int
-	CoolUntil time.Time
-	LastErr   string
+type providerState struct {
+	inFlight       int
+	byModel        map[string]int
+	lastSeqByModel map[string]uint64
+	modelHealth    map[string]*modelHealthState
 }
 
-// providerPool tracks in-flight load, round-robin order, and transient-failure cooldowns across
-// providers so pooled model refs (Provider == 0) distribute traffic evenly and fail over cleanly.
+func (st *providerState) healthFor(model string) *modelHealthState {
+	if st.modelHealth == nil {
+		return nil
+	}
+	return st.modelHealth[model]
+}
+
+func (st *providerState) ensureHealth(model string) *modelHealthState {
+	if st.modelHealth == nil {
+		st.modelHealth = map[string]*modelHealthState{}
+	}
+	h := st.modelHealth[model]
+	if h == nil {
+		h = &modelHealthState{}
+		st.modelHealth[model] = h
+	}
+	return h
+}
+
+// providerSnapshot is a provider's live load and health, shown on the provider settings page.
+type providerSnapshot struct {
+	InFlight       int
+	ByModel        map[string]int
+	CoolUntil      time.Time
+	ModelCoolUntil map[string]time.Time
+	LastErr        string
+}
+
+// providerPool tracks in-flight load, per-model round-robin order, and per-model failure cooldowns
+// across providers so pooled model refs (Provider == 0) distribute traffic evenly and fail over
+// cleanly. Decision-head traffic on one model (e.g. GLM-5.3-Flash) never perturbs load balancing,
+// round-robin order, or cooldown health of another model (e.g. deepseek-4.1-flash-1214) on the
+// same provider.
 type providerPool struct {
 	mu      sync.Mutex
 	now     func() time.Time
@@ -81,6 +146,7 @@ func (p *providerPool) snapshot(id int64) providerSnapshot {
 	if st == nil {
 		return providerSnapshot{}
 	}
+	now := p.now()
 	snap := providerSnapshot{InFlight: st.inFlight}
 	if len(st.byModel) > 0 {
 		snap.ByModel = make(map[string]int, len(st.byModel))
@@ -90,9 +156,17 @@ func (p *providerPool) snapshot(id int64) providerSnapshot {
 			}
 		}
 	}
-	if p.now().Before(st.coolUntil) {
-		snap.CoolUntil = st.coolUntil
-		snap.LastErr = st.lastErr
+	for m, h := range st.modelHealth {
+		if h != nil && now.Before(h.coolUntil) {
+			if snap.ModelCoolUntil == nil {
+				snap.ModelCoolUntil = map[string]time.Time{}
+			}
+			snap.ModelCoolUntil[m] = h.coolUntil
+			if snap.CoolUntil.IsZero() || h.coolUntil.After(snap.CoolUntil) {
+				snap.CoolUntil = h.coolUntil
+				snap.LastErr = h.lastErr
+			}
+		}
 	}
 	return snap
 }
@@ -100,7 +174,8 @@ func (p *providerPool) snapshot(id int64) providerSnapshot {
 var errNoEligibleProvider = errors.New("no eligible provider available")
 
 // acquire picks the best eligible provider (healthy first, respecting MaxConcurrent when possible,
-// least in-flight, round-robin on ties) and returns a release callback that updates load and health.
+// least in-flight for the requested model, per-model round-robin on ties) and returns a release
+// callback that updates load and health.
 func (p *providerPool) acquire(ctx context.Context, candidates []store.AvailableModel, exclude map[int64]bool) (store.AvailableModel, func(error), error) {
 	var eligible []store.AvailableModel
 	for _, c := range candidates {
@@ -156,7 +231,10 @@ func (p *providerPool) claimLocked(id int64, model string) func(error) {
 		st.byModel[model]++
 	}
 	p.seq++
-	st.lastSeq = p.seq
+	if st.lastSeqByModel == nil {
+		st.lastSeqByModel = map[string]uint64{}
+	}
+	st.lastSeqByModel[model] = p.seq
 	var once sync.Once
 	return func(err error) {
 		once.Do(func() {
@@ -179,14 +257,17 @@ func (p *providerPool) release(id int64, model string, err error) {
 		}
 	}
 	if err == nil {
-		st.fails = 0
-		st.coolUntil = time.Time{}
-		st.lastErr = ""
-	} else if agent.IsTransientError(err) {
-		st.fails++
-		idx := min(st.fails-1, len(providerCooldowns)-1)
-		st.coolUntil = p.now().Add(providerCooldowns[idx])
-		st.lastErr = err.Error()
+		if h := st.healthFor(model); h != nil {
+			h.fails = 0
+			h.coolUntil = time.Time{}
+			h.lastErr = ""
+		}
+	} else if isProviderFailoverError(err) {
+		h := st.ensureHealth(model)
+		h.fails++
+		idx := min(h.fails-1, len(providerCooldowns)-1)
+		h.coolUntil = p.now().Add(providerCooldowns[idx])
+		h.lastErr = err.Error()
 	}
 	close(p.notify)
 	p.notify = make(chan struct{})
@@ -197,7 +278,8 @@ func (p *providerPool) pickLocked(eligible []store.AvailableModel, allowOverCap 
 	var healthy, cooling []store.AvailableModel
 	for _, c := range eligible {
 		st := p.stateLocked(c.ProviderID)
-		if now.Before(st.coolUntil) {
+		h := st.healthFor(c.Model)
+		if h != nil && now.Before(h.coolUntil) {
 			cooling = append(cooling, c)
 		} else {
 			healthy = append(healthy, c)
@@ -222,20 +304,37 @@ func (p *providerPool) pickLocked(eligible []store.AvailableModel, allowOverCap 
 			continue
 		}
 		bst := p.stateLocked(best.ProviderID)
-		if allCooling && !st.coolUntil.Equal(bst.coolUntil) {
-			if st.coolUntil.Before(bst.coolUntil) {
+		if allCooling {
+			ch := st.healthFor(c.Model)
+			bh := bst.healthFor(best.Model)
+			var cCool, bCool time.Time
+			if ch != nil {
+				cCool = ch.coolUntil
+			}
+			if bh != nil {
+				bCool = bh.coolUntil
+			}
+			if !cCool.Equal(bCool) {
+				if cCool.Before(bCool) {
+					best = c
+				}
+				continue
+			}
+		}
+		// Compare model-specific load and per-model round-robin sequence so decision heads
+		// (e.g. GLM-5.3-Flash) on a shared provider never skew routing for another model.
+		cModelLoad := st.byModel[c.Model]
+		bModelLoad := bst.byModel[best.Model]
+		if cModelLoad != bModelLoad {
+			if cModelLoad < bModelLoad {
 				best = c
 			}
 			continue
 		}
-		if st.inFlight != bst.inFlight {
-			if st.inFlight < bst.inFlight {
-				best = c
-			}
-			continue
-		}
-		if st.lastSeq != bst.lastSeq {
-			if st.lastSeq < bst.lastSeq {
+		cSeq := st.lastSeqByModel[c.Model]
+		bSeq := bst.lastSeqByModel[best.Model]
+		if cSeq != bSeq {
+			if cSeq < bSeq {
 				best = c
 			}
 			continue
@@ -269,17 +368,34 @@ func (s *Server) eligibleModels(ws *store.Workspace, ref workflow.ModelRef, deci
 		}
 		return nil, errors.New("choose one of this workspace's text models")
 	}
-	// When pooling across multiple providers, skip outbound tunnel providers whose connector is
-	// currently offline so stopping a donor server fails over instantaneously with zero 503s.
-	if ref.Pooled() && s.infTunnel != nil && len(out) > 1 {
-		var online []store.AvailableModel
-		for _, a := range out {
-			if !a.IsTunnel || s.infTunnel.OnlineWorkers(a.ProviderID) > 0 {
-				online = append(online, a)
+	// When pooling across multiple providers:
+	// 1. Skip outbound tunnel providers whose connector is offline.
+	// 2. Skip any provider whose latest live /v1/models probe failed (e.g. tunnel connector is
+	//    still up, but the donor's local GPU server behind it is stopped / returning 502).
+	// In both cases, only drop unhealthy candidates when at least one healthy provider remains.
+	if ref.Pooled() && len(out) > 1 {
+		if s.infTunnel != nil {
+			var online []store.AvailableModel
+			for _, a := range out {
+				if !a.IsTunnel || s.infTunnel.OnlineWorkers(a.ProviderID) > 0 {
+					online = append(online, a)
+				}
+			}
+			if len(online) > 0 {
+				out = online
 			}
 		}
-		if len(online) > 0 {
-			out = online
+		if len(out) > 1 {
+			var probeOK []store.AvailableModel
+			for _, a := range out {
+				probe, ok := s.getLiveModels(a.ProviderID)
+				if !ok || probe.Err == "" {
+					probeOK = append(probeOK, a)
+				}
+			}
+			if len(probeOK) > 0 {
+				out = probeOK
+			}
 		}
 	}
 	return out, nil
@@ -323,27 +439,112 @@ func (s *Server) acquireStepModel(ctx context.Context, ws *store.Workspace, ref 
 // pooledAgentModel wraps an agent.Model so every individual LLM HTTP request (main agent turns,
 // closing writer turns, and sub-agent turns) acquires and releases a concurrency slot in pool
 // strictly for the duration of the HTTP request — never while idle on GitHub reads, sandboxes, or tools.
+// When ref is pooled and the current provider returns a provider-side error (transient 5xx/429/timeout
+// OR downstream donor rejection like 403 ALLOWED_MODELS / 502 backend unreachable), pooledAgentModel
+// cools down the failing provider and automatically fails over to the next healthy pooled provider.
 type pooledAgentModel struct {
-	pool  *providerPool
-	cand  store.AvailableModel
-	inner agent.Model
+	srv        *Server
+	ws         *store.Workspace
+	ref        workflow.ModelRef
+	pool       *providerPool
+	mu         sync.Mutex
+	cand       store.AvailableModel
+	inner      agent.Model
+	session    string
+	onFailover func(p *store.Provider, recordedModel string)
+}
+
+func (s *Server) newPooledAgentModel(ws *store.Workspace, ref workflow.ModelRef, p *store.Provider, key, wireModel, session string) *pooledAgentModel {
+	cand := store.AvailableModel{ProviderID: p.ID, ProviderName: p.Name, Model: ref.Model, MaxConcurrent: p.MaxConcurrent}
+	return &pooledAgentModel{
+		srv:     s,
+		ws:      ws,
+		ref:     ref,
+		pool:    s.pool,
+		cand:    cand,
+		inner:   &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: wireModel, Session: session},
+		session: session,
+	}
+}
+
+func (m *pooledAgentModel) SetSession(session string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.session = session
+	if oa, ok := m.inner.(*agent.OpenAI); ok {
+		oa.Session = session
+	}
+}
+
+func (m *pooledAgentModel) SetOnFailover(fn func(p *store.Provider, recordedModel string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onFailover = fn
 }
 
 func (m *pooledAgentModel) Complete(ctx context.Context, msgs []agent.Message, tools []agent.ToolSpec) (agent.Message, agent.Usage, error) {
+	m.mu.Lock()
+	cand := m.cand
+	inner := m.inner
+	session := m.session
+	m.mu.Unlock()
+
 	if m.pool == nil {
-		return m.inner.Complete(ctx, msgs, tools)
+		return inner.Complete(ctx, msgs, tools)
 	}
-	_, release, err := m.pool.acquire(ctx, []store.AvailableModel{m.cand}, nil)
+	_, release, err := m.pool.acquire(ctx, []store.AvailableModel{cand}, nil)
 	if err != nil {
 		return agent.Message{}, agent.Usage{}, err
 	}
-	reply, use, err := m.inner.Complete(ctx, msgs, tools)
+	reply, use, err := inner.Complete(ctx, msgs, tools)
 	release(err)
-	return reply, use, err
+	if err == nil || m.srv == nil || m.ws == nil || !m.ref.Pooled() || ctx.Err() != nil || !isProviderFailoverError(err) {
+		return reply, use, err
+	}
+
+	// Sticky provider failed with a provider-side error; fail over to the next healthy pooled backend.
+	exclude := map[int64]bool{cand.ProviderID: true}
+	lastErr := err
+	for attempt := 0; attempt < 3; attempt++ {
+		nextP, nextKey, nextRelease, total, aerr := m.srv.acquireStepModel(ctx, m.ws, m.ref, false, exclude, true)
+		if aerr != nil {
+			return agent.Message{}, agent.Usage{}, lastErr
+		}
+		if nextP.Kind != store.KindOpenAI {
+			nextRelease(nil)
+			exclude[nextP.ID] = true
+			continue
+		}
+		wireModel, recordedModel := m.srv.resolveProviderModel(nextP.ID, m.ref.Model)
+		log.Printf("pooled agent (%s): failing over model=%s from provider=%d:%s to provider=%d:%s (%s) after error: %v",
+			m.ws.Name, formatModelLog(recordedModel, wireModel), cand.ProviderID, cand.ProviderName, nextP.ID, nextP.Name, nextP.Owner, lastErr)
+		nextInner := &agent.OpenAI{Endpoint: nextP.Endpoint, Key: nextKey, Model: wireModel, Session: session}
+		reply, use, nextErr := nextInner.Complete(ctx, msgs, tools)
+		nextRelease(nextErr)
+		if nextErr == nil {
+			nextCand := store.AvailableModel{ProviderID: nextP.ID, ProviderName: nextP.Name, Model: m.ref.Model, MaxConcurrent: nextP.MaxConcurrent}
+			m.mu.Lock()
+			m.cand = nextCand
+			m.inner = nextInner
+			cb := m.onFailover
+			m.mu.Unlock()
+			if cb != nil {
+				cb(nextP, recordedModel)
+			}
+			return reply, use, nil
+		}
+		lastErr = nextErr
+		log.Printf("pooled agent (%s): failover provider=%d:%s failed: %v", m.ws.Name, nextP.ID, nextP.Name, nextErr)
+		if ctx.Err() != nil || !isProviderFailoverError(nextErr) || len(exclude)+1 >= total {
+			return agent.Message{}, agent.Usage{}, lastErr
+		}
+		exclude[nextP.ID] = true
+	}
+	return agent.Message{}, agent.Usage{}, lastErr
 }
 
 // runDecisionWithFailover executes a decision/classify/verify call against ref, automatically
-// failing over to up to 3 distinct healthy providers on transient errors when ref is pooled.
+// failing over to up to 3 distinct healthy providers on provider-side errors when ref is pooled.
 func (s *Server) runDecisionWithFailover(ctx context.Context, ws *store.Workspace, ref workflow.ModelRef, op string, call func(p *store.Provider, key, wireModel string) error) (*store.Provider, error) {
 	exclude := map[int64]bool{}
 	var lastErr error
@@ -364,7 +565,7 @@ func (s *Server) runDecisionWithFailover(ctx context.Context, ws *store.Workspac
 		}
 		lastErr = err
 		log.Printf("%s (%s): model=%s provider=%d:%s (%s) failed: %v", op, ws.Name, formatModelLog(recordedModel, wireModel), p.ID, p.Name, p.Owner, err)
-		if !ref.Pooled() || ctx.Err() != nil || !agent.IsTransientError(err) || attempt+1 >= total {
+		if !ref.Pooled() || ctx.Err() != nil || !isProviderFailoverError(err) || attempt+1 >= total {
 			return p, err
 		}
 		exclude[p.ID] = true

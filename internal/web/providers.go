@@ -246,6 +246,8 @@ func (s *Server) buildProviderRowView(p *store.Provider, modelsByProv map[int64]
 	if p.IsTunnel {
 		tw = s.infTunnel.OnlineWorkers(p.ID)
 	}
+	probe, hasProbe := s.getLiveModels(p.ID)
+	probeUnhealthy := hasProbe && probe.Err != ""
 	v := providerRowView{
 		Provider:      p,
 		Models:        modelsByProv[p.ID],
@@ -256,9 +258,14 @@ func (s *Server) buildProviderRowView(p *store.Provider, modelsByProv map[int64]
 		TunnelWorkers: tw,
 		KindLabel:     providerKindLabel(p.Kind),
 	}
+	if v.LastErr == "" && probeUnhealthy {
+		v.LastErr = probe.Err
+	}
 	switch {
 	case p.IsTunnel && tw == 0:
 		v.StatusLabel, v.StatusTone = "Tunnel offline", "warn"
+	case p.IsTunnel && probeUnhealthy:
+		v.StatusLabel, v.StatusTone = "Backend unreachable", "err"
 	case v.CoolingDown:
 		v.StatusLabel, v.StatusTone = "Cooling down", "err"
 	case !store.SearchKind(p.Kind) && len(v.Models) == 0:
@@ -319,11 +326,14 @@ func (s *Server) buildWorkspaceRouting(u *store.User, allProvs map[int64]*store.
 				tw = s.infTunnel.OnlineWorkers(m.ProviderID)
 			}
 			modelInFlight := snap.ByModel[m.Model]
+			modelCooling := !snap.ModelCoolUntil[m.Model].IsZero()
+			probe, hasProbe := s.getLiveModels(m.ProviderID)
+			probeUnhealthy := hasProbe && probe.Err != ""
 			tone := "ok"
 			switch {
 			case isTun && tw == 0:
 				tone = "warn"
-			case !snap.CoolUntil.IsZero():
+			case modelCooling || probeUnhealthy:
 				tone = "err"
 			case modelInFlight > 0:
 				tone = "busy"
@@ -338,7 +348,7 @@ func (s *Server) buildWorkspaceRouting(u *store.User, allProvs map[int64]*store.
 				ModelInFlight: modelInFlight,
 				ProvInFlight:  snap.InFlight,
 				MaxConcurrent: m.MaxConcurrent,
-				CoolingDown:   !snap.CoolUntil.IsZero(),
+				CoolingDown:   modelCooling || probeUnhealthy,
 				StatusTone:    tone,
 			})
 			grp.InFlight += modelInFlight
@@ -856,9 +866,15 @@ func (s *Server) recordLiveModels(id int64, models []providers.Model, err error)
 	if s.liveModels == nil {
 		s.liveModels = map[int64]liveModelProbe{}
 	}
+	prev := s.liveModels[id]
 	p := liveModelProbe{Models: models, CheckedAt: s.clockNow().UTC()}
 	if err != nil {
 		p.Err = err.Error()
+		// Preserve last-known-good advertised models/roots across probe errors so
+		// wire-model alias resolution never silently reverts to an unmapped name.
+		if len(p.Models) == 0 && len(prev.Models) > 0 {
+			p.Models = prev.Models
+		}
 	}
 	s.liveModels[id] = p
 }
@@ -1285,9 +1301,11 @@ func (s *Server) CheckRoutes(ctx context.Context) {
 }
 
 // ProbeModelsLoop periodically re-probes /v1/models on every non-search provider so checkpoint
-// upgrades or reconnected tunnel workers automatically refresh advertised IDs and live root names.
+// upgrades, unhealthy backends behind online tunnels, or reconnected tunnel workers automatically
+// refresh advertised IDs, live root names, and pool eligibility.
+// Unhealthy providers are re-probed every 1 minute for fast recovery; healthy ones every 5 minutes.
 func (s *Server) ProbeModelsLoop(ctx context.Context) {
-	ticker := time.NewTicker(5 * time.Minute)
+	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
 	for {
 		select {
@@ -1298,6 +1316,7 @@ func (s *Server) ProbeModelsLoop(ctx context.Context) {
 			if err != nil {
 				continue
 			}
+			now := s.clockNow().UTC()
 			for _, p := range all {
 				if store.SearchKind(p.Kind) {
 					continue
@@ -1306,20 +1325,29 @@ func (s *Server) ProbeModelsLoop(ctx context.Context) {
 					continue
 				}
 				prev, hadPrev := s.getLiveModels(p.ID)
+				if hadPrev && prev.Err == "" && now.Sub(prev.CheckedAt) < 5*time.Minute {
+					continue
+				}
 				prevSig := ""
-				if hadPrev && prev.Err == "" {
+				if hadPrev && len(prev.Models) > 0 {
 					prevSig = formatLiveModelsLog(prev.Models)
 				}
 				pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 				found, derr := s.probeProviderModels(pctx, p)
 				cancel()
-				if derr == nil {
-					newSig := formatLiveModelsLog(found)
-					if newSig != prevSig {
-						log.Printf("provider %d (%s) live /v1/models updated: %s", p.ID, p.Name, newSig)
+				if derr != nil {
+					if !hadPrev || prev.Err == "" {
+						log.Printf("provider %d (%s) live /v1/models probe failed (skipping in pools until recovered): %v", p.ID, p.Name, derr)
 					}
-					_ = s.applyDiscoveredWindows(p.ID, found)
+					continue
 				}
+				newSig := formatLiveModelsLog(found)
+				if hadPrev && prev.Err != "" {
+					log.Printf("provider %d (%s) live /v1/models recovered: %s", p.ID, p.Name, newSig)
+				} else if newSig != prevSig {
+					log.Printf("provider %d (%s) live /v1/models updated: %s", p.ID, p.Name, newSig)
+				}
+				_ = s.applyDiscoveredWindows(p.ID, found)
 			}
 		}
 	}

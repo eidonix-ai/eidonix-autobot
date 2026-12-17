@@ -146,9 +146,7 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 		return 0, errors.New("agents run on OpenAI-compatible providers for now; Anthropic's API comes next")
 	}
 	wireModel, recordedModel := s.resolveProviderModel(p.ID, ref.Model)
-	poolCand := store.AvailableModel{ProviderID: p.ID, ProviderName: p.Name, Model: ref.Model, MaxConcurrent: p.MaxConcurrent}
-	rawModel := &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: wireModel}
-	model := &pooledAgentModel{pool: s.pool, cand: poolCand, inner: rawModel}
+	model := s.newPooledAgentModel(ws, ref, p, key, wireModel, "")
 	// The system prompt is only the harness's own preamble; everything about this task is in the
 	// first message, where it can be read on the block: Instruction, Additional instructions, Done when.
 	noTools := a.EffectiveNoTools()
@@ -296,7 +294,7 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 		subTools := subAgentTools(cfg.Tools, a.Internet)
 		subs = &agent.SubAgents{St: s.st, ModelName: recordedModel, Provider: p.ID, System: fmt.Sprintf(subPreamble, ws.Name), Tools: subTools,
 			Model: func(session string) agent.Model {
-				return &pooledAgentModel{pool: s.pool, cand: poolCand, inner: &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: wireModel, Session: session}}
+				return s.newPooledAgentModel(ws, ref, p, key, wireModel, session)
 			},
 			MaxTurns: a.MaxTurns, Window: cfg.Window, AtOnce: a.SubAgents, PerRun: a.SubAgentsPerRun,
 			Context: subAgentContext(kind, values), NoCitationMarks: cfg.NoCitationMarks}
@@ -309,7 +307,7 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 	} else {
 		conv = agent.NewResearchConversation(recordedModel, p.ID, cfg.System, cfg.Tools, closing)
 	}
-	rawModel.Session = conv.Session
+	model.SetSession(conv.Session)
 	var threadID int64
 	if th != nil {
 		threadID = th.ID
@@ -319,6 +317,11 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 	if err != nil {
 		return 0, err
 	}
+	model.SetOnFailover(func(nextP *store.Provider, nextModel string) {
+		if uerr := s.st.UpdateAgentRunProvider(id, nextModel, nextP.ID, nextP.Name, nextP.Owner); uerr != nil {
+			log.Printf("agent run %d: update failover provider: %v", id, uerr)
+		}
+	})
 	log.Printf("agent run %d (%s #%d %s): model=%s provider=%d:%s (%s)", id, ws.Name, item, workflow.DisplayName(n), formatModelLog(recordedModel, wireModel), p.ID, p.Name, p.Owner)
 	pad := s.st.Pad(threadID)
 	cfg.RunID, cfg.Pad = id, pad
@@ -345,7 +348,7 @@ func (s *Server) startAgent(parent context.Context, ws *store.Workspace, kind st
 			wtools = s.withLocalCode(ctx, ws, token, pull, false, wtools)
 		}
 		wconv = agent.NewWriterConversation(recordedModel, p.ID, base, wtools)
-		wmodel := &agent.OpenAI{Endpoint: p.Endpoint, Key: key, Model: wireModel, Session: wconv.Session}
+		wmodel := s.newPooledAgentModel(ws, ref, p, key, wireModel, wconv.Session)
 		writer = agent.Writer{Config: agent.Config{Model: wmodel, System: base, Tools: wtools, MaxTurns: a.EffectiveReportTurns(), RunID: id, Window: cfg.Window, NoCitationMarks: cfg.NoCitationMarks},
 			Conv: wconv, Intro: intro, SummaryFormat: strings.TrimSpace(workflow.Render(a.EffectiveSummaryFormat(kind), values)), Time: reportMinutes * time.Minute, WarnPercent: a.EffectiveTimeWarn()}
 	}

@@ -97,6 +97,14 @@ func (s *Store) StartAgentRun(r AgentRun, by *User) (run, conv, thread int64, er
 	return run, conv, thread, tx.Commit()
 }
 
+// UpdateAgentRunProvider updates the recorded model and provider attribution on an active agent run
+// when pooled failover switches it to a healthy backup provider.
+func (s *Store) UpdateAgentRunProvider(id int64, model string, providerID int64, providerName, providerOwner string) error {
+	_, err := s.db.Exec(`UPDATE agent_runs SET model = ?, provider_id = ?, provider_name = ?, provider_owner = ? WHERE id = ?`,
+		model, providerID, providerName, providerOwner, id)
+	return err
+}
+
 // newConversation adds the row of a conversation that is never continued: every session starts
 // fresh, from its thread's scratchpad.
 func (s *Store) newConversation(tx *sql.Tx, r AgentRun) (int64, error) {

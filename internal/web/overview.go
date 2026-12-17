@@ -70,16 +70,6 @@ func (s *Server) distillPatchOverviewAsync(ws *store.Workspace, it store.MergeRe
 		if !ref.Set() {
 			return
 		}
-		p, apiKey, release, _, err := s.acquireStepModel(ctx, ws, ref, false, nil, true)
-		if err != nil {
-			log.Printf("patch overview (%s #%d): acquire model %s: %v", ws.Name, it.Number, ref.Model, err)
-			return
-		}
-		defer release(nil)
-		if p.Kind != store.KindOpenAI {
-			return
-		}
-
 		report := strings.TrimSpace(it.ReviewReport)
 		if len(report) > 14000 {
 			report = report[:14000]
@@ -122,14 +112,38 @@ Rules:
 4. Keep it tight (~80–150 words total).`,
 			ws.Name, it.Number, it.Title, it.Author, prBodySection, filesSection, vp, report)
 
-		wireModel, recordedModel := s.resolveProviderModel(p.ID, ref.Model)
-		model := &agent.OpenAI{Endpoint: p.Endpoint, Key: apiKey, Model: wireModel}
-		msg, _, err := model.Complete(ctx, []agent.Message{
+		msgs := []agent.Message{
 			{Role: "system", Content: "You write concise, jargon-free plain-English patch overviews for repository maintainers reviewing merge-ready pull requests. Output clean Markdown only (no outer heading, no code fences)."},
 			{Role: "user", Content: prompt},
-		}, nil)
-		if err != nil {
-			log.Printf("patch overview (%s #%d): model.Complete (%s): %v", ws.Name, it.Number, formatModelLog(recordedModel, wireModel), err)
+		}
+		exclude := map[int64]bool{}
+		var msg agent.Message
+		var gotReply bool
+		for attempt := 0; attempt < 3; attempt++ {
+			p, apiKey, release, total, aerr := s.acquireStepModel(ctx, ws, ref, false, exclude, true)
+			if aerr != nil {
+				log.Printf("patch overview (%s #%d): acquire model %s: %v", ws.Name, it.Number, ref.Model, aerr)
+				return
+			}
+			if p.Kind != store.KindOpenAI {
+				release(nil)
+				return
+			}
+			wireModel, recordedModel := s.resolveProviderModel(p.ID, ref.Model)
+			m, _, cerr := (&agent.OpenAI{Endpoint: p.Endpoint, Key: apiKey, Model: wireModel}).Complete(ctx, msgs, nil)
+			release(cerr)
+			if cerr == nil {
+				msg = m
+				gotReply = true
+				break
+			}
+			log.Printf("patch overview (%s #%d): model.Complete (%s) provider=%d:%s: %v", ws.Name, it.Number, formatModelLog(recordedModel, wireModel), p.ID, p.Name, cerr)
+			if !ref.Pooled() || ctx.Err() != nil || !isProviderFailoverError(cerr) || attempt+1 >= total {
+				return
+			}
+			exclude[p.ID] = true
+		}
+		if !gotReply {
 			return
 		}
 		out := strings.TrimSpace(msg.Content)
