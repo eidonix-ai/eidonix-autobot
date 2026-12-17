@@ -81,6 +81,8 @@ func main() {
 		err = caseCmd(os.Args[2:])
 	case "stop-run":
 		err = stopRunCmd(os.Args[2:])
+	case "resume-runs":
+		err = resumeRunsCmd(os.Args[2:])
 	case "inference":
 		err = inferenceCmd(os.Args[2:])
 	case "pool-model":
@@ -694,6 +696,92 @@ func poolModelCmd(args []string) error {
 			}
 			fmt.Printf("pooled %s on %s (%s): v%d -> v%d\n", modelName, ws.Name, k, wf.Version, newVer)
 		}
+	}
+	return nil
+}
+
+// resumeRunsCmd resumes one or more failed/stopped non-dry workflow runs from their exact point
+// of failure (preserving completed steps such as finished Frontier reviews and already-posted
+// comments, and resetting only failed/stopped/running steps plus their downstream skipped nodes).
+func resumeRunsCmd(args []string) error {
+	fs := flag.NewFlagSet("resume-runs", flag.ExitOnError)
+	db := dbFlag(fs)
+	fs.Parse(args)
+	if fs.NArg() == 0 {
+		return errors.New("usage: autobot resume-runs [-db FILE] RUN_ID [RUN_ID...]")
+	}
+	st, err := store.Open(*db)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	for _, raw := range fs.Args() {
+		id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if err != nil || id <= 0 {
+			return fmt.Errorf("invalid run ID %q", raw)
+		}
+		run, err := st.WorkflowRun(id)
+		if err != nil {
+			return fmt.Errorf("run %d: %w", id, err)
+		}
+		if run.DryRun || (run.Status != "failed" && run.Status != "stopped") {
+			fmt.Printf("skip run %d (item #%d): status=%s dry_run=%v\n", run.ID, run.Item, run.Status, run.DryRun)
+			continue
+		}
+		steps, err := st.WorkflowSteps(run.ID)
+		if err != nil {
+			return fmt.Errorf("run %d steps: %w", id, err)
+		}
+		var g workflow.Graph
+		_ = json.Unmarshal([]byte(run.Graph), &g)
+		resetSet := map[string]bool{}
+		for nid, stp := range steps {
+			if stp.Status == "failed" || stp.Status == "stopped" || stp.Status == "running" {
+				resetSet[nid] = true
+				for rid := range g.ReachableFrom(nid) {
+					if rid != nid && steps[rid].Status == "skipped" {
+						resetSet[rid] = true
+					}
+				}
+			}
+		}
+		var resetNodes []string
+		for nid := range resetSet {
+			resetNodes = append(resetNodes, nid)
+		}
+		updatedGraph := ""
+		if wf, err := st.Workflow(run.WorkspaceID, run.Kind); err == nil && wf != nil && wf.Live && len(resetSet) > 0 {
+			var liveG workflow.Graph
+			if json.Unmarshal([]byte(wf.Graph), &liveG) == nil {
+				liveNodes := make(map[string]workflow.Node, len(liveG.Nodes))
+				for _, ln := range liveG.Nodes {
+					liveNodes[ln.ID] = ln
+				}
+				changed := false
+				for i, n := range g.Nodes {
+					if !resetSet[n.ID] {
+						continue
+					}
+					if ln, ok := liveNodes[n.ID]; ok && ln.Type == n.Type {
+						if string(ln.Settings) != string(n.Settings) || ln.Name != n.Name {
+							g.Nodes[i].Settings = ln.Settings
+							g.Nodes[i].Name = ln.Name
+							changed = true
+						}
+					}
+				}
+				if changed {
+					if b, merr := json.Marshal(g); merr == nil {
+						updatedGraph = string(b)
+					}
+				}
+			}
+		}
+		resumed, err := st.ResumeFailedRunWithGraph(run.ID, resetNodes, updatedGraph)
+		if err != nil {
+			return fmt.Errorf("resume run %d: %w", id, err)
+		}
+		fmt.Printf("resumed run %d (ws=%d #%d): ok=%v reset=%d steps\n", run.ID, run.WorkspaceID, run.Item, resumed, len(resetNodes))
 	}
 	return nil
 }
