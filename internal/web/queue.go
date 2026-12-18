@@ -616,7 +616,7 @@ func (s *Server) resumeWorkflowRun(w http.ResponseWriter, r *http.Request) {
 			resetNodes = append(resetNodes, nid)
 		}
 		updatedGraph := ""
-		if wf, liveG, lerr := s.loadWorkflow(ws, run.Kind); lerr == nil && wf != nil && wf.Live && len(resetSet) > 0 {
+		if wf, liveG, lerr := s.loadWorkflow(ws, run.Kind); lerr == nil && wf != nil && wf.Live {
 			liveNodes := make(map[string]workflow.Node, len(liveG.Nodes))
 			for _, ln := range liveG.Nodes {
 				liveNodes[ln.ID] = ln
@@ -627,7 +627,7 @@ func (s *Server) resumeWorkflowRun(w http.ResponseWriter, r *http.Request) {
 				changed = true
 			}
 			for i, n := range g.Nodes {
-				if !resetSet[n.ID] {
+				if !resetSet[n.ID] && steps[n.ID].Status != "pending" {
 					continue
 				}
 				if ln, ok := liveNodes[n.ID]; ok && ln.Type == n.Type {

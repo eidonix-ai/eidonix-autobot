@@ -750,7 +750,7 @@ func resumeRunsCmd(args []string) error {
 			resetNodes = append(resetNodes, nid)
 		}
 		updatedGraph := ""
-		if wf, err := st.Workflow(run.WorkspaceID, run.Kind); err == nil && wf != nil && wf.Live && len(resetSet) > 0 {
+		if wf, err := st.Workflow(run.WorkspaceID, run.Kind); err == nil && wf != nil && wf.Live {
 			var liveG workflow.Graph
 			if json.Unmarshal([]byte(wf.Graph), &liveG) == nil {
 				liveNodes := make(map[string]workflow.Node, len(liveG.Nodes))
@@ -763,7 +763,7 @@ func resumeRunsCmd(args []string) error {
 					changed = true
 				}
 				for i, n := range g.Nodes {
-					if !resetSet[n.ID] {
+					if !resetSet[n.ID] && steps[n.ID].Status != "pending" {
 						continue
 					}
 					if ln, ok := liveNodes[n.ID]; ok && ln.Type == n.Type {
