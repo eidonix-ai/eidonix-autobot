@@ -116,7 +116,9 @@ func ModelAllowedForJob(allowedModels, agreedModel string) bool {
 }
 
 // OpenReviewJob records a waiting external-review job for (runID, nodeID), or returns the existing
-// one on restart/resume so a resumed workflow never duplicates the job.
+// one on restart/resume so a resumed workflow never duplicates an open/claimed/completed job.
+// If a prior job for (runID, nodeID) ended cancelled or timed_out (e.g. superseded SHA before a
+// manual resume or loop retry), it is cleanly reopened with the fresh head_sha and payload.
 func (s *Store) OpenReviewJob(job ReviewJob) (*ReviewJob, error) {
 	if job.LeaseMinutes <= 0 {
 		job.LeaseMinutes = 20
@@ -126,10 +128,35 @@ func (s *Store) OpenReviewJob(job ReviewJob) (*ReviewJob, error) {
 	if job.ExpiresAt.IsZero() {
 		exp = ts + 6*3600
 	}
-	_, err := s.db.Exec(`INSERT OR IGNORE INTO review_jobs
+	_, err := s.db.Exec(`INSERT INTO review_jobs
 		(workspace_id, run_id, node_id, node_name, item_kind, item_number, head_sha, title,
 		 instruction, goal, allowed_models, status, lease_minutes, created_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
+		ON CONFLICT(run_id, node_id) DO UPDATE SET
+			node_name = excluded.node_name,
+			head_sha = excluded.head_sha,
+			title = excluded.title,
+			instruction = excluded.instruction,
+			goal = excluded.goal,
+			allowed_models = excluded.allowed_models,
+			status = 'open',
+			lease_minutes = excluded.lease_minutes,
+			claimed_by = NULL,
+			claimed_token = NULL,
+			claimed_discord = '',
+			claimed_model = '',
+			claimed_at = 0,
+			lease_expires = 0,
+			claim_id = '',
+			submitted_by = NULL,
+			submitted_discord = '',
+			submitted_model = '',
+			summary = '',
+			report = '',
+			created_at = excluded.created_at,
+			expires_at = excluded.expires_at,
+			finished_at = 0
+		WHERE review_jobs.status IN ('cancelled', 'timed_out')`,
 		job.WorkspaceID, job.RunID, job.NodeID, job.NodeName, job.ItemKind, job.ItemNumber, job.HeadSHA, job.Title,
 		job.Instruction, job.Goal, strings.TrimSpace(job.AllowedModels), job.LeaseMinutes, ts, exp)
 	if err != nil {

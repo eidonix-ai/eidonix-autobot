@@ -318,3 +318,32 @@ func TestReviewJobResilienceAgainstTokenWaste(t *testing.T) {
 		t.Fatalf("when no idle peers exist, busy tokA should claim job15 immediately: got %+v err=%v", c15, err)
 	}
 }
+
+func TestOpenReviewJobReopensCancelledOrTimedOut(t *testing.T) {
+	st := open(t)
+	admin, _ := st.CreateUser("admin", "Admin", "password12345", true)
+	ws, _ := st.CreateWorkspace("o/r", admin, "", "")
+	runID, err := st.StartWorkflowRun(WorkflowRun{WorkspaceID: ws.ID, Kind: "pr", EventNode: "ev", Item: 538, HeadSHA: "oldsha", Graph: `{}`}, []string{"ev", "ext1"}, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j1, err := st.OpenReviewJob(ReviewJob{WorkspaceID: ws.ID, RunID: runID, NodeID: "ext1", ItemKind: "pr", ItemNumber: 538, HeadSHA: "oldsha", Instruction: "old", ExpiresAt: time.Now().Add(time.Hour)})
+	if err != nil || j1.Status != "open" {
+		t.Fatalf("open j1: %+v err=%v", j1, err)
+	}
+	if err := st.CancelSupersededReviewJobs(ws.ID, 538, "newsha"); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, _ := st.ReviewJobFor(runID, "ext1")
+	if cancelled.Status != "cancelled" {
+		t.Fatalf("want cancelled, got %s", cancelled.Status)
+	}
+	// Resuming the run must reopen the cancelled job with the fresh SHA instead of returning the old cancelled row.
+	j2, err := st.OpenReviewJob(ReviewJob{WorkspaceID: ws.ID, RunID: runID, NodeID: "ext1", ItemKind: "pr", ItemNumber: 538, HeadSHA: "newsha", Instruction: "fresh", ExpiresAt: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j2.Status != "open" || j2.HeadSHA != "newsha" || j2.Instruction != "fresh" || !j2.FinishedAt.IsZero() {
+		t.Fatalf("expected reopened open job on newsha, got %+v", j2)
+	}
+}
