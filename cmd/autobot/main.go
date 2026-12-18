@@ -758,6 +758,10 @@ func resumeRunsCmd(args []string) error {
 					liveNodes[ln.ID] = ln
 				}
 				changed := false
+				if g.Defaults != liveG.Defaults {
+					g.Defaults = liveG.Defaults
+					changed = true
+				}
 				for i, n := range g.Nodes {
 					if !resetSet[n.ID] {
 						continue

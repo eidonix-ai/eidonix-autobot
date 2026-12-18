@@ -86,6 +86,10 @@ func post(ctx context.Context, url, key string, body, out any) error {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		var netErr interface{ Timeout() bool }
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			return fmt.Errorf("%s timed out after 60s", req.URL.Host)
+		}
 		return fmt.Errorf("could not reach %s", req.URL.Host)
 	}
 	defer resp.Body.Close()

@@ -652,7 +652,7 @@ func IsTransientMessage(msg string) bool {
 		" 408 ", " 429 ", " 500 ", " 502 ", " 503 ", " 504 ",
 		" 520 ", " 521 ", " 522 ", " 523 ", " 524 ", " 529 ",
 		"server_is_overloaded", "overloaded", "rate limit", "too many requests",
-		"temporarily unavailable", "could not reach", "reading the answer",
+		"temporarily unavailable", "could not reach", "timed out", "reading the answer",
 		"unexpected eof", "connection reset", "connection refused", "broken pipe",
 		"i/o timeout", "tls handshake timeout", "stream error",
 		"answered with something other than a chat completion",

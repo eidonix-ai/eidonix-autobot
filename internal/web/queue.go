@@ -622,6 +622,10 @@ func (s *Server) resumeWorkflowRun(w http.ResponseWriter, r *http.Request) {
 				liveNodes[ln.ID] = ln
 			}
 			changed := false
+			if g.Defaults != liveG.Defaults {
+				g.Defaults = liveG.Defaults
+				changed = true
+			}
 			for i, n := range g.Nodes {
 				if !resetSet[n.ID] {
 					continue
