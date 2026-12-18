@@ -187,6 +187,7 @@ func New(st *store.Store, gh GitHub) (*Server, error) {
 	}
 	s.routes()
 	netguard.SetTunnel(s.infTunnel)
+	s.seedProviderPoolHealth()
 	s.MigrateWorkflows() // blocks' tags are their names now: older workflows are brought up to date
 	go func() {
 		defer survive("startup warm repo facts", nil)

@@ -314,3 +314,36 @@ func firstLineOf(s string, n int) string {
 	}
 	return first
 }
+
+// ProviderRunSample summarizes one finished agent run for seeding live provider health on startup.
+type ProviderRunSample struct {
+	ProviderID int64
+	Model      string
+	Status     string
+	StartedAt  time.Time
+	Summary    string
+}
+
+// RecentProviderRuns returns finished agent runs with provider attribution since the given time,
+// ordered oldest-first so callers can replay them into the rolling provider health window.
+func (s *Store) RecentProviderRuns(since time.Time) ([]ProviderRunSample, error) {
+	rows, err := s.db.Query(`SELECT provider_id, model, status, started_at, summary
+		FROM agent_runs
+		WHERE provider_id > 0 AND status IN ('met', 'failed', 'budget', 'blocked') AND started_at >= ?
+		ORDER BY id ASC`, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ProviderRunSample
+	for rows.Next() {
+		var r ProviderRunSample
+		var started int64
+		if err := rows.Scan(&r.ProviderID, &r.Model, &r.Status, &started, &r.Summary); err != nil {
+			return nil, err
+		}
+		r.StartedAt = time.Unix(started, 0)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}

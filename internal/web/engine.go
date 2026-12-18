@@ -1824,6 +1824,19 @@ func (s *Server) agentStep(ctx context.Context, rs *runState, n workflow.Node, a
 			}
 			return stepOutcome{agentRun: id, err: fmt.Errorf("the agent failed: %s", tr.Error), transient: providerFail}
 		}
+		if run.Status == agent.Blocked {
+			// Never forward a "blocked" refusal (e.g. a corrupted/degraded donor claiming the prompt
+			// was missing) into downstream Post steps. Penalize the provider and retry on a healthy peer.
+			reason := cmp.Or(oneLineOf(tr.Summary, 160), tr.Error, "agent reported blocked")
+			s.pool.recordRunOutcome(run.ProviderID, a.Model.Model, false, "agent blocked: "+reason)
+			transient := rs.run.RetryCount < 2 && a.Model.Pooled()
+			if transient {
+				if cands, cerr := s.eligibleModels(rs.ws, a.Model, false); cerr != nil || len(cands) <= 1 {
+					transient = false
+				}
+			}
+			return stepOutcome{agentRun: id, err: fmt.Errorf("the agent reported blocked: %s", reason), transient: transient}
+		}
 		if run.Status == agent.Met {
 			s.pool.recordRunOutcome(run.ProviderID, a.Model.Model, true, "")
 		}

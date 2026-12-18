@@ -1,9 +1,13 @@
 package web
 
 import (
+	"bytes"
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"regexp"
@@ -13,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eidonix-ai/autobot/internal/agent"
 	"github.com/eidonix-ai/autobot/internal/decisions"
 	"github.com/eidonix-ai/autobot/internal/netguard"
 	"github.com/eidonix-ai/autobot/internal/providers"
@@ -1352,6 +1357,7 @@ func (s *Server) ProbeModelsLoop(ctx context.Context) {
 				}
 				prev, hadPrev := s.getLiveModels(p.ID)
 				if hadPrev && prev.Err == "" && now.Sub(prev.CheckedAt) < 5*time.Minute {
+					s.runDegradedCanaries(ctx, p)
 					continue
 				}
 				prevSig := ""
@@ -1374,8 +1380,139 @@ func (s *Server) ProbeModelsLoop(ctx context.Context) {
 					log.Printf("provider %d (%s) live /v1/models updated: %s", p.ID, p.Name, newSig)
 				}
 				_ = s.applyDiscoveredWindows(p.ID, found)
+				// Run a live 16-token inference canary for any degraded model whose cooldown has
+				// elapsed so broken/crawling donors stay quarantined until they prove fast inference.
+				s.runDegradedCanaries(ctx, p)
 			}
 		}
+	}
+}
+
+var canaryHTTP = &http.Client{
+	Transport:     netguard.Transport(),
+	Timeout:       15 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+func (s *Server) runDegradedCanaries(ctx context.Context, p *store.Provider) {
+	if s.pool == nil || p == nil || p.Kind != store.KindOpenAI {
+		return
+	}
+	targets := s.pool.canaryTargets(p.ID)
+	if len(targets) == 0 {
+		return
+	}
+	key, err := s.st.ProviderKey(p.ID)
+	if err != nil {
+		return
+	}
+	for _, model := range targets {
+		wireModel, _ := s.resolveProviderModel(p.ID, model)
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		start := s.clockNow()
+		cerr := probeChatCanary(cctx, p.Endpoint, key, wireModel)
+		elapsed := s.clockNow().Sub(start)
+		cancel()
+		if cerr == nil && elapsed < canaryMaxLatency {
+			s.pool.recordCanary(p.ID, model, true, elapsed, "")
+			log.Printf("provider %d (%s) model=%s passed inference canary in %s — restored to healthy pool",
+				p.ID, p.Name, model, elapsed.Round(time.Millisecond))
+		} else {
+			reason := ""
+			if cerr != nil {
+				reason = cerr.Error()
+			}
+			s.pool.recordCanary(p.ID, model, false, elapsed, reason)
+			log.Printf("provider %d (%s) model=%s failed inference canary (%s, elapsed=%s) — keeping quarantined",
+				p.ID, p.Name, model, reason, elapsed.Round(time.Millisecond))
+		}
+	}
+}
+
+func probeChatCanary(ctx context.Context, endpoint, key, wireModel string) error {
+	payload := map[string]any{
+		"model":      wireModel,
+		"max_tokens": 16,
+		"messages": []map[string]string{
+			{"role": "user", "content": "Reply with just OK."},
+		},
+	}
+	body, _ := json.Marshal(payload)
+	url := strings.TrimRight(endpoint, "/") + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := canaryHTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&parsed); err != nil {
+		return fmt.Errorf("invalid canary JSON: %w", err)
+	}
+	if len(parsed.Choices) == 0 {
+		return errors.New("empty choices in canary response")
+	}
+	return nil
+}
+
+// seedProviderPoolHealth replays the last 2 hours of finished agent runs from SQLite into s.pool
+// on startup so restarts and deploys never erase a degraded donor's recent reliability history.
+func (s *Server) seedProviderPoolHealth() {
+	if s.pool == nil || s.st == nil {
+		return
+	}
+	since := s.clockNow().Add(-2 * time.Hour)
+	samples, err := s.st.RecentProviderRuns(since)
+	if err != nil || len(samples) == 0 {
+		return
+	}
+	// Map each provider's configured model names so recorded root names (e.g. DeepSeek-V4.1-Flash-1214)
+	// seed the matching configured pool key (e.g. deepseek-4.1-flash-1214).
+	provModels := map[int64][]string{}
+	if all, err := s.st.Providers(0); err == nil {
+		for _, p := range all {
+			if full, err := s.st.Provider(p.ID); err == nil && full != nil {
+				provModels[p.ID] = full.Models
+			}
+		}
+	}
+	for _, r := range samples {
+		var tr agent.Transcript
+		_ = json.Unmarshal([]byte(r.Summary), &tr)
+		ok := r.Status == agent.Met
+		reason := ""
+		if !ok {
+			if r.Status == agent.Budget && strings.TrimSpace(tr.Report) != "" {
+				// Budget runs that still produced a report (turn cap on fast providers) are not provider faults.
+				continue
+			}
+			reason = cmp.Or(tr.Error, r.Status)
+		}
+		targetModel := r.Model
+		for _, cfgM := range provModels[r.ProviderID] {
+			if strings.EqualFold(cfgM, r.Model) || normalizeModelKey(cfgM) == normalizeModelKey(r.Model) {
+				targetModel = cfgM
+				break
+			}
+		}
+		s.pool.seedOutcome(r.ProviderID, targetModel, ok, r.StartedAt, reason)
 	}
 }
 

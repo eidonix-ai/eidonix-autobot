@@ -32,13 +32,18 @@ var slowProviderCooldowns = []time.Duration{
 	10 * time.Minute,
 }
 
+// pooledTurnTimeout bounds a single LLM turn on a pooled provider when at least one other peer
+// exists, so a hung donor aborts and fails over mid-turn before the step's wall-clock deadline dies.
+var pooledTurnTimeout = 150 * time.Second
+
 const (
 	defaultPoolWaitCap = 0 // 0 = wait until a concurrency slot frees or ctx is canceled (strict MaxConcurrent)
 
 	healthWindowSize     = 16               // rolling window of recent outcomes per (provider, model)
 	healthPriorOK        = 2                // Bayesian prior so brand-new providers start at 100 and tolerate 1 blip
 	healthDegradedThresh = 70               // score < 70 demotes provider into Tier 2 (avoided while healthy peers exist)
-	healthDecayAfter     = 15 * time.Minute // idle half-open recovery so fixed donors automatically rejoin the pool
+	canaryMaxLatency     = 10 * time.Second // max acceptable latency for a 16-token inference canary to restore a degraded provider
+	canaryRetryCooldown  = 5 * time.Minute  // cooldown extension when a quarantined provider fails its inference canary
 	minTPSTokens         = 40               // minimum output tokens for a meaningful tok/s measurement
 	minTPSElapsed        = 2 * time.Second  // minimum turn duration for a meaningful tok/s measurement
 	slowTurnMinElapsed   = 30 * time.Second // turn duration above which < slowTokPerSec triggers slow-provider degradation
@@ -110,35 +115,15 @@ func (h *modelHealthState) pushOutcome(ok bool, now time.Time) {
 	}
 }
 
-// decayIfStale implements half-open circuit-breaker recovery: once a degraded provider has had no
-// bad events for healthDecayAfter (and its cooldown has elapsed), its stale penalty decays back
-// toward neutral so a repaired donor automatically re-enters normal routing.
-func (h *modelHealthState) decayIfStale(now time.Time) {
-	if h == nil || h.lastBadAt.IsZero() || now.Before(h.coolUntil) {
-		return
-	}
-	if now.Sub(h.lastBadAt) < healthDecayAfter {
-		return
-	}
-	h.outcomes = nil
-	h.slowStreak = 0
-	h.fails = 0
-	if h.tpsSamples > 0 && h.tpsEWMA < fastTokPerSec {
-		h.tpsEWMA = 0
-		h.tpsSamples = 0
-	}
-	h.lastBadAt = time.Time{}
-	h.lastErr = ""
-}
-
 // score returns the 0..100 health score for this (provider, model) pair.
 // Reliability accounts for up to 70 points (Bayesian smoothed over recent outcomes) and measured
 // output throughput accounts for up to 30 points (25+ tok/s = 30, <=5 tok/s = 0).
+// Degraded providers do NOT blindly decay back into Tier 1 on a timer; they stay quarantined
+// until they pass a live inference canary (see recordCanary) or complete a fast turn.
 func (h *modelHealthState) score(now time.Time) int {
 	if h == nil {
 		return 100
 	}
-	h.decayIfStale(now)
 	okCount := healthPriorOK
 	total := healthPriorOK
 	for _, v := range h.outcomes {
@@ -459,7 +444,6 @@ func (p *providerPool) recordTurn(id int64, model string, outTokens int, elapsed
 	defer p.mu.Unlock()
 	now := p.now()
 	h := p.stateLocked(id).ensureHealth(model)
-	h.decayIfStale(now)
 
 	measuredTPS := false
 	var tps float64
@@ -509,7 +493,6 @@ func (p *providerPool) recordRunOutcome(id int64, model string, ok bool, reason 
 	defer p.mu.Unlock()
 	now := p.now()
 	h := p.stateLocked(id).ensureHealth(model)
-	h.decayIfStale(now)
 	h.pushOutcome(ok, now)
 	if ok {
 		if h.tpsSamples == 0 || h.tpsEWMA >= slowTokPerSec {
@@ -525,6 +508,79 @@ func (p *providerPool) recordRunOutcome(id int64, model string, ok bool, reason 
 	}
 	if reason != "" {
 		h.lastErr = reason
+	}
+}
+
+// seedOutcome replays a recent historical run outcome (from SQLite on startup) into the rolling
+// health window so restarts never erase a bad donor's degradation history.
+func (p *providerPool) seedOutcome(id int64, model string, ok bool, at time.Time, reason string) {
+	if p == nil || id == 0 || model == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	h := p.stateLocked(id).ensureHealth(model)
+	h.pushOutcome(ok, at)
+	if !ok && reason != "" {
+		h.lastErr = reason
+	}
+}
+
+// canaryTargets returns models on provider id that are currently degraded (score < threshold)
+// and whose cooldown has elapsed, making them eligible for a live inference canary probe.
+func (p *providerPool) canaryTargets(id int64) []string {
+	if p == nil || id == 0 {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.byID[id]
+	if st == nil {
+		return nil
+	}
+	now := p.now()
+	var out []string
+	for m, h := range st.modelHealth {
+		if h == nil || now.Before(h.coolUntil) {
+			continue
+		}
+		if h.score(now) < healthDegradedThresh {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// recordCanary updates health for (provider, model) after a live inference canary probe.
+// Passing in < canaryMaxLatency restores the model to healthy Tier 1; failing keeps it
+// quarantined for canaryRetryCooldown so degraded donors never touch real PR traffic.
+func (p *providerPool) recordCanary(id int64, model string, ok bool, elapsed time.Duration, reason string) {
+	if p == nil || id == 0 || model == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	h := p.stateLocked(id).ensureHealth(model)
+	if ok && elapsed < canaryMaxLatency {
+		h.outcomes = nil
+		h.fails = 0
+		h.slowStreak = 0
+		h.coolUntil = time.Time{}
+		h.lastErr = ""
+		h.lastBadAt = time.Time{}
+		if h.tpsSamples > 0 && h.tpsEWMA < fastTokPerSec {
+			h.tpsEWMA = 0
+			h.tpsSamples = 0
+		}
+		return
+	}
+	h.pushOutcome(false, now)
+	h.coolUntil = now.Add(canaryRetryCooldown)
+	if !ok && reason != "" {
+		h.lastErr = "canary failed: " + reason
+	} else {
+		h.lastErr = fmt.Sprintf("canary too slow (%s)", elapsed.Round(100*time.Millisecond))
 	}
 }
 
@@ -757,6 +813,22 @@ func (m *pooledAgentModel) SetOnFailover(fn func(p *store.Provider, recordedMode
 	m.onFailover = fn
 }
 
+func (m *pooledAgentModel) hasOtherCandidate(excludeID int64) bool {
+	if m.srv == nil || m.ws == nil || !m.ref.Pooled() {
+		return false
+	}
+	cands, err := m.srv.eligibleModels(m.ws, m.ref, false)
+	if err != nil {
+		return false
+	}
+	for _, c := range cands {
+		if c.ProviderID != excludeID && c.Kind == store.KindOpenAI {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *pooledAgentModel) Complete(ctx context.Context, msgs []agent.Message, tools []agent.ToolSpec) (agent.Message, agent.Usage, error) {
 	m.mu.Lock()
 	cand := m.cand
@@ -771,9 +843,21 @@ func (m *pooledAgentModel) Complete(ctx context.Context, msgs []agent.Message, t
 	if err != nil {
 		return agent.Message{}, agent.Usage{}, err
 	}
+	turnCtx := ctx
+	var turnCancel context.CancelFunc
+	if pooledTurnTimeout > 0 && m.hasOtherCandidate(cand.ProviderID) {
+		turnCtx, turnCancel = context.WithTimeout(ctx, pooledTurnTimeout)
+	}
 	start := m.pool.now()
-	reply, use, err := inner.Complete(ctx, msgs, tools)
+	reply, use, err := inner.Complete(turnCtx, msgs, tools)
 	elapsed := m.pool.now().Sub(start)
+	turnTimedOut := turnCancel != nil && turnCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+	if turnCancel != nil {
+		turnCancel()
+	}
+	if err != nil && turnTimedOut {
+		err = fmt.Errorf("provider %s timed out on turn after %s", cand.ProviderName, pooledTurnTimeout)
+	}
 	release(err)
 	slowDegraded := m.pool.recordTurn(cand.ProviderID, cand.Model, use.Out, elapsed, err)
 	if err == nil {
@@ -803,9 +887,21 @@ func (m *pooledAgentModel) Complete(ctx context.Context, msgs []agent.Message, t
 		log.Printf("pooled agent (%s): failing over model=%s from provider=%d:%s to provider=%d:%s (%s) after error: %v",
 			m.ws.Name, formatModelLog(recordedModel, wireModel), cand.ProviderID, cand.ProviderName, nextP.ID, nextP.Name, nextP.Owner, lastErr)
 		nextInner := &agent.OpenAI{Endpoint: nextP.Endpoint, Key: nextKey, Model: wireModel, Session: session}
+		fCtx := ctx
+		var fCancel context.CancelFunc
+		if pooledTurnTimeout > 0 && len(exclude)+1 < total {
+			fCtx, fCancel = context.WithTimeout(ctx, pooledTurnTimeout)
+		}
 		fStart := m.pool.now()
-		reply, use, nextErr := nextInner.Complete(ctx, msgs, tools)
+		reply, use, nextErr := nextInner.Complete(fCtx, msgs, tools)
 		fElapsed := m.pool.now().Sub(fStart)
+		fTimedOut := fCancel != nil && fCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+		if fCancel != nil {
+			fCancel()
+		}
+		if nextErr != nil && fTimedOut {
+			nextErr = fmt.Errorf("provider %s timed out on turn after %s", nextP.Name, pooledTurnTimeout)
+		}
 		nextRelease(nextErr)
 		m.pool.recordTurn(nextP.ID, m.ref.Model, use.Out, fElapsed, nextErr)
 		if nextErr == nil {

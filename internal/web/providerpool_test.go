@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eidonix-ai/autobot/internal/agent"
 	"github.com/eidonix-ai/autobot/internal/protocol"
 	"github.com/eidonix-ai/autobot/internal/store"
 	"github.com/eidonix-ai/autobot/internal/workflow"
@@ -508,23 +509,34 @@ func TestProviderHealthSlowDegradationAndRecovery(t *testing.T) {
 		release(nil)
 	}
 
-	// Even after the 2m slow cooldown expires, SlowB's low health score keeps it in Tier 2 (degraded)
-	// until half-open decay (15m) elapses.
-	now = now.Add(3 * time.Minute)
+	// Even after the 2m slow cooldown AND 20m idle time elapse, SlowB MUST remain quarantined in
+	// Tier 2 (no blind time-decay back into production traffic) until it passes an inference canary.
+	now = now.Add(20 * time.Minute)
 	chosen, release, err := pool.acquire(context.Background(), cands, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	release(nil)
 	if chosen.ProviderID != 1 {
-		t.Fatalf("after cooldown but before decay, picked SlowB (%d), want FastA (1)", chosen.ProviderID)
+		t.Fatalf("before passing canary, picked SlowB (%d), want FastA (1)", chosen.ProviderID)
+	}
+	targets := pool.canaryTargets(2)
+	if len(targets) != 1 || targets[0] != "deepseek-4.1-flash-1214" {
+		t.Fatalf("expected SlowB model in canaryTargets, got %v", targets)
 	}
 
-	// After 15m idle half-open decay, SlowB's stale degradation resets and it rejoins rotation.
-	now = now.Add(15 * time.Minute)
+	// A slow/failed canary keeps SlowB quarantined and extends cooldown.
+	pool.recordCanary(2, "deepseek-4.1-flash-1214", false, 12*time.Second, "timeout")
+	if got := pool.canaryTargets(2); len(got) != 0 {
+		t.Fatalf("expected SlowB cooling after failed canary, got targets %v", got)
+	}
+	now = now.Add(6 * time.Minute)
+
+	// Passing a fast inference canary (< 10s) restores SlowB cleanly to healthy Tier 1.
+	pool.recordCanary(2, "deepseek-4.1-flash-1214", true, 400*time.Millisecond, "")
 	snapSlowAfter := pool.snapshot(2)
 	if snapSlowAfter.Degraded || snapSlowAfter.HealthScore < healthDegradedThresh {
-		t.Fatalf("SlowB should recover via half-open decay, got %+v", snapSlowAfter)
+		t.Fatalf("SlowB should recover after passing fast canary, got %+v", snapSlowAfter)
 	}
 	// FastA was just used, so round-robin now gives recovered SlowB a chance.
 	chosen, release, err = pool.acquire(context.Background(), cands, nil)
@@ -533,7 +545,7 @@ func TestProviderHealthSlowDegradationAndRecovery(t *testing.T) {
 	}
 	release(nil)
 	if chosen.ProviderID != 2 {
-		t.Fatalf("after half-open decay, expected recovered SlowB (2), got %d", chosen.ProviderID)
+		t.Fatalf("after passing canary, expected recovered SlowB (2), got %d", chosen.ProviderID)
 	}
 
 	// Recording a wall-clock timeout run outcome immediately penalizes and cools down the provider.
@@ -541,5 +553,57 @@ func TestProviderHealthSlowDegradationAndRecovery(t *testing.T) {
 	snapTimeout := pool.snapshot(2)
 	if !snapTimeout.Degraded || snapTimeout.CoolUntil.IsZero() {
 		t.Fatalf("SlowB should be degraded and cooling down after time-limit failure, got %+v", snapTimeout)
+	}
+}
+
+// Verify that a hung turn on a pooled provider aborts after pooledTurnTimeout while the parent
+// step context stays alive, cools down the hung provider, and fails over that exact turn to a peer.
+func TestPooledAgentTurnTimeoutFailsOver(t *testing.T) {
+	orig := pooledTurnTimeout
+	pooledTurnTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { pooledTurnTimeout = orig })
+
+	e := newEnv(t)
+	derek := e.user("derek", true)
+	ws, _ := e.st.CreateWorkspace("o/r", derek, "", "")
+
+	var hungHits, fastHits atomic.Int32
+	hungSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hungHits.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer hungSrv.Close()
+	fastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fastHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"fast ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+	}))
+	defer fastSrv.Close()
+
+	pHung, _ := e.st.CreateProvider(store.ProviderEdit{Name: "A-Hung", Kind: store.KindOpenAI, Endpoint: hungSrv.URL, Key: "k"}, derek)
+	pFast, _ := e.st.CreateProvider(store.ProviderEdit{Name: "B-Fast", Kind: store.KindOpenAI, Endpoint: fastSrv.URL, Key: "k"}, derek)
+	_ = e.st.SetProviderModels(pHung.ID, []string{"deepseek-4.1-flash-1214"})
+	_ = e.st.SetProviderModels(pFast.ID, []string{"deepseek-4.1-flash-1214"})
+	_ = e.st.LendProvider(pHung, []int64{ws.ID}, derek)
+	_ = e.st.LendProvider(pFast, []int64{ws.ID}, derek)
+
+	m := e.ui.newPooledAgentModel(ws, workflow.ModelRef{Model: "deepseek-4.1-flash-1214"}, pHung, "k", "deepseek-4.1-flash-1214", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	reply, _, err := m.Complete(ctx, []agent.Message{{Role: "user", Content: "hi"}}, nil)
+	if err != nil {
+		t.Fatalf("expected failover to fast peer after turn timeout, got err: %v", err)
+	}
+	if reply.Content != "fast ok" {
+		t.Fatalf("reply = %q, want %q", reply.Content, "fast ok")
+	}
+	if hungHits.Load() != 1 || fastHits.Load() != 1 {
+		t.Fatalf("hits hung=%d fast=%d, want 1, 1", hungHits.Load(), fastHits.Load())
+	}
+	if snap := e.ui.pool.snapshot(pHung.ID); snap.CoolUntil.IsZero() {
+		t.Fatalf("expected hung provider to be cooling down after turn timeout, got %+v", snap)
 	}
 }
