@@ -465,3 +465,81 @@ func TestProviderPoolAllExcluded(t *testing.T) {
 		t.Fatalf("got %v, want errNoEligibleProvider", err)
 	}
 }
+
+// A crawling donor (< 12 tok/s over >= 30s) or one causing wall-clock timeouts must have its health
+// score degraded and enter cooldown so pooled work routes exclusively to healthy peers until the
+// donor recovers via half-open decay.
+func TestProviderHealthSlowDegradationAndRecovery(t *testing.T) {
+	pool := newProviderPool()
+	now := time.Unix(1_700_000_000, 0)
+	pool.now = func() time.Time { return now }
+
+	cands := []store.AvailableModel{
+		{ProviderID: 1, ProviderName: "FastA", Model: "deepseek-4.1-flash-1214"},
+		{ProviderID: 2, ProviderName: "SlowB", Model: "deepseek-4.1-flash-1214"},
+	}
+
+	// FastA serves at 80 tok/s (400 tokens in 5s); SlowB crawls at 5 tok/s (200 tokens in 40s).
+	if slow := pool.recordTurn(1, "deepseek-4.1-flash-1214", 400, 5*time.Second, nil); slow {
+		t.Fatal("FastA should not be flagged slow")
+	}
+	if slow := pool.recordTurn(2, "deepseek-4.1-flash-1214", 200, 40*time.Second, nil); !slow {
+		t.Fatal("SlowB crawling at 5 tok/s over 40s should be flagged slow")
+	}
+
+	snapFast := pool.snapshot(1)
+	snapSlow := pool.snapshot(2)
+	if snapFast.HealthScore < 95 || snapFast.Degraded {
+		t.Fatalf("FastA should be healthy, got %+v", snapFast)
+	}
+	if !snapSlow.Degraded || snapSlow.HealthScore >= healthDegradedThresh || snapSlow.CoolUntil.IsZero() {
+		t.Fatalf("SlowB should be degraded and cooling down, got %+v", snapSlow)
+	}
+
+	// Subsequent acquisitions must bypass SlowB completely and route to FastA.
+	for i := 0; i < 4; i++ {
+		chosen, release, err := pool.acquire(context.Background(), cands, nil)
+		if err != nil {
+			t.Fatalf("acquire %d: %v", i, err)
+		}
+		if chosen.ProviderID != 1 {
+			t.Fatalf("acquire %d picked degraded provider %d, want FastA (1)", i, chosen.ProviderID)
+		}
+		release(nil)
+	}
+
+	// Even after the 2m slow cooldown expires, SlowB's low health score keeps it in Tier 2 (degraded)
+	// until half-open decay (15m) elapses.
+	now = now.Add(3 * time.Minute)
+	chosen, release, err := pool.acquire(context.Background(), cands, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release(nil)
+	if chosen.ProviderID != 1 {
+		t.Fatalf("after cooldown but before decay, picked SlowB (%d), want FastA (1)", chosen.ProviderID)
+	}
+
+	// After 15m idle half-open decay, SlowB's stale degradation resets and it rejoins rotation.
+	now = now.Add(15 * time.Minute)
+	snapSlowAfter := pool.snapshot(2)
+	if snapSlowAfter.Degraded || snapSlowAfter.HealthScore < healthDegradedThresh {
+		t.Fatalf("SlowB should recover via half-open decay, got %+v", snapSlowAfter)
+	}
+	// FastA was just used, so round-robin now gives recovered SlowB a chance.
+	chosen, release, err = pool.acquire(context.Background(), cands, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release(nil)
+	if chosen.ProviderID != 2 {
+		t.Fatalf("after half-open decay, expected recovered SlowB (2), got %d", chosen.ProviderID)
+	}
+
+	// Recording a wall-clock timeout run outcome immediately penalizes and cools down the provider.
+	pool.recordRunOutcome(2, "deepseek-4.1-flash-1214", false, "stopped at the time limit without finishing")
+	snapTimeout := pool.snapshot(2)
+	if !snapTimeout.Degraded || snapTimeout.CoolUntil.IsZero() {
+		t.Fatalf("SlowB should be degraded and cooling down after time-limit failure, got %+v", snapTimeout)
+	}
+}

@@ -1798,12 +1798,34 @@ func (s *Server) agentStep(ctx context.Context, rs *runState, n workflow.Node, a
 			// 2026-11-24: a Decision chose "yes" from "(The agent ended without a report…)").
 			var tr agent.Transcript
 			json.Unmarshal([]byte(run.Summary), &tr)
-			transient := run.Status == agent.Failed && agent.IsTransientMessage(tr.Error)
+			timeLimit := run.Status == agent.Budget && strings.Contains(strings.ToLower(tr.Error), "time limit")
+			providerFail := run.Status == agent.Failed && (agent.IsTransientMessage(tr.Error) || isProviderFailoverError(errors.New(tr.Error)))
+			if timeLimit || providerFail {
+				s.pool.recordRunOutcome(run.ProviderID, a.Model.Model, false, cmp.Or(tr.Error, run.Status))
+			}
+			transient := providerFail
+			if !transient && timeLimit && rs.run.RetryCount < 2 {
+				transient = true
+			}
+			// On a multi-provider pool, also allow 1 automatic self-healing retry if an agent
+			// exhausted turns or ended unfinished without producing a report.
+			if !transient && (run.Status == agent.Budget || run.Status == agent.Unfinished) && rs.run.RetryCount == 0 && a.Model.Pooled() {
+				if cands, cerr := s.eligibleModels(rs.ws, a.Model, false); cerr == nil && len(cands) > 1 {
+					transient = true
+				}
+			}
 			return stepOutcome{agentRun: id, err: fmt.Errorf("the agent ended without a report: %s", cmp.Or(tr.Error, run.Status)), transient: transient}
 		}
 		tr, parts := s.agentParts(a.EffectiveClosing(rs.run.Kind) == workflow.ClosingReport, run)
 		if run.Status == agent.Failed {
-			return stepOutcome{agentRun: id, err: fmt.Errorf("the agent failed: %s", tr.Error), transient: agent.IsTransientMessage(tr.Error)}
+			providerFail := agent.IsTransientMessage(tr.Error) || isProviderFailoverError(errors.New(tr.Error))
+			if providerFail {
+				s.pool.recordRunOutcome(run.ProviderID, a.Model.Model, false, tr.Error)
+			}
+			return stepOutcome{agentRun: id, err: fmt.Errorf("the agent failed: %s", tr.Error), transient: providerFail}
+		}
+		if run.Status == agent.Met {
+			s.pool.recordRunOutcome(run.ProviderID, a.Model.Model, true, "")
 		}
 		// The step's own output is the report; the output tag, and {input} for the next step, have
 		// more: see agentParts.

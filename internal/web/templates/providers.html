@@ -194,8 +194,8 @@
             </div>
             <div class="prov-chip-row">
               {{range .Backends}}
-              {{if .CanView}}<a href="/providers/{{.ProviderID}}" class="prov-chip tone-{{.StatusTone}}"{{if .ProvInFlight}} title="Provider total load: {{.ProvInFlight}}{{if .MaxConcurrent}}/{{.MaxConcurrent}}{{end}}"{{end}}>{{else}}<span class="prov-chip tone-{{.StatusTone}}">{{end}}
-                {{.ProviderName}}{{if .IsTunnel}}{{if .TunnelOnline}} (tunnel:{{.TunnelWorkers}}){{else}} (offline){{end}}{{end}}{{if .ModelInFlight}} · {{.ModelInFlight}} active{{if .MaxConcurrent}} (cap {{.MaxConcurrent}}){{end}}{{else if .MaxConcurrent}} · cap {{.MaxConcurrent}}{{end}}
+              {{if .CanView}}<a href="/providers/{{.ProviderID}}" class="prov-chip tone-{{.StatusTone}}"{{if or .ProvInFlight .HealthText}} title="{{if .HealthText}}{{.HealthText}}{{end}}{{if and .HealthText .ProvInFlight}} · {{end}}{{if .ProvInFlight}}Provider total load: {{.ProvInFlight}}{{if .MaxConcurrent}}/{{.MaxConcurrent}}{{end}}{{end}}"{{end}}>{{else}}<span class="prov-chip tone-{{.StatusTone}}">{{end}}
+                {{.ProviderName}}{{if .IsTunnel}}{{if .TunnelOnline}} (tunnel:{{.TunnelWorkers}}){{else}} (offline){{end}}{{end}}{{if .HealthText}} · {{.HealthText}}{{end}}{{if .ModelInFlight}} · {{.ModelInFlight}} active{{if .MaxConcurrent}} (cap {{.MaxConcurrent}}){{end}}{{else if .MaxConcurrent}} · cap {{.MaxConcurrent}}{{end}}
               {{if .CanView}}</a>{{else}}</span>{{end}}
               {{end}}
             </div>
@@ -357,6 +357,7 @@
     </td>
     <td>
       <span class="rev-pill {{.StatusTone}}">{{.StatusLabel}}</span>
+      {{if .HealthText}}<div class="prov-sub">{{.HealthText}}</div>{{end}}
       {{if .LastErr}}<div class="prov-sub">{{.LastErr}}</div>{{end}}
     </td>
     <td>
@@ -406,7 +407,11 @@
       <a href="/providers/{{.ID}}"><strong>{{.Name}}</strong></a>
       <div class="prov-sub">{{.KindLabel}} · {{if .IsTunnel}}<code>Outbound tunnel</code>{{else}}<code>{{.Endpoint}}</code>{{end}}</div>
     </td>
-    <td><span class="rev-pill {{.StatusTone}}">{{.StatusLabel}}</span></td>
+    <td>
+      <span class="rev-pill {{.StatusTone}}">{{.StatusLabel}}</span>
+      {{if .HealthText}}<div class="prov-sub">{{.HealthText}}</div>{{end}}
+      {{if .LastErr}}<div class="prov-sub">{{.LastErr}}</div>{{end}}
+    </td>
     <td>
       {{if or (eq .Kind "tavily") (eq .Kind "brave")}}
       <span class="prov-chip tone-info">web search</span>

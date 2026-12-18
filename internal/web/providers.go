@@ -137,6 +137,7 @@ type providerRowView struct {
 	StatusLabel   string
 	StatusTone    string // ok, busy, warn, err, muted
 	KindLabel     string
+	HealthText    string
 }
 
 type modelPoolGroup struct {
@@ -158,6 +159,7 @@ type modelBackendView struct {
 	ProvInFlight  int // total active calls across all models on this provider
 	MaxConcurrent int
 	CoolingDown   bool
+	HealthText    string
 	StatusTone    string
 }
 
@@ -240,6 +242,16 @@ func providerKindLabel(kind string) string {
 	}
 }
 
+func formatHealthText(score int, tps float64) string {
+	if tps >= 1 {
+		return fmt.Sprintf("Health %d%% · %.0f tok/s", score, tps)
+	}
+	if tps > 0 {
+		return fmt.Sprintf("Health %d%% · %.1f tok/s", score, tps)
+	}
+	return fmt.Sprintf("Health %d%%", score)
+}
+
 func (s *Server) buildProviderRowView(p *store.Provider, modelsByProv map[int64][]string, loansByProv map[int64][]store.Workspace) providerRowView {
 	snap := s.pool.snapshot(p.ID)
 	tw := 0
@@ -258,6 +270,9 @@ func (s *Server) buildProviderRowView(p *store.Provider, modelsByProv map[int64]
 		TunnelWorkers: tw,
 		KindLabel:     providerKindLabel(p.Kind),
 	}
+	if snap.HasMetrics {
+		v.HealthText = formatHealthText(snap.HealthScore, snap.TokPerSec)
+	}
 	if v.LastErr == "" && probeUnhealthy {
 		v.LastErr = probe.Err
 	}
@@ -268,6 +283,8 @@ func (s *Server) buildProviderRowView(p *store.Provider, modelsByProv map[int64]
 		v.StatusLabel, v.StatusTone = "Backend unreachable", "err"
 	case v.CoolingDown:
 		v.StatusLabel, v.StatusTone = "Cooling down", "err"
+	case snap.Degraded:
+		v.StatusLabel, v.StatusTone = fmt.Sprintf("Degraded (%d%%)", snap.HealthScore), "warn"
 	case !store.SearchKind(p.Kind) && len(v.Models) == 0:
 		v.StatusLabel, v.StatusTone = "No models enabled", "muted"
 	case len(v.Workspaces) == 0:
@@ -327,6 +344,12 @@ func (s *Server) buildWorkspaceRouting(u *store.User, allProvs map[int64]*store.
 			}
 			modelInFlight := snap.ByModel[m.Model]
 			modelCooling := !snap.ModelCoolUntil[m.Model].IsZero()
+			mh, hasMH := snap.ModelHealth[m.Model]
+			modelDegraded := hasMH && mh.Degraded
+			healthText := ""
+			if hasMH {
+				healthText = formatHealthText(mh.Score, mh.TokPerSec)
+			}
 			probe, hasProbe := s.getLiveModels(m.ProviderID)
 			probeUnhealthy := hasProbe && probe.Err != ""
 			tone := "ok"
@@ -335,6 +358,8 @@ func (s *Server) buildWorkspaceRouting(u *store.User, allProvs map[int64]*store.
 				tone = "warn"
 			case modelCooling || probeUnhealthy:
 				tone = "err"
+			case modelDegraded:
+				tone = "warn"
 			case modelInFlight > 0:
 				tone = "busy"
 			}
@@ -349,6 +374,7 @@ func (s *Server) buildWorkspaceRouting(u *store.User, allProvs map[int64]*store.
 				ProvInFlight:  snap.InFlight,
 				MaxConcurrent: m.MaxConcurrent,
 				CoolingDown:   modelCooling || probeUnhealthy,
+				HealthText:    healthText,
 				StatusTone:    tone,
 			})
 			grp.InFlight += modelInFlight

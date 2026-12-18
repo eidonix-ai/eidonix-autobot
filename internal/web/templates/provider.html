@@ -36,8 +36,8 @@
   <button>Save</button>
 </form>
 {{end}}
-{{if or .Pool.InFlight (not .Pool.CoolUntil.IsZero)}}
-<p class="status">{{if .Pool.InFlight}}<span class="dot busy"></span> {{.Pool.InFlight}} in flight{{end}}{{if not .Pool.CoolUntil.IsZero}}{{if .Pool.InFlight}} · {{end}}<span class="dot off"></span> Cooling down until {{ts .Pool.CoolUntil}}{{with .Pool.LastErr}} ({{.}}){{end}}{{end}}</p>
+{{if or .Pool.InFlight .Pool.HasMetrics (not .Pool.CoolUntil.IsZero)}}
+<p class="status">{{if .Pool.InFlight}}<span class="dot busy"></span> {{.Pool.InFlight}} in flight{{end}}{{if .Pool.HasMetrics}}{{if .Pool.InFlight}} · {{end}}<span class="dot {{if .Pool.Degraded}}off{{else}}on{{end}}"></span> Health {{.Pool.HealthScore}}%{{if gt .Pool.TokPerSec 0.0}} ({{printf "%.1f" .Pool.TokPerSec}} tok/s){{end}}{{end}}{{if not .Pool.CoolUntil.IsZero}}{{if or .Pool.InFlight .Pool.HasMetrics}} · {{end}}<span class="dot off"></span> Cooling down until {{ts .Pool.CoolUntil}}{{with .Pool.LastErr}} ({{.}}){{end}}{{else if and .Pool.Degraded .Pool.LastErr}} ({{.Pool.LastErr}}){{end}}</p>
 {{end}}
 {{$search := or (eq .P.Kind "tavily") (eq .P.Kind "brave")}}
 {{if not $search}}

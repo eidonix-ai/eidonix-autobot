@@ -367,13 +367,16 @@ func (s *Server) mcpGetWorkspace(auth *mcpAuth, raw json.RawMessage) (any, error
 	}
 	avail, _ := s.st.AvailableModels(ws.ID)
 	type modelInfo struct {
-		Ref           string `json:"ref"`
-		Model         string `json:"model"`
-		ProviderID    int64  `json:"provider_id"`
-		ProviderName  string `json:"provider_name"`
-		Owner         string `json:"owner"`
-		Use           string `json:"use"`
-		MaxConcurrent int    `json:"max_concurrent,omitempty"`
+		Ref           string  `json:"ref"`
+		Model         string  `json:"model"`
+		ProviderID    int64   `json:"provider_id"`
+		ProviderName  string  `json:"provider_name"`
+		Owner         string  `json:"owner"`
+		Use           string  `json:"use"`
+		MaxConcurrent int     `json:"max_concurrent,omitempty"`
+		HealthScore   int     `json:"health_score"`
+		TokPerSec     float64 `json:"tok_per_sec,omitempty"`
+		Degraded      bool    `json:"degraded,omitempty"`
 	}
 	var models []modelInfo
 	pooledText := map[string]int{}
@@ -385,6 +388,15 @@ func (s *Server) mcpGetWorkspace(auth *mcpAuth, raw json.RawMessage) (any, error
 		if a.DecisionAPI != "" {
 			pooledDec[a.Model]++
 		}
+		snap := s.pool.snapshot(a.ProviderID)
+		hScore := 100
+		var tps float64
+		degraded := false
+		if mh, ok := snap.ModelHealth[a.Model]; ok {
+			hScore = mh.Score
+			tps = mh.TokPerSec
+			degraded = mh.Degraded
+		}
 		models = append(models, modelInfo{
 			Ref:           modelValue(workflow.ModelRef{Provider: a.ProviderID, Model: a.Model}),
 			Model:         a.Model,
@@ -393,6 +405,9 @@ func (s *Server) mcpGetWorkspace(auth *mcpAuth, raw json.RawMessage) (any, error
 			Owner:         a.Owner,
 			Use:           a.Use(),
 			MaxConcurrent: a.MaxConcurrent,
+			HealthScore:   hScore,
+			TokPerSec:     tps,
+			Degraded:      degraded,
 		})
 	}
 	type pooledInfo struct {

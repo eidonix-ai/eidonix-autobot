@@ -16,7 +16,7 @@ import (
 
 // providerCooldowns is the exponential backoff applied to a (provider, model) pair after consecutive
 // provider-side failures (429, 5xx, timeout, connection error, or donor 401/403/404 misconfiguration).
-// A single success resets the streak.
+// A single healthy success resets the streak.
 var providerCooldowns = []time.Duration{
 	30 * time.Second,
 	time.Minute,
@@ -24,7 +24,29 @@ var providerCooldowns = []time.Duration{
 	5 * time.Minute,
 }
 
-const defaultPoolWaitCap = 0 // 0 = wait until a concurrency slot frees or ctx is canceled (strict MaxConcurrent)
+// slowProviderCooldowns is the progressive backoff applied when a (provider, model) pair is
+// actively crawling (< slowTokPerSec on multi-second calls) or causes an agent wall-clock timeout.
+var slowProviderCooldowns = []time.Duration{
+	2 * time.Minute,
+	5 * time.Minute,
+	10 * time.Minute,
+}
+
+const (
+	defaultPoolWaitCap = 0 // 0 = wait until a concurrency slot frees or ctx is canceled (strict MaxConcurrent)
+
+	healthWindowSize     = 16               // rolling window of recent outcomes per (provider, model)
+	healthPriorOK        = 2                // Bayesian prior so brand-new providers start at 100 and tolerate 1 blip
+	healthDegradedThresh = 70               // score < 70 demotes provider into Tier 2 (avoided while healthy peers exist)
+	healthDecayAfter     = 15 * time.Minute // idle half-open recovery so fixed donors automatically rejoin the pool
+	minTPSTokens         = 40               // minimum output tokens for a meaningful tok/s measurement
+	minTPSElapsed        = 2 * time.Second  // minimum turn duration for a meaningful tok/s measurement
+	slowTurnMinElapsed   = 30 * time.Second // turn duration above which < slowTokPerSec triggers slow-provider degradation
+	slowTokPerSec        = 12.0             // output tok/s below which a multi-second turn is considered crawling
+	fastTokPerSec        = 25.0             // output tok/s at or above which speed earns full 30/30 points
+	floorTokPerSec       = 5.0              // output tok/s at or below which speed earns 0/30 points
+	tpsEWMAAlpha         = 0.35
+)
 
 // isProviderFailoverError reports whether err indicates a provider-side failure where failing over
 // to another healthy backend in the pool is safe and appropriate. This covers both transient errors
@@ -63,9 +85,92 @@ func isProviderFailoverError(err error) bool {
 }
 
 type modelHealthState struct {
-	fails     int
-	coolUntil time.Time
-	lastErr   string
+	fails      int
+	slowStreak int
+	coolUntil  time.Time
+	lastErr    string
+	lastBadAt  time.Time
+	tpsEWMA    float64
+	tpsSamples int
+	outcomes   []uint8 // rolling window of recent outcomes: 1 = healthy, 0 = bad (error / slow crawl / timeout)
+}
+
+func (h *modelHealthState) pushOutcome(ok bool, now time.Time) {
+	v := uint8(0)
+	if ok {
+		v = 1
+	} else {
+		h.lastBadAt = now
+	}
+	if len(h.outcomes) >= healthWindowSize {
+		copy(h.outcomes, h.outcomes[1:])
+		h.outcomes[len(h.outcomes)-1] = v
+	} else {
+		h.outcomes = append(h.outcomes, v)
+	}
+}
+
+// decayIfStale implements half-open circuit-breaker recovery: once a degraded provider has had no
+// bad events for healthDecayAfter (and its cooldown has elapsed), its stale penalty decays back
+// toward neutral so a repaired donor automatically re-enters normal routing.
+func (h *modelHealthState) decayIfStale(now time.Time) {
+	if h == nil || h.lastBadAt.IsZero() || now.Before(h.coolUntil) {
+		return
+	}
+	if now.Sub(h.lastBadAt) < healthDecayAfter {
+		return
+	}
+	h.outcomes = nil
+	h.slowStreak = 0
+	h.fails = 0
+	if h.tpsSamples > 0 && h.tpsEWMA < fastTokPerSec {
+		h.tpsEWMA = 0
+		h.tpsSamples = 0
+	}
+	h.lastBadAt = time.Time{}
+	h.lastErr = ""
+}
+
+// score returns the 0..100 health score for this (provider, model) pair.
+// Reliability accounts for up to 70 points (Bayesian smoothed over recent outcomes) and measured
+// output throughput accounts for up to 30 points (25+ tok/s = 30, <=5 tok/s = 0).
+func (h *modelHealthState) score(now time.Time) int {
+	if h == nil {
+		return 100
+	}
+	h.decayIfStale(now)
+	okCount := healthPriorOK
+	total := healthPriorOK
+	for _, v := range h.outcomes {
+		total++
+		if v == 1 {
+			okCount++
+		}
+	}
+	relPts := 70.0 * float64(okCount) / float64(total)
+
+	speedPts := 30.0
+	if h.tpsSamples > 0 {
+		switch {
+		case h.tpsEWMA >= fastTokPerSec:
+			speedPts = 30.0
+		case h.tpsEWMA <= floorTokPerSec:
+			speedPts = 0.0
+		default:
+			speedPts = 30.0 * (h.tpsEWMA - floorTokPerSec) / (fastTokPerSec - floorTokPerSec)
+		}
+	}
+	sc := int(relPts + speedPts + 0.5)
+	if sc < 0 {
+		sc = 0
+	}
+	if sc > 100 {
+		sc = 100
+	}
+	if now.Before(h.coolUntil) && sc > 40 {
+		sc = 40
+	}
+	return sc
 }
 
 type providerState struct {
@@ -94,20 +199,38 @@ func (st *providerState) ensureHealth(model string) *modelHealthState {
 	return h
 }
 
+// modelHealthSnapshot is the live health telemetry for one (provider, model) pair.
+type modelHealthSnapshot struct {
+	Score      int
+	TokPerSec  float64
+	TPSSamples int
+	Samples    int
+	Successes  int
+	CoolUntil  time.Time
+	Degraded   bool
+	LastErr    string
+}
+
 // providerSnapshot is a provider's live load and health, shown on the provider settings page.
 type providerSnapshot struct {
 	InFlight       int
 	ByModel        map[string]int
 	CoolUntil      time.Time
 	ModelCoolUntil map[string]time.Time
+	ModelHealth    map[string]modelHealthSnapshot
+	HealthScore    int     // worst active model score (0..100, default 100)
+	TokPerSec      float64 // representative measured tok/s (lowest degraded or latest active)
+	HasMetrics     bool    // true once any outcome or throughput sample has been recorded
+	Degraded       bool
 	LastErr        string
 }
 
-// providerPool tracks in-flight load, per-model round-robin order, and per-model failure cooldowns
-// across providers so pooled model refs (Provider == 0) distribute traffic evenly and fail over
-// cleanly. Decision-head traffic on one model (e.g. GLM-5.3-Flash) never perturbs load balancing,
-// round-robin order, or cooldown health of another model (e.g. deepseek-4.1-flash-1214) on the
-// same provider.
+// providerPool tracks in-flight load, per-model round-robin order, per-model health scores,
+// output throughput (tok/s EWMA), and failure/slowdown cooldowns across providers so pooled model
+// refs (Provider == 0) automatically prefer fast, reliable backends and isolate degraded donors.
+// Decision-head traffic on one model (e.g. GLM-5.3-Flash) never perturbs load balancing,
+// round-robin order, or health/cooldown state of another model (e.g. deepseek-4.1-flash-1214)
+// on the same provider.
 type providerPool struct {
 	mu      sync.Mutex
 	now     func() time.Time
@@ -135,19 +258,19 @@ func (p *providerPool) stateLocked(id int64) *providerState {
 	return st
 }
 
-// snapshot returns live load and cooldown info for provider id.
+// snapshot returns live load, health score, throughput, and cooldown info for provider id.
 func (p *providerPool) snapshot(id int64) providerSnapshot {
 	if p == nil {
-		return providerSnapshot{}
+		return providerSnapshot{HealthScore: 100}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	st := p.byID[id]
 	if st == nil {
-		return providerSnapshot{}
+		return providerSnapshot{HealthScore: 100}
 	}
 	now := p.now()
-	snap := providerSnapshot{InFlight: st.inFlight}
+	snap := providerSnapshot{InFlight: st.inFlight, HealthScore: 100}
 	if len(st.byModel) > 0 {
 		snap.ByModel = make(map[string]int, len(st.byModel))
 		for k, v := range st.byModel {
@@ -157,7 +280,29 @@ func (p *providerPool) snapshot(id int64) providerSnapshot {
 		}
 	}
 	for m, h := range st.modelHealth {
-		if h != nil && now.Before(h.coolUntil) {
+		if h == nil {
+			continue
+		}
+		sc := h.score(now)
+		cooling := now.Before(h.coolUntil)
+		degraded := cooling || sc < healthDegradedThresh
+		okCnt := 0
+		for _, v := range h.outcomes {
+			if v == 1 {
+				okCnt++
+			}
+		}
+		ms := modelHealthSnapshot{
+			Score:      sc,
+			TokPerSec:  h.tpsEWMA,
+			TPSSamples: h.tpsSamples,
+			Samples:    len(h.outcomes),
+			Successes:  okCnt,
+			Degraded:   degraded,
+		}
+		if cooling {
+			ms.CoolUntil = h.coolUntil
+			ms.LastErr = h.lastErr
 			if snap.ModelCoolUntil == nil {
 				snap.ModelCoolUntil = map[string]time.Time{}
 			}
@@ -165,6 +310,29 @@ func (p *providerPool) snapshot(id int64) providerSnapshot {
 			if snap.CoolUntil.IsZero() || h.coolUntil.After(snap.CoolUntil) {
 				snap.CoolUntil = h.coolUntil
 				snap.LastErr = h.lastErr
+			}
+		} else if degraded && h.lastErr != "" {
+			ms.LastErr = h.lastErr
+			if snap.LastErr == "" {
+				snap.LastErr = h.lastErr
+			}
+		}
+		if len(h.outcomes) > 0 || h.tpsSamples > 0 || cooling {
+			if snap.ModelHealth == nil {
+				snap.ModelHealth = map[string]modelHealthSnapshot{}
+			}
+			snap.ModelHealth[m] = ms
+			snap.HasMetrics = true
+			if sc < snap.HealthScore {
+				snap.HealthScore = sc
+				if h.tpsSamples > 0 {
+					snap.TokPerSec = h.tpsEWMA
+				}
+			} else if snap.TokPerSec == 0 && h.tpsSamples > 0 {
+				snap.TokPerSec = h.tpsEWMA
+			}
+			if degraded {
+				snap.Degraded = true
 			}
 		}
 	}
@@ -256,38 +424,135 @@ func (p *providerPool) release(id int64, model string, err error) {
 			delete(st.byModel, model)
 		}
 	}
+	now := p.now()
 	if err == nil {
 		if h := st.healthFor(model); h != nil {
 			h.fails = 0
-			h.coolUntil = time.Time{}
-			h.lastErr = ""
+			if h.slowStreak == 0 {
+				h.coolUntil = time.Time{}
+				h.lastErr = ""
+			}
 		}
 	} else if isProviderFailoverError(err) {
 		h := st.ensureHealth(model)
 		h.fails++
+		h.pushOutcome(false, now)
 		idx := min(h.fails-1, len(providerCooldowns)-1)
-		h.coolUntil = p.now().Add(providerCooldowns[idx])
+		cool := now.Add(providerCooldowns[idx])
+		if cool.After(h.coolUntil) {
+			h.coolUntil = cool
+		}
 		h.lastErr = err.Error()
 	}
 	close(p.notify)
 	p.notify = make(chan struct{})
 }
 
+// recordTurn updates per-(provider, model) throughput EWMA and rolling health outcomes after a
+// completed LLM turn. Returns slowDegraded=true when a multi-second turn crawled below slowTokPerSec,
+// triggering a progressive slow-provider cooldown so healthy peers take over.
+func (p *providerPool) recordTurn(id int64, model string, outTokens int, elapsed time.Duration, err error) bool {
+	if p == nil || id == 0 || model == "" || err != nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	h := p.stateLocked(id).ensureHealth(model)
+	h.decayIfStale(now)
+
+	measuredTPS := false
+	var tps float64
+	if elapsed >= minTPSElapsed && outTokens >= minTPSTokens {
+		tps = float64(outTokens) / elapsed.Seconds()
+		measuredTPS = true
+	} else if elapsed >= slowTurnMinElapsed && outTokens > 0 {
+		tps = float64(outTokens) / elapsed.Seconds()
+		measuredTPS = true
+	}
+	if measuredTPS {
+		if h.tpsSamples == 0 {
+			h.tpsEWMA = tps
+		} else {
+			h.tpsEWMA = tpsEWMAAlpha*tps + (1-tpsEWMAAlpha)*h.tpsEWMA
+		}
+		h.tpsSamples++
+		if elapsed >= slowTurnMinElapsed && tps < slowTokPerSec {
+			h.pushOutcome(false, now)
+			h.slowStreak++
+			idx := min(h.slowStreak-1, len(slowProviderCooldowns)-1)
+			cool := now.Add(slowProviderCooldowns[idx])
+			if cool.After(h.coolUntil) {
+				h.coolUntil = cool
+			}
+			h.lastErr = fmt.Sprintf("slow output (%.1f tok/s over %s)", tps, elapsed.Round(time.Second))
+			return true
+		}
+		h.pushOutcome(true, now)
+		h.slowStreak = 0
+		h.coolUntil = time.Time{}
+		h.lastErr = ""
+		return false
+	}
+	h.pushOutcome(true, now)
+	return false
+}
+
+// recordRunOutcome records an agent run's final health outcome (e.g. Met vs wall-clock Budget
+// timeout) for (provider, model). A wall-clock timeout or provider failure immediately penalizes
+// the provider's health score and applies slow-provider cooldown so retries land on a healthy peer.
+func (p *providerPool) recordRunOutcome(id int64, model string, ok bool, reason string) {
+	if p == nil || id == 0 || model == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	h := p.stateLocked(id).ensureHealth(model)
+	h.decayIfStale(now)
+	h.pushOutcome(ok, now)
+	if ok {
+		if h.tpsSamples == 0 || h.tpsEWMA >= slowTokPerSec {
+			h.slowStreak = 0
+		}
+		return
+	}
+	h.slowStreak++
+	idx := min(h.slowStreak-1, len(slowProviderCooldowns)-1)
+	cool := now.Add(slowProviderCooldowns[idx])
+	if cool.After(h.coolUntil) {
+		h.coolUntil = cool
+	}
+	if reason != "" {
+		h.lastErr = reason
+	}
+}
+
 func (p *providerPool) pickLocked(eligible []store.AvailableModel, allowOverCap bool) (store.AvailableModel, bool) {
 	now := p.now()
-	var healthy, cooling []store.AvailableModel
+	var healthy, degraded, cooling []store.AvailableModel
 	for _, c := range eligible {
 		st := p.stateLocked(c.ProviderID)
 		h := st.healthFor(c.Model)
 		if h != nil && now.Before(h.coolUntil) {
 			cooling = append(cooling, c)
+		} else if h != nil && h.score(now) < healthDegradedThresh {
+			degraded = append(degraded, c)
 		} else {
 			healthy = append(healthy, c)
 		}
 	}
-	pool := healthy
-	allCooling := false
-	if len(pool) == 0 {
+	// Select from the highest non-empty health tier (healthy -> degraded -> cooling) so work
+	// waits briefly for a healthy provider slot instead of spilling into a degraded/cooling tar pit.
+	var pool []store.AvailableModel
+	allDegraded, allCooling := false, false
+	switch {
+	case len(healthy) > 0:
+		pool = healthy
+	case len(degraded) > 0:
+		pool = degraded
+		allDegraded = true
+	default:
 		pool = cooling
 		allCooling = true
 	}
@@ -316,6 +581,16 @@ func (p *providerPool) pickLocked(eligible []store.AvailableModel, allowOverCap 
 			}
 			if !cCool.Equal(bCool) {
 				if cCool.Before(bCool) {
+					best = c
+				}
+				continue
+			}
+		}
+		if allDegraded {
+			cScore := st.healthFor(c.Model).score(now)
+			bScore := bst.healthFor(best.Model).score(now)
+			if cScore != bScore {
+				if cScore > bScore {
 					best = c
 				}
 				continue
@@ -496,9 +771,18 @@ func (m *pooledAgentModel) Complete(ctx context.Context, msgs []agent.Message, t
 	if err != nil {
 		return agent.Message{}, agent.Usage{}, err
 	}
+	start := m.pool.now()
 	reply, use, err := inner.Complete(ctx, msgs, tools)
+	elapsed := m.pool.now().Sub(start)
 	release(err)
-	if err == nil || m.srv == nil || m.ws == nil || !m.ref.Pooled() || ctx.Err() != nil || !isProviderFailoverError(err) {
+	slowDegraded := m.pool.recordTurn(cand.ProviderID, cand.Model, use.Out, elapsed, err)
+	if err == nil {
+		if slowDegraded && m.srv != nil && m.ws != nil && m.ref.Pooled() && ctx.Err() == nil {
+			m.maybeSwitchSlowProvider(ctx, cand, session, use.Out, elapsed)
+		}
+		return reply, use, nil
+	}
+	if m.srv == nil || m.ws == nil || !m.ref.Pooled() || ctx.Err() != nil || !isProviderFailoverError(err) {
 		return reply, use, err
 	}
 
@@ -519,8 +803,11 @@ func (m *pooledAgentModel) Complete(ctx context.Context, msgs []agent.Message, t
 		log.Printf("pooled agent (%s): failing over model=%s from provider=%d:%s to provider=%d:%s (%s) after error: %v",
 			m.ws.Name, formatModelLog(recordedModel, wireModel), cand.ProviderID, cand.ProviderName, nextP.ID, nextP.Name, nextP.Owner, lastErr)
 		nextInner := &agent.OpenAI{Endpoint: nextP.Endpoint, Key: nextKey, Model: wireModel, Session: session}
+		fStart := m.pool.now()
 		reply, use, nextErr := nextInner.Complete(ctx, msgs, tools)
+		fElapsed := m.pool.now().Sub(fStart)
 		nextRelease(nextErr)
+		m.pool.recordTurn(nextP.ID, m.ref.Model, use.Out, fElapsed, nextErr)
 		if nextErr == nil {
 			nextCand := store.AvailableModel{ProviderID: nextP.ID, ProviderName: nextP.Name, Model: m.ref.Model, MaxConcurrent: nextP.MaxConcurrent}
 			m.mu.Lock()
@@ -541,6 +828,37 @@ func (m *pooledAgentModel) Complete(ctx context.Context, msgs []agent.Message, t
 		exclude[nextP.ID] = true
 	}
 	return agent.Message{}, agent.Usage{}, lastErr
+}
+
+// maybeSwitchSlowProvider moves subsequent turns of an in-flight agent run off a crawling donor
+// onto a healthy pooled peer so a slow node cannot run out the step's wall-clock budget.
+func (m *pooledAgentModel) maybeSwitchSlowProvider(ctx context.Context, prev store.AvailableModel, session string, outTokens int, elapsed time.Duration) {
+	exclude := map[int64]bool{prev.ProviderID: true}
+	nextP, nextKey, nextRelease, _, err := m.srv.acquireStepModel(ctx, m.ws, m.ref, false, exclude, true)
+	if err != nil {
+		return
+	}
+	nextRelease(nil)
+	if nextP.Kind != store.KindOpenAI {
+		return
+	}
+	wireModel, recordedModel := m.srv.resolveProviderModel(nextP.ID, m.ref.Model)
+	tps := 0.0
+	if elapsed > 0 {
+		tps = float64(outTokens) / elapsed.Seconds()
+	}
+	log.Printf("pooled agent (%s): switching subsequent turns of model=%s from slow provider=%d:%s (%.1f tok/s over %s) to provider=%d:%s (%s)",
+		m.ws.Name, formatModelLog(recordedModel, wireModel), prev.ProviderID, prev.ProviderName, tps, elapsed.Round(time.Second), nextP.ID, nextP.Name, nextP.Owner)
+	nextCand := store.AvailableModel{ProviderID: nextP.ID, ProviderName: nextP.Name, Model: m.ref.Model, MaxConcurrent: nextP.MaxConcurrent}
+	nextInner := &agent.OpenAI{Endpoint: nextP.Endpoint, Key: nextKey, Model: wireModel, Session: session}
+	m.mu.Lock()
+	m.cand = nextCand
+	m.inner = nextInner
+	cb := m.onFailover
+	m.mu.Unlock()
+	if cb != nil {
+		cb(nextP, recordedModel)
+	}
 }
 
 // runDecisionWithFailover executes a decision/classify/verify call against ref, automatically
