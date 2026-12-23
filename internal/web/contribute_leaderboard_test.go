@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -392,5 +393,163 @@ func TestReviewerStatusAndLeaderboardAccuracy(t *testing.T) {
 		if !strings.Contains(lbHTML, want) {
 			t.Fatalf("/contribute/leaderboard missing %q", want)
 		}
+	}
+}
+
+func TestContributeLeaderboardJSONAndWorkerStatus(t *testing.T) {
+	e := newEnv(t)
+	admin := e.user("admin", true)
+	ws1, err := e.st.CreateWorkspace("org/repo1", admin, "bot", "gh-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := e.st.CreateWorkspace("org/repo2", admin, "bot", "gh-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, err := e.st.CreateContributeInvite(admin, "LIL", []int64{ws1.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mkReviewer := func(wsID int64, discord string, creditPublic bool) (*store.APIToken, string) {
+		req, raw, err := e.st.CreateReviewerRequestWithCredit([]int64{wsID}, discord, "gemini-4-neon", "", creditPublic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok, err := e.st.ApproveReviewerRequestMulti(req.ID, admin, []int64{wsID}, 30)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok, raw
+	}
+	tokTop, rawTop := mkReviewer(ws1.ID, "top_hero", true)
+	tokX1, rawX1 := mkReviewer(ws1.ID, "x1", true)
+	_, rawOnDeck := mkReviewer(ws1.ID, "rookie", true)
+	tokAnon, rawAnon := mkReviewer(ws1.ID, "secret_anon", false)
+	tokOther, _ := mkReviewer(ws2.ID, "other_ws_hero", true)
+
+	// Seed 3 reviews for top_hero, 1 for x1, 1 for secret_anon in ws1, and 2 for other_ws_hero in ws2.
+	submit := func(wsID int64, tok *store.APIToken, item int) {
+		runID, _ := e.st.StartWorkflowRun(store.WorkflowRun{WorkspaceID: wsID, Kind: "pr", EventNode: "ev1", Item: item, Graph: `{}`}, []string{"ev1", "ext1"}, admin)
+		j, err := e.st.OpenReviewJob(store.ReviewJob{WorkspaceID: wsID, RunID: runID, NodeID: "ext1", ItemKind: "pr", ItemNumber: item, Title: "PR", Instruction: "I", ExpiresAt: time.Now().Add(time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cl, err := e.st.ClaimReviewJob(wsID, j.ID, tok, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.st.SubmitReviewJob(j.ID, cl.ClaimID, tok, "OK", "Report", tok.ReviewerModel); err != nil {
+			t.Fatal(err)
+		}
+	}
+	submit(ws1.ID, tokTop, 1)
+	submit(ws1.ID, tokTop, 2)
+	submit(ws1.ID, tokTop, 3)
+	submit(ws1.ID, tokX1, 4)
+	submit(ws1.ID, tokAnon, 5)
+	submit(ws2.ID, tokOther, 6)
+	submit(ws2.ID, tokOther, 7)
+
+	anon := e.browser()
+
+	// 1. Uninvited / unknown slug JSON endpoints must 404 and leak nothing.
+	if code, body := anon.get("/contribute/leaderboard.json"); code != http.StatusNotFound || strings.Contains(body, "top_hero") {
+		t.Fatalf("expected 404 without invite on /contribute/leaderboard.json, got %d body=%q", code, body)
+	}
+	if code, body := anon.get("/c/no-such-slug/leaderboard.json"); code != http.StatusNotFound || strings.Contains(body, "top_hero") {
+		t.Fatalf("expected 404 on unknown slug leaderboard.json, got %d body=%q", code, body)
+	}
+
+	// 2. Scoped /c/{slug}/leaderboard.json?discord=x1 returns clean JSON, exact rank/next_rank, and NEVER leaks anon or other workspace.
+	resp, err := anon.c.Get(e.srv.URL + "/c/" + inv.Slug + "/leaderboard.json?discord=@X1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /c/%s/leaderboard.json: expected 200, got %d", inv.Slug, resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("expected application/json Content-Type, got %q", ct)
+	}
+	if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "max-age=60") {
+		t.Fatalf("expected Cache-Control max-age=60, got %q", cc)
+	}
+	var doc struct {
+		Invite       string   `json:"invite"`
+		Repositories []string `json:"repositories"`
+		Summary      struct {
+			TotalReviews       int `json:"total_reviews"`
+			AnonymousReviews   int `json:"anonymous_reviews"`
+			RankedContributors int `json:"ranked_contributors"`
+		} `json:"summary"`
+		Entries []leaderboardJSONEntry `json:"entries"`
+		OnDeck  []leaderboardJSONEntry `json:"on_deck"`
+		Me      *leaderboardMyPosition `json:"me"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		t.Fatalf("decode leaderboard.json: %v", err)
+	}
+	rawCheck, _ := json.Marshal(doc)
+	if strings.Contains(string(rawCheck), "secret_anon") || strings.Contains(string(rawCheck), "other_ws_hero") {
+		t.Fatalf("leaderboard.json leaked anonymous or out-of-scope handle: %s", rawCheck)
+	}
+	if doc.Invite != inv.Slug || doc.Summary.TotalReviews != 5 || doc.Summary.AnonymousReviews != 1 || doc.Summary.RankedContributors != 2 {
+		t.Fatalf("unexpected leaderboard.json summary: %+v", doc)
+	}
+	if len(doc.Entries) != 2 || doc.Entries[0].Discord != "top_hero" || doc.Entries[0].Rank != 1 || doc.Entries[1].Discord != "x1" || doc.Entries[1].Rank != 2 {
+		t.Fatalf("unexpected leaderboard.json entries: %+v", doc.Entries)
+	}
+	if doc.Me == nil || doc.Me.Rank != 2 || doc.Me.RankedTotal != 2 || doc.Me.TotalReviews != 1 || doc.Me.NextRank == nil || doc.Me.NextRank.Rank != 1 || doc.Me.NextRank.ReviewsNeeded != 3 {
+		t.Fatalf("unexpected leaderboard.json me for x1: %+v", doc.Me)
+	}
+
+	// 3. ?discord=secret_anon MUST return me=null (never reveal anonymous handle).
+	code, anonBody := anon.get("/contribute/leaderboard.json?invite=" + inv.Slug + "&discord=secret_anon")
+	if code != http.StatusOK || strings.Contains(anonBody, "secret_anon") || !strings.Contains(anonBody, `"me":null`) {
+		t.Fatalf("expected me:null without leaking secret_anon; code=%d body=%s", code, anonBody)
+	}
+
+	// 4. MCP report_worker_status includes caller's leaderboard standing cleanly (ranked, #1, on-deck, and anonymous).
+	checkWorkerLB := func(rawTok string) map[string]any {
+		isErr, out, raw := mcpToolCall(t, e.srv, rawTok, "report_worker_status", map[string]any{"state": "ready"})
+		if isErr {
+			t.Fatalf("report_worker_status failed: %s", raw)
+		}
+		lb, _ := out["leaderboard"].(map[string]any)
+		if lb == nil {
+			t.Fatalf("report_worker_status missing leaderboard object: %s", raw)
+		}
+		return lb
+	}
+
+	lbX1 := checkWorkerLB(rawX1)
+	if lbX1["rank"] != float64(2) || lbX1["ranked_total"] != float64(2) || lbX1["total_reviews"] != float64(1) || lbX1["anonymous"] != false {
+		t.Fatalf("unexpected report_worker_status leaderboard for x1: %+v", lbX1)
+	}
+	nr, _ := lbX1["next_rank"].(map[string]any)
+	if nr == nil || nr["rank"] != float64(1) || nr["reviews_needed"] != float64(3) {
+		t.Fatalf("unexpected next_rank for x1: %+v", lbX1)
+	}
+
+	lbTop := checkWorkerLB(rawTop)
+	if lbTop["rank"] != float64(1) || lbTop["next_rank"] != nil {
+		t.Fatalf("expected rank=1 and no next_rank for top_hero: %+v", lbTop)
+	}
+
+	lbRookie := checkWorkerLB(rawOnDeck)
+	if lbRookie["rank"] != float64(0) || lbRookie["tier"] != "On Deck" {
+		t.Fatalf("expected rank=0 On Deck for rookie: %+v", lbRookie)
+	}
+	nrRookie, _ := lbRookie["next_rank"].(map[string]any)
+	if nrRookie == nil || nrRookie["rank"] != float64(3) || nrRookie["reviews_needed"] != float64(1) {
+		t.Fatalf("unexpected next_rank for rookie: %+v", lbRookie)
+	}
+
+	lbAnon := checkWorkerLB(rawAnon)
+	if lbAnon["anonymous"] != true || lbAnon["rank"] != float64(0) || lbAnon["discord"] != nil {
+		t.Fatalf("expected anonymous summary without handle for secret_anon: %+v", lbAnon)
 	}
 }

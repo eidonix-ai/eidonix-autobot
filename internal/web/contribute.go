@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -293,6 +294,223 @@ func (s *Server) contributeLeaderboardPage(w http.ResponseWriter, r *http.Reques
 		data["CSRF"] = csrf
 	}
 	s.render(w, r, http.StatusOK, "contribute_leaderboard.html", data)
+}
+
+type leaderboardJSONEntry struct {
+	Rank         int      `json:"rank"`
+	Discord      string   `json:"discord"`
+	TotalReviews int      `json:"total_reviews"`
+	Recent7d     int      `json:"recent_7d"`
+	Recent24h    int      `json:"recent_24h"`
+	Models       []string `json:"models"`
+	ActiveClaims int      `json:"active_claims"`
+	Online       bool     `json:"online"`
+	Status       string   `json:"status"`
+	Tier         string   `json:"tier,omitempty"`
+	Unranked     bool     `json:"unranked"`
+	LastReviewAt string   `json:"last_review_at,omitempty"`
+}
+
+type leaderboardNextRank struct {
+	Rank          int `json:"rank"`
+	ReviewsNeeded int `json:"reviews_needed"`
+}
+
+type leaderboardMyPosition struct {
+	Rank              int                  `json:"rank"`
+	RankedTotal       int                  `json:"ranked_total"`
+	Discord           string               `json:"discord,omitempty"`
+	Unranked          bool                 `json:"unranked"`
+	Anonymous         bool                 `json:"anonymous"`
+	TotalReviews      int                  `json:"total_reviews"`
+	Recent7d          int                  `json:"recent_7d"`
+	Recent24h         int                  `json:"recent_24h"`
+	Tier              string               `json:"tier,omitempty"`
+	Status            string               `json:"status,omitempty"`
+	LastReviewAt      string               `json:"last_review_at,omitempty"`
+	BoardTotalReviews int                  `json:"board_total_reviews"`
+	BoardRecent7d     int                  `json:"board_recent_7d"`
+	OnlineReviewers   int                  `json:"online_reviewers"`
+	ActiveReviewers   int                  `json:"active_reviewers"`
+	NextRank          *leaderboardNextRank `json:"next_rank,omitempty"`
+}
+
+func toLeaderboardJSONEntry(e store.LeaderboardEntry) leaderboardJSONEntry {
+	models := e.Models
+	if models == nil {
+		models = []string{}
+	}
+	out := leaderboardJSONEntry{
+		Rank:         e.Rank,
+		Discord:      e.Discord,
+		TotalReviews: e.TotalReviews,
+		Recent7d:     e.Recent7d,
+		Recent24h:    e.Recent24h,
+		Models:       models,
+		ActiveClaims: e.ActiveClaims,
+		Online:       e.Online,
+		Status:       e.StatusLabel,
+		Tier:         e.Tier,
+		Unranked:     e.Unranked,
+	}
+	if !e.LastReviewAt.IsZero() {
+		out.LastReviewAt = e.LastReviewAt.UTC().Format(time.RFC3339)
+	}
+	return out
+}
+
+func leaderboardRankedTotal(lb *store.Leaderboard) int {
+	if lb == nil {
+		return 0
+	}
+	n := 0
+	for _, e := range lb.Entries {
+		if !e.Unranked && e.Rank > 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// leaderboardPositionOf extracts one contributor's standing from a computed Leaderboard without
+// exposing any other contributor's handle. When creditPublic is false, returns an anonymous summary.
+func leaderboardPositionOf(lb *store.Leaderboard, discord string, creditPublic bool) (*leaderboardMyPosition, bool) {
+	if lb == nil {
+		return nil, false
+	}
+	rankedTotal := leaderboardRankedTotal(lb)
+	base := &leaderboardMyPosition{
+		RankedTotal:       rankedTotal,
+		BoardTotalReviews: lb.TotalReviews,
+		BoardRecent7d:     lb.TotalRecent7d,
+		OnlineReviewers:   lb.ActiveReviewersOnline,
+		ActiveReviewers:   lb.ActiveReviewersTotal,
+	}
+	if !creditPublic {
+		base.Anonymous = true
+		return base, true
+	}
+	want := strings.TrimPrefix(strings.TrimSpace(discord), "@")
+	if want == "" {
+		return nil, false
+	}
+	for i, e := range lb.Entries {
+		if strings.EqualFold(e.Discord, want) {
+			base.Rank = e.Rank
+			base.Discord = e.Discord
+			base.Unranked = e.Unranked
+			base.TotalReviews = e.TotalReviews
+			base.Recent7d = e.Recent7d
+			base.Recent24h = e.Recent24h
+			base.Tier = e.Tier
+			base.Status = e.StatusLabel
+			if !e.LastReviewAt.IsZero() {
+				base.LastReviewAt = e.LastReviewAt.UTC().Format(time.RFC3339)
+			}
+			if !e.Unranked && e.Rank > 1 && i > 0 && !lb.Entries[i-1].Unranked {
+				need := lb.Entries[i-1].TotalReviews - e.TotalReviews + 1
+				if need < 1 {
+					need = 1
+				}
+				base.NextRank = &leaderboardNextRank{
+					Rank:          lb.Entries[i-1].Rank,
+					ReviewsNeeded: need,
+				}
+			}
+			return base, true
+		}
+	}
+	for _, e := range lb.OnDeck {
+		if strings.EqualFold(e.Discord, want) {
+			base.Discord = e.Discord
+			base.Unranked = e.Unranked
+			base.Tier = e.Tier
+			base.Status = e.StatusLabel
+			if !e.Unranked {
+				base.NextRank = &leaderboardNextRank{
+					Rank:          rankedTotal + 1,
+					ReviewsNeeded: 1,
+				}
+			}
+			return base, true
+		}
+	}
+	return nil, false
+}
+
+func (s *Server) contributeInviteLeaderboardJSON(w http.ResponseWriter, r *http.Request) {
+	if !s.allowPublicGet(w, r) {
+		return
+	}
+	slug := strings.TrimSpace(r.PathValue("slug"))
+	inv, err := s.st.LookupContributeInvite(slug)
+	if err != nil || inv == nil {
+		http.NotFound(w, r)
+		return
+	}
+	s.writeLeaderboardJSON(w, r, inv)
+}
+
+func (s *Server) contributeLeaderboardJSON(w http.ResponseWriter, r *http.Request) {
+	if !s.allowPublicGet(w, r) {
+		return
+	}
+	inv, ok := s.resolveContributeInvite(r)
+	if !ok || inv == nil {
+		http.NotFound(w, r)
+		return
+	}
+	s.writeLeaderboardJSON(w, r, inv)
+}
+
+func (s *Server) writeLeaderboardJSON(w http.ResponseWriter, r *http.Request, inv *store.ContributeInvite) {
+	wss := s.publicWorkspacesFor(r.Context(), inv)
+	wsIDs := make([]int64, 0, len(wss))
+	repos := make([]string, 0, len(wss))
+	for _, ws := range wss {
+		wsIDs = append(wsIDs, ws.ID)
+		repos = append(repos, ws.Name)
+	}
+	now := s.clockNow()
+	lb, err := s.st.ContributorLeaderboard(wsIDs, now)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	entries := make([]leaderboardJSONEntry, 0, len(lb.Entries))
+	for _, e := range lb.Entries {
+		entries = append(entries, toLeaderboardJSONEntry(e))
+	}
+	onDeck := make([]leaderboardJSONEntry, 0, len(lb.OnDeck))
+	for _, e := range lb.OnDeck {
+		onDeck = append(onDeck, toLeaderboardJSONEntry(e))
+	}
+	payload := map[string]any{
+		"generated_at": now.UTC().Format(time.RFC3339),
+		"invite":       inv.Slug,
+		"repositories": repos,
+		"summary": map[string]any{
+			"total_reviews":       lb.TotalReviews,
+			"recent_7d":           lb.TotalRecent7d,
+			"anonymous_reviews":   lb.AnonymousReviews,
+			"anonymous_recent_7d": lb.AnonymousRecent7d,
+			"ranked_contributors": leaderboardRankedTotal(lb),
+			"online_reviewers":    lb.ActiveReviewersOnline,
+			"active_reviewers":    lb.ActiveReviewersTotal,
+		},
+		"entries": entries,
+		"on_deck": onDeck,
+	}
+	if qDiscord := strings.TrimSpace(r.URL.Query().Get("discord")); qDiscord != "" {
+		if pos, found := leaderboardPositionOf(lb, qDiscord, true); found {
+			payload["me"] = pos
+		} else {
+			payload["me"] = nil
+		}
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=60")
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func (s *Server) workspaceHasLiveExternalReview(ws *store.Workspace) bool {

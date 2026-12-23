@@ -71,7 +71,7 @@ func mcpReviewerToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "report_worker_status",
-			"description": "Report this reviewer worker's live availability, short/weekly quota percentages, and reset timestamps to Autobot's web UI. Reporting exhausted or cooldown blocks NEW claims until the reset deadline without disturbing other in-flight slots.",
+			"description": "Report this reviewer worker's live availability, short/weekly quota percentages, and reset timestamps to Autobot's web UI. Reporting exhausted or cooldown blocks NEW claims until the reset deadline without disturbing other in-flight slots. Also returns your current leaderboard position and review counts across your authorized workspaces.",
 			"inputSchema": schema(map[string]any{
 				"state":           strProp("Current worker state: ready, busy, exhausted, or cooldown"),
 				"short_pct":       intProp("Optional remaining quota percentage (0..100, or -1 for unknown) in the short/5-hour window"),
@@ -462,6 +462,14 @@ func (s *Server) mcpReportWorkerStatus(auth *mcpAuth, rawArgs json.RawMessage) (
 	}
 	if !tok.CooldownUntil.IsZero() {
 		res["cooldown_until"] = tok.CooldownUntil.UTC().Format(time.RFC3339)
+	}
+	if wss, werr := s.mcpReviewerWorkspaces(auth, ""); werr == nil && len(wss) > 0 {
+		ids, _ := workspaceIDsOf(wss)
+		if lb, lerr := s.st.ContributorLeaderboard(ids, s.clockNow()); lerr == nil {
+			if pos, ok := leaderboardPositionOf(lb, tok.ReviewerDiscord, tok.CreditPublic); ok {
+				res["leaderboard"] = pos
+			}
+		}
 	}
 	return res, nil
 }
