@@ -392,6 +392,7 @@
             {{else}}<span class="muted">—</span>{{end}}
           </td>
           <td class="nowrap">
+            {{if .TentativeReady}}<span class="sc-pill tentative" title="Tests requested / not done on secondary target hardware">Tentative</span>{{end}}
             {{if gt .BlockersCount 0}}<span class="sc-stat bad">{{.BlockersCount}}B</span>{{end}}
             {{if gt .ShouldFixCount 0}}<span class="sc-stat warn">{{.ShouldFixCount}}SF</span>{{end}}
             {{if and (eq .BlockersCount 0) (eq .ShouldFixCount 0)}}<span class="sc-stat ok">0B · 0SF</span>{{end}}
@@ -532,6 +533,9 @@
               <span class="sc-pill testing">Testing Required</span>
               {{else if .GitHubBlocked}}
               <span class="sc-pill stale">Blocked on GitHub</span>
+              {{else if and (eq .Verdict "ready") .TentativeReady}}
+              <span class="sc-pill tentative">Tentative merge ready</span>
+              <span class="sc-stat warn">Tests requested / not done</span>
               {{else if eq .Verdict "ready"}}
               <span class="sc-pill ready">Ready to merge</span>
               {{else if eq .Verdict "changes_requested"}}
@@ -544,6 +548,13 @@
               {{end}}
               <strong>{{.AssessmentLine}}</strong>
             </div>
+            {{if and .TentativeReady (or .TestGapIdeal .TestGapDeviation .TestGapRisk)}}
+            <div class="sc-test-gap">
+              {{with .TestGapIdeal}}<p class="sc-test-gap-line"><strong>Ideal condition:</strong> {{.}}</p>{{end}}
+              {{with .TestGapDeviation}}<p class="sc-test-gap-line"><strong>Current deviation:</strong> {{.}}</p>{{end}}
+              {{with .TestGapRisk}}<p class="sc-test-gap-line"><strong>Merge risk assessment:</strong> {{.}}</p>{{end}}
+            </div>
+            {{end}}
             {{if .ModelChips}}
             <div class="sc-status-row">
               {{range .ModelChips}}

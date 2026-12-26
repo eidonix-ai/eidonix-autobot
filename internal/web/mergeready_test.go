@@ -3011,3 +3011,66 @@ func TestApproveCIPromptAndScript(t *testing.T) {
 		t.Fatalf("approved #996 should now be included in approve_pr;\ngot:\n%s", scriptAfterApprove)
 	}
 }
+
+func TestTentativeMergeReadyVerdictAndDashboard(t *testing.T) {
+	e := newEnv(t)
+	derek := e.user("derek", true)
+	ws, err := e.st.CreateWorkspace("local-inference-lab/hyperflare-recipes", derek, "flare-autobot", "gh-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	report := "### Recommendation: Tentative Merge Ready\nCode is clean and parity-verified on SM121.\n\n" +
+		"## Merge Risk\n**Level:** Low\n\n" +
+		"## Hardware Verification Gap\n" +
+		"- **Ideal condition:** Isolated SM120 TP1/TP2 ignition export + live flare run CORE\n" +
+		"- **Current deviation:** CPU CI + SM121/GB10 40-block parity & cold-L2 ABBA passed; SM120 silicon unrun\n" +
+		"- **Merge risk assessment:** Low — parity-verified on SM121 with narrow blast radius\n\n" +
+		"## Blockers\nNone.\n\n## Should Fix\nNone.\n"
+
+	v, lbl := parseReviewVerdict(report)
+	if v != "ready" || lbl != "Tentative merge ready" {
+		t.Fatalf("parseReviewVerdict: got (%q, %q), want (ready, Tentative merge ready)", v, lbl)
+	}
+	ideal, dev, risk := parseHardwareVerificationGap(report)
+	if !strings.Contains(ideal, "SM120 TP1/TP2") || !strings.Contains(dev, "SM121/GB10") || !strings.Contains(risk, "Low") {
+		t.Fatalf("parseHardwareVerificationGap mismatch: ideal=%q dev=%q risk=%q", ideal, dev, risk)
+	}
+
+	cs, runID, _ := seedPRReview(t, e, ws, 557, struct {
+		title, author, association, headSHA, reviewedSHA string
+		draft                                            bool
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
+		finalModel, lensModel, superModel                string
+	}{
+		title: "perf(mistral5): fuse LayerNorm and MXFP8 quantization", author: "aliasocracy", association: "CONTRIBUTOR",
+		headSHA: sha, reviewedSHA: sha, summary: report, risk: "low",
+	})
+	_ = e.st.UpsertPRQueueReview(ws.ID, 557, store.PRQueueReviewUpdate{
+		CaseUUID: cs.UUID, ReviewedSHA: sha, RunID: runID, ReviewedAt: time.Now().UTC(),
+		ReviewSummary: report, ReviewReport: report, HasMergeRisk: true, MergeRisk: "low",
+	})
+	mergeOK := true
+	e.ui.mergeGates.finishRefresh(fmt.Sprintf("%d:%d:%s", ws.ID, 557, sha), &github.PRGate{
+		State: "open", HeadSHA: sha, Mergeable: &mergeOK, MergeableState: "clean", CIState: "passed",
+	})
+
+	c := e.signIn("derek")
+	code, html := c.get("/merge-ready?show=ready")
+	if code != http.StatusOK {
+		t.Fatalf("GET /merge-ready?show=ready: code=%d", code)
+	}
+	for _, want := range []string{
+		"#557",
+		"Tentative merge ready",
+		"Tests requested / not done",
+		"Isolated SM120 TP1/TP2 ignition export + live flare run CORE",
+		"CPU CI + SM121/GB10 40-block parity",
+		"Low — parity-verified on SM121",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("show=ready HTML missing %q", want)
+		}
+	}
+}

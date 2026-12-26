@@ -78,8 +78,13 @@ CRITICAL RULES:
 3. DO NOT copy, include, or wrap ` + "`## Blockers`" + `, ` + "`## Should Fix`" + `, ` + "`## Subtract / Simplify`" + `, ` + "`## Nits`" + `, or ` + "`Dropped on verification`" + ` in this comment — readers click the Full Review link for those details.
 4. Strip any internal ` + "`(not opened)`" + ` citation-check tags if present.
 
-### Recommendation: <Ready To Merge|Changes Requested|Close>
+### Recommendation: <Ready To Merge|Tentative Merge Ready|Changes Requested|Close>
 <1-2 short sentences summarizing the verified verdict.>
+
+(If the recommendation is ` + "`Tentative Merge Ready`" + `, immediately include these 3 lines copied verbatim from ` + "`## Hardware Verification Gap`" + `:)
+- **Ideal condition:** <ideal verification condition>
+- **Current deviation:** <what was verified vs. what remains unrun>
+- **Merge risk assessment:** <Low|Medium|High — concise rationale>
 
 - **Blockers:** <exact integer count from ## Blockers, 0 if None> · **Should fix:** <exact integer count from ## Should Fix, 0 if None> · **Subtract/Simplify:** <exact integer count from ## Subtract / Simplify, 0 if None> · **Nits:** <exact integer count from ## Nits, 0 if None>
 
@@ -413,14 +418,20 @@ Head commit: {pr:head_sha}
 - **Verify BOTH the diff site AND callee definitions** before accepting OR dropping any code-correctness finding.
 - **Anti-pedantry rule:** NEVER block or request changes over unobservable CI status, minor PR wording, formatting nits, or open-draft overlap.
 - **Evidence & attribution calibration:** Distinguish pre-existing failures identical on ` + "`base`" + ` and ` + "`head`" + ` from regressions introduced by this PR (treat unrelated pre-existing failures as follow-up context, not a blocker, unless the PR claims to fix them). Use ` + "`Close`" + ` only for proven obsolete/fully-superseded PRs or confirmed out-of-charter designs.
-- If zero verified Blockers and zero verified Should Fix items remain, output ` + "`### Recommendation: Ready To Merge`" + ` with ` + "`## Blockers`" + ` = ` + "`None.`" + ` and ` + "`## Should Fix`" + ` = ` + "`None.`" + `.
+- **Available-hardware verification rule (` + "`Tentative Merge Ready`" + `):** If SOME meaningful testing was done on the contributor's available hardware (e.g., CPU CI, lint, unit/parity/CUDA tests on their GPU such as GB10/SM121) and it is complete and sufficient to validate the change with ZERO verified code bugs, architectural/wire-debt defects, or contract violations, missing verification on OTHER hardware/topologies the contributor does not own (e.g., SM120, SM103, multi-GPU TP2/TP4, or multi-host ` + "`flare run`" + `) MUST NOT block merging (` + "`Changes Requested`" + `). Instead, output ` + "`### Recommendation: Tentative Merge Ready`" + ` with ` + "`## Blockers`" + ` = ` + "`None.`" + ` and ` + "`## Should Fix`" + ` = ` + "`None.`" + `, calibrate ` + "`## Merge Risk`" + ` honestly from the testing done + blast radius, and include a compact ` + "`## Hardware Verification Gap`" + ` block (` + "`Ideal condition`" + `, ` + "`Current deviation`" + `, ` + "`Merge risk assessment`" + `). Keep ` + "`Changes Requested`" + ` strictly for verified code/contract/architecture defects, failing tests, or PRs with zero meaningful verification.
+- If zero verified Blockers and zero verified Should Fix items remain and required verification is complete, output ` + "`### Recommendation: Ready To Merge`" + ` with ` + "`## Blockers`" + ` = ` + "`None.`" + ` and ` + "`## Should Fix`" + ` = ` + "`None.`" + `.
 
 ### Required Output Structure (deliver directly in ` + "`finish`" + `)
-### Recommendation: <Ready To Merge|Changes Requested|Close>
+### Recommendation: <Ready To Merge|Tentative Merge Ready|Changes Requested|Close>
 <2-4 sentences summarizing the verified verdict and key reason(s).>
 
 ## Merge Risk
 **Level:** <Low|Medium|High>
+<If Tentative Merge Ready, include:>
+## Hardware Verification Gap
+- **Ideal condition:** <ideal target verification>
+- **Current deviation:** <what the author verified vs. what remains unrun>
+- **Merge risk assessment:** <Low|Medium|High — concise rationale based on testing done + blast radius>
 - <2-3 concrete bullets>
 
 ## Walkthrough
@@ -493,14 +504,20 @@ Head commit: {pr:head_sha}
 - **Verify BOTH the diff site AND callee definitions** at ` + "`{pr:head_sha}`" + ` before accepting OR dropping findings.
 - **Check whether main already solved it:** Compare against current ` + "`main`" + ` (and recently merged PRs noted in the Discovery Dossier or ` + "`list_items`" + ` / ` + "`git_log`" + `). If another merged PR already addresses the full bug or feature so this PR is now redundant/obsolete, output ` + "`### Recommendation: Close`" + ` citing the merged PR/commit.
 - **Respect evidence-backed rebuttals:** Drop speculative claims disproven by measurements or code analysis into ` + "`## Dropped on verification`" + `.
+- **Available-hardware verification rule (` + "`Tentative Merge Ready`" + `):** If SOME meaningful testing was done on the contributor's available hardware and it is complete and sufficient to validate the change with ZERO verified code bugs, architectural/wire-debt defects, or contract violations, missing verification on OTHER hardware/topologies the contributor does not own (e.g., SM120, SM103, multi-GPU TP2/TP4, or multi-host ` + "`flare run`" + `) MUST NOT block merging (` + "`Changes Requested`" + `). Output ` + "`### Recommendation: Tentative Merge Ready`" + ` with ` + "`## Blockers`" + ` = ` + "`None.`" + `, ` + "`## Should Fix`" + ` = ` + "`None.`" + `, calibrated ` + "`## Merge Risk`" + `, and a compact ` + "`## Hardware Verification Gap`" + ` block (` + "`Ideal condition`" + `, ` + "`Current deviation`" + `, ` + "`Merge risk assessment`" + `).
 - **Clean convergence when truly clean:** Output ` + "`### Recommendation: Ready To Merge`" + ` with ` + "`## Blockers`" + ` = ` + "`None.`" + ` and ` + "`## Should Fix`" + ` = ` + "`None.`" + ` when all verified blockers and should-fix items are resolved.
 
 ### Required Output Structure (deliver directly in ` + "`finish`" + `)
-### Recommendation: <Ready To Merge|Changes Requested|Close>
+### Recommendation: <Ready To Merge|Tentative Merge Ready|Changes Requested|Close>
 <2-4 sentences summarizing what was fixed since the prior round and the verified verdict.>
 
 ## Merge Risk
 **Level:** <Low|Medium|High>
+<If Tentative Merge Ready, include:>
+## Hardware Verification Gap
+- **Ideal condition:** <ideal target verification>
+- **Current deviation:** <what the author verified vs. what remains unrun>
+- **Merge risk assessment:** <Low|Medium|High — concise rationale based on testing done + blast radius>
 - <2-3 concrete bullets>
 
 ## Walkthrough

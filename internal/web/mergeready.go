@@ -637,6 +637,10 @@ type mergeCard struct {
 	PriorityFilterURL   string
 	Verdict             string // "ready", "changes_requested", "do_not_merge", "other"
 	VerdictLabel        string
+	TentativeReady      bool   // true when review verdict is "Tentative Merge Ready" (code clean, other-hardware tests unrun)
+	TestGapIdeal        string // ideal verification condition from ## Hardware Verification Gap
+	TestGapDeviation    string // current coverage / deviation from ideal
+	TestGapRisk         string // merge risk assessment based on testing done
 	MergeRisk           string // raw risk key ("low", "medium_high", etc.)
 	MergeRiskLabel      string // formatted human label ("Low", "Medium-High", "High")
 	MergeRiskTone       string // "risk-low", "risk-med", "risk-high"
@@ -1450,6 +1454,8 @@ func parseReviewVerdict(texts ...string) (verdict, label string) {
 				return "do_not_merge", "Do not merge"
 			case strings.Contains(low, "changes requested") || strings.Contains(low, "request changes") || strings.Contains(low, "not ready to merge"):
 				return "changes_requested", "Changes requested"
+			case strings.Contains(low, "tentative merge ready") || strings.Contains(low, "tentatively ready to merge"):
+				return "ready", "Tentative merge ready"
 			case strings.Contains(low, "ready to merge") || strings.Contains(low, "recommendation: approve") || strings.Contains(low, "verdict: approve"):
 				return "ready", "Ready to merge"
 			}
@@ -1459,6 +1465,54 @@ func parseReviewVerdict(texts ...string) (verdict, label string) {
 		}
 	}
 	return "other", "Reviewed"
+}
+
+// parseHardwareVerificationGap extracts the concise 3-part hardware verification gap summary
+// (Ideal condition, Current deviation, Merge risk assessment) emitted with Tentative Merge Ready.
+func parseHardwareVerificationGap(texts ...string) (ideal, deviation, risk string) {
+	extract := func(block string) {
+		for _, raw := range strings.Split(block, "\n") {
+			line := strings.TrimSpace(raw)
+			if line == "" {
+				continue
+			}
+			clean := strings.TrimLeft(line, "-*•> ")
+			key, val, ok := strings.Cut(clean, ":")
+			if !ok {
+				continue
+			}
+			k := strings.ToLower(strings.TrimSpace(strings.Trim(key, "*_` ")))
+			v := strings.TrimSpace(strings.TrimLeft(val, "*_` "))
+			v = strings.TrimSuffix(v, "**")
+			v = strings.TrimSpace(v)
+			if v == "" {
+				continue
+			}
+			switch {
+			case ideal == "" && (strings.HasPrefix(k, "ideal condition") || k == "ideal" || strings.HasPrefix(k, "ideal verification")):
+				ideal = v
+			case deviation == "" && (strings.HasPrefix(k, "current deviation") || strings.HasPrefix(k, "current coverage") || k == "deviation" || strings.HasPrefix(k, "deviation to current")):
+				deviation = v
+			case risk == "" && (strings.HasPrefix(k, "merge risk assessment") || strings.HasPrefix(k, "risk assessment") || k == "merge risk"):
+				risk = v
+			}
+		}
+	}
+	for _, t := range texts {
+		if strings.TrimSpace(t) == "" {
+			continue
+		}
+		if sec := extractSectionMD(t, "Hardware Verification Gap", "Verification Gap", "Tests Requested / Not Done"); sec != "" {
+			extract(sec)
+		}
+		if ideal == "" || deviation == "" || risk == "" {
+			extract(t)
+		}
+		if ideal != "" && deviation != "" && risk != "" {
+			break
+		}
+	}
+	return ideal, deviation, risk
 }
 
 // extractMergeBullets distills a PR's review summary and value proposition into 2-3 scannable
@@ -1843,6 +1897,11 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		testingReqBy = testReqRec.By
 		testingReqNote = testReqRec.Note
 	}
+	tentativeReady := verdict == "ready" && strings.EqualFold(vlabel, "Tentative merge ready")
+	var testGapIdeal, testGapDeviation, testGapRisk string
+	if tentativeReady {
+		testGapIdeal, testGapDeviation, testGapRisk = parseHardwareVerificationGap(it.ReviewSummary, it.ReviewReport)
+	}
 	verdictPhrase := strings.ToLower(vlabel)
 	if stale {
 		verdictPhrase = "stale — new commits pushed since review"
@@ -1852,6 +1911,8 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		verdictPhrase = "testing required"
 	} else if verdict == "ready" && testOutcome == "passed" {
 		verdictPhrase = "ready to merge (tests passed)"
+	} else if tentativeReady {
+		verdictPhrase = "tentative merge ready — tests requested / not done"
 	} else if verdict == "ready" && testOutcome == "recommended" {
 		verdictPhrase = "ready to merge (optional testing recommended)"
 	}
@@ -2003,6 +2064,10 @@ func (s *Server) buildMergeCard(ws *store.Workspace, it store.MergeReadyItem, su
 		PriorityLabel:       prioLabel,
 		Verdict:             verdict,
 		VerdictLabel:        vlabel,
+		TentativeReady:      tentativeReady,
+		TestGapIdeal:        testGapIdeal,
+		TestGapDeviation:    testGapDeviation,
+		TestGapRisk:         testGapRisk,
 		MergeRisk:           rawRisk,
 		MergeRiskLabel:      riskLabel,
 		MergeRiskTone:       riskTone,

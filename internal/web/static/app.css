@@ -678,6 +678,9 @@ ul.sc-filelist li:last-child { border-bottom: 0; }
 .sc-pill { display: inline-flex; align-items: center; gap: 0.25rem; padding: 0.14rem 0.55rem; border-radius: 6px; font-size: 0.78rem;
   font-weight: 600; border: 1px solid var(--line); background: var(--panel); color: var(--text); white-space: nowrap; }
 .sc-pill.ready { background: var(--notice-bg); color: var(--notice); border-color: rgba(46, 160, 67, 0.45); }
+.sc-pill.tentative { background: color-mix(in srgb, #f59e0b 16%, transparent); color: var(--warn); border-color: color-mix(in srgb, #f59e0b 55%, var(--line)); }
+.sc-test-gap { display: grid; gap: 0.28rem; padding: 0.5rem 0.7rem; border-left: 3px solid color-mix(in srgb, #f59e0b 70%, var(--line)); border-radius: 4px; background: var(--bg); font-size: 0.84rem; line-height: 1.45; }
+.sc-test-gap-line { margin: 0; }
 .sc-pill.stale { background: var(--warn-bg); color: var(--warn); border-color: rgba(210, 153, 34, 0.55); }
 .sc-pill.changes { background: var(--error-bg); color: var(--error); border-color: rgba(215, 58, 74, 0.5); }
 .sc-pill.risk-low { background: var(--notice-bg); color: var(--notice); border-color: rgba(46, 160, 67, 0.4); }

@@ -51,6 +51,7 @@ const usage = `Usage:
                                                    migrate OLD_MODEL -> NEW_MODEL on selected providers and live canvases (archiving snapshots)
   autobot wire-owner-decision [-db FILE]           add & link an Owner Decision trigger block onto live PR canvases missing one
   autobot wire-ci-approval-gate [-db FILE] [-route-backlog] add .github/* CI approval gate before Merge Queue on live PR canvases (and optionally route reviewed backlog CI PRs)
+  autobot sync-tentative-merge-ready [-db FILE]    add Tentative Merge Ready (available-hardware verification) policy to live PR canvases
   autobot revert-overview-section [-db FILE]       remove Overview block from GitHub PR review/summary prompts on live canvases
   autobot sync-testing-workflows [-db FILE]        sync direct Test Engineer Testing canvases and critical-only Test Recommendation gates on live repos
 
@@ -94,6 +95,8 @@ func main() {
 		err = wireOwnerDecisionCmd(os.Args[2:])
 	case "wire-ci-approval-gate":
 		err = wireCIApprovalGateCmd(os.Args[2:])
+	case "sync-tentative-merge-ready":
+		err = syncTentativeMergeReadyCmd(os.Args[2:])
 	case "revert-overview-section":
 		err = revertOverviewSectionCmd(os.Args[2:])
 	case "sync-testing-workflows":
@@ -1507,7 +1510,8 @@ func wireCIApprovalGateCmd(args []string) error {
 			continue
 		}
 		low := strings.ToLower(it.ReviewSummary + "\n" + it.ReviewReport)
-		if !strings.Contains(low, "ready to merge") || strings.Contains(low, "not ready to merge") || strings.Contains(low, "changes requested") {
+		isReady := strings.Contains(low, "ready to merge") || strings.Contains(low, "tentative merge ready")
+		if !isReady || strings.Contains(low, "not ready to merge") || strings.Contains(low, "changes requested") {
 			continue
 		}
 		srcRun, err := st.WorkflowRun(it.LatestRunID)
@@ -1579,6 +1583,136 @@ func wireCIApprovalGateCmd(args []string) error {
 			it.WorkspaceName, it.Number, it.HeadSHA[:min(7, len(it.HeadSHA))], strings.Join(matchedFiles, ","), runID, openedAp.ID, srcRun.ID)
 	}
 	fmt.Printf("backlog routing complete: %d PR(s) awaiting CI approval in Decisions Needed\n", routed)
+	return nil
+}
+
+// syncTentativeMergeReadyCmd updates live PR canvases (Gates and contracts, Final review,
+// Re-review, Frontier Final Review, Frontier Re-review, and Post * Summary formatters) with the
+// available-hardware verification policy: when SOME meaningful testing was done on the
+// contributor's available hardware and is complete and sufficient to validate the change with zero
+// code/contract defects, unrun testing on OTHER hardware/topologies MUST NOT block merging —
+// emit "Tentative Merge Ready" with calibrated Merge Risk and a 3-line Hardware Verification Gap.
+func syncTentativeMergeReadyCmd(args []string) error {
+	fs := flag.NewFlagSet("sync-tentative-merge-ready", flag.ExitOnError)
+	db := dbFlag(fs)
+	fs.Parse(args)
+	st, err := store.Open(*db)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	admin, err := firstAdmin(st)
+	if err != nil {
+		return err
+	}
+	wss, err := st.Workspaces(admin)
+	if err != nil {
+		return err
+	}
+
+	const marker = "Tentative Merge Ready"
+	const gateAddendum = "\n\n### Available-Hardware Verification Policy (`Tentative Merge Ready`)\n" +
+		"- If SOME meaningful testing was done on the contributor's available hardware (e.g., CPU CI, lint, unit/parity/CUDA tests or benchmarks on the GPU they own such as GB10/SM121 or single-node) and it is complete and sufficient to validate the change with ZERO verified code bugs, architectural/wire-debt defects, or contract violations, missing verification on OTHER hardware/topologies the contributor does not own (e.g., SM120, SM103, multi-GPU TP2/TP4, or multi-host `flare run`) MUST NOT be classified as a blocking `Blocker` / `Major` failure.\n" +
+		"- Instead, report that secondary-hardware gap explicitly as **`Hardware Verification Gap (non-blocking — Tentative Merge Ready)`** stating (1) ideal condition, (2) what the author actually tested vs. what remains unrun, and (3) blast-radius risk.\n" +
+		"- Still flag `Blocker`/`Major` when there is a verified code/contract/architecture defect, a failing test, or ZERO meaningful verification from the author."
+
+	const adjAddendum = "\n\n### Available-Hardware Verification Rule (`Tentative Merge Ready`)\n" +
+		"- **Do NOT block on unowned other hardware when available-hardware testing is solid:** If SOME meaningful testing was done on the contributor's available hardware (e.g., CPU CI, lint, unit/parity/CUDA tests or benchmarks on their GPU such as GB10/SM121 or single-node) and it is complete and sufficient to validate the change with ZERO verified code bugs, architectural/wire-debt defects, or contract violations, missing verification on OTHER hardware/topologies the contributor does not own (e.g., SM120, SM103, multi-GPU TP2/TP4, or multi-host `flare run`) MUST NOT block merging (`Changes Requested`).\n" +
+		"- Instead, output **`### Recommendation: Tentative Merge Ready`** with `## Blockers` = `None.` and `## Should Fix` = `None.`, calibrate **`## Merge Risk`** honestly based on the testing already done + blast radius (e.g., `Low` when available-hardware parity/tests are complete and blast radius is well-contained), and include a compact **`## Hardware Verification Gap`** section right under `## Merge Risk` with exactly these 3 bullets:\n" +
+		"  - **Ideal condition:** <ideal repo/charter target test>\n" +
+		"  - **Current deviation:** <what the author verified vs. what remains unrun on other hardware>\n" +
+		"  - **Merge risk assessment:** <Low|Medium|High — concise rationale based on testing done + blast radius>\n" +
+		"- Keep **`Changes Requested`** strictly for verified code/contract/architecture defects, failing tests, or PRs with zero meaningful verification."
+
+	const postSummaryOld = "### Recommendation: <Ready To Merge|Changes Requested|Close>\n<1-2 short sentences summarizing the verified verdict.>"
+	const postSummaryNew = "### Recommendation: <Ready To Merge|Tentative Merge Ready|Changes Requested|Close>\n" +
+		"<1-2 short sentences summarizing the verified verdict.>\n\n" +
+		"(If the recommendation is `Tentative Merge Ready`, immediately include these 3 lines copied verbatim from `## Hardware Verification Gap`:)\n" +
+		"- **Ideal condition:** <ideal verification condition>\n" +
+		"- **Current deviation:** <what was verified vs. what remains unrun>\n" +
+		"- **Merge risk assessment:** <Low|Medium|High — concise rationale>"
+
+	adjNodes := map[string]bool{
+		"prverifyadj1": true,
+		"prextfin0001": true,
+		"prverifyre01": true,
+		"prextrerev01": true,
+	}
+	postNodes := map[string]bool{
+		"prfmtpost001": true,
+		"prfmtpostre1": true,
+		"prfmtfext001": true,
+		"prfmtfrext01": true,
+	}
+
+	for _, ws := range wss {
+		wf, err := st.Workflow(ws.ID, workflow.PR)
+		if err != nil || !wf.Live || wf.Graph == "" {
+			continue
+		}
+		var g workflow.Graph
+		if err := json.Unmarshal([]byte(wf.Graph), &g); err != nil {
+			return fmt.Errorf("%s/pr: unmarshal: %w", ws.Name, err)
+		}
+		changed := 0
+		for i := range g.Nodes {
+			n := &g.Nodes[i]
+			if n.ID != "opt2gate0001" && !adjNodes[n.ID] && !postNodes[n.ID] {
+				continue
+			}
+			var m map[string]any
+			if json.Unmarshal(n.Settings, &m) != nil {
+				continue
+			}
+			instr, _ := m["instruction"].(string)
+			if instr == "" || strings.Contains(instr, marker) {
+				continue
+			}
+			switch {
+			case n.ID == "opt2gate0001":
+				instr = strings.TrimRight(instr, "\n") + gateAddendum
+			case adjNodes[n.ID]:
+				instr = strings.ReplaceAll(instr, "### Recommendation: <Ready To Merge|Changes Requested|Close>", "### Recommendation: <Ready To Merge|Tentative Merge Ready|Changes Requested|Close>")
+				instr = strings.TrimRight(instr, "\n") + adjAddendum
+			case postNodes[n.ID]:
+				if strings.Contains(instr, postSummaryOld) {
+					instr = strings.Replace(instr, postSummaryOld, postSummaryNew, 1)
+				} else {
+					instr = strings.ReplaceAll(instr, "### Recommendation: <Ready To Merge|Changes Requested|Close>", "### Recommendation: <Ready To Merge|Tentative Merge Ready|Changes Requested|Close>")
+					instr = strings.TrimRight(instr, "\n") + "\n\n(If the recommendation is `Tentative Merge Ready`, preserve the 3 `## Hardware Verification Gap` bullets — `Ideal condition`, `Current deviation`, `Merge risk assessment` — directly under the summary sentence.)"
+				}
+			}
+			m["instruction"] = instr
+			b, err := json.Marshal(m)
+			if err != nil {
+				return err
+			}
+			n.Settings = b
+			changed++
+		}
+		if changed == 0 {
+			fmt.Printf("%s/pr: already synced at v%d\n", ws.Name, wf.Version)
+			continue
+		}
+		snap, err := st.SaveWorkflowSnapshot(ws.ID, workflow.PR, fmt.Sprintf("Pre-Tentative-Merge-Ready v%d", wf.Version),
+			"Backup before adding Tentative Merge Ready (available-hardware verification) policy", wf.Graph, wf.Version, admin)
+		if err != nil {
+			return fmt.Errorf("%s/pr: archive snapshot: %w", ws.Name, err)
+		}
+		if err := g.Check(workflow.PR); err != nil {
+			return fmt.Errorf("%s/pr: graph check failed: %w", ws.Name, err)
+		}
+		out, err := json.Marshal(g)
+		if err != nil {
+			return err
+		}
+		newVer, err := st.SaveWorkflow(ws.ID, workflow.PR, wf.Version, string(out), admin)
+		if err != nil {
+			return fmt.Errorf("%s/pr: save failed: %w", ws.Name, err)
+		}
+		fmt.Printf("synced Tentative Merge Ready rubric on %s/pr (%d nodes): archived snapshot #%d, v%d -> v%d\n",
+			ws.Name, changed, snap.ID, wf.Version, newVer)
+	}
 	return nil
 }
 
