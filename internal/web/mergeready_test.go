@@ -2789,3 +2789,169 @@ func TestMergeApprovedAndSendToTestRequired(t *testing.T) {
 		t.Fatalf("mergeready.js must never read form.action directly")
 	}
 }
+
+func TestApproveCIPromptAndScript(t *testing.T) {
+	e := newEnv(t)
+	derek := e.user("derek", true)
+	ws1, err := e.st.CreateWorkspace("NVIDIA/hyperflare-inference", derek, "flare-autobot", "gh-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := e.st.CreateWorkspace("local-inference-lab/flashinfer", derek, "flare-autobot", "gh-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seed := func(ws *store.Workspace, num int, title, author, headSHA, revSHA, verdict string, labels []string, gate *github.PRGate) *store.Case {
+		cs, runID, _ := seedPRReview(t, e, ws, num, struct {
+			title, author, association, headSHA, reviewedSHA string
+			draft                                            bool
+			labels                                           []string
+			explore, summary, risk, riskConf, valueProp      string
+			finalModel, lensModel, superModel                string
+		}{
+			title: title, author: author, association: "CONTRIBUTOR",
+			headSHA: headSHA, reviewedSHA: revSHA, labels: labels,
+			summary: "### Recommendation: " + verdict + "\n\nSummary.",
+			risk:    "low",
+		})
+		_ = e.st.UpsertPRQueueReview(ws.ID, num, store.PRQueueReviewUpdate{
+			CaseUUID: cs.UUID, ReviewedSHA: revSHA, RunID: runID, ReviewedAt: time.Now().UTC(),
+			ReviewSummary: "### Recommendation: " + verdict + "\n\nSummary.",
+			ReviewReport:  "### Recommendation: " + verdict + "\n\nSummary.",
+			HasMergeRisk:  true, MergeRisk: "low",
+		})
+		if gate != nil {
+			key := fmt.Sprintf("%d:%d:%s", ws.ID, num, headSHA)
+			e.ui.mergeGates.finishRefresh(key, gate)
+		}
+		return cs
+	}
+
+	mergeOK := true
+	mergeBad := false
+	shaOK1 := "1111111111111111111111111111111111111111"
+	shaOK2 := "2222222222222222222222222222222222222222"
+	shaStale := "3333333333333333333333333333333333333333"
+	shaCR := "4444444444444444444444444444444444444444"
+	shaConf := "5555555555555555555555555555555555555555"
+	shaPass := "6666666666666666666666666666666666666666"
+	shaTest := "7777777777777777777777777777777777777777"
+
+	// 1. Fresh Ready To Merge + awaiting CI (MUST BE INCLUDED)
+	seed(ws1, 989, "feat: clean ready awaiting CI", "jcartu", shaOK1, shaOK1, "Ready To Merge", []string{"area:helios"}, &github.PRGate{
+		State: "open", HeadSHA: shaOK1, Mergeable: &mergeOK, MergeableState: "clean", CIState: "awaiting_approval", AwaitingApproval: 3,
+	})
+	// 2. Second repo fresh Ready To Merge + awaiting CI (MUST BE INCLUDED unless filtered)
+	seed(ws2, 783, "feat: flashinfer ready awaiting CI", "alice", shaOK2, shaOK2, "Ready To Merge", []string{"area:b12x"}, &github.PRGate{
+		State: "open", HeadSHA: shaOK2, Mergeable: &mergeOK, MergeableState: "clean", CIState: "awaiting_approval", AwaitingApproval: 1,
+	})
+	// 3. Stale Ready To Merge (MUST BE EXCLUDED)
+	seed(ws1, 990, "feat: stale unreviewed commits", "bob", shaStale, "0000000000000000000000000000000000000000", "Ready To Merge", nil, &github.PRGate{
+		State: "open", HeadSHA: shaStale, Mergeable: &mergeOK, MergeableState: "clean", CIState: "awaiting_approval", AwaitingApproval: 2,
+	})
+	// 4. Changes Requested awaiting CI (MUST BE EXCLUDED)
+	seed(ws1, 991, "fix: changes requested", "carol", shaCR, shaCR, "Changes Requested", nil, &github.PRGate{
+		State: "open", HeadSHA: shaCR, Mergeable: &mergeOK, MergeableState: "clean", CIState: "awaiting_approval", AwaitingApproval: 2,
+	})
+	// 5. Conflicted Ready To Merge awaiting CI (MUST BE EXCLUDED)
+	seed(ws1, 992, "fix: conflicted PR", "dave", shaConf, shaConf, "Ready To Merge", nil, &github.PRGate{
+		State: "open", HeadSHA: shaConf, Mergeable: &mergeBad, MergeableState: "dirty", CIState: "awaiting_approval", AwaitingApproval: 2,
+	})
+	// 6. Already passing CI (MUST BE EXCLUDED)
+	seed(ws1, 993, "fix: ci already passed", "eve", shaPass, shaPass, "Ready To Merge", nil, &github.PRGate{
+		State: "open", HeadSHA: shaPass, Mergeable: &mergeOK, MergeableState: "clean", CIState: "passed",
+	})
+	// 7. Held in Testing required (MUST BE EXCLUDED)
+	csTest := seed(ws1, 994, "perf: held in testing", "frank", shaTest, shaTest, "Ready To Merge", nil, &github.PRGate{
+		State: "open", HeadSHA: shaTest, Mergeable: &mergeOK, MergeableState: "clean", CIState: "awaiting_approval", AwaitingApproval: 2,
+	})
+	_ = e.st.SetCaseValue(csTest.UUID, "merge_ready:testing_required", `{"sha":"`+shaTest+`","by":"luke","note":"run gpu test"}`, "testing")
+
+	c := e.signIn("derek")
+
+	// Pending CI approval tab shows the bulk bar pointing to /merge-ready/approve-ci-prompt.
+	code, awaitHTML := c.get("/merge-ready?show=awaiting_ci")
+	if code != http.StatusOK {
+		t.Fatalf("GET /merge-ready?show=awaiting_ci: code=%d", code)
+	}
+	for _, want := range []string{
+		"Copy Agent Prompt to Approve CI (2)",
+		"Copy gh Script",
+		`data-ci-approve-copy`,
+		`data-prompt-url="/merge-ready/approve-ci-prompt"`,
+		`id="ci-approve-dialog"`,
+	} {
+		if !strings.Contains(awaitHTML, want) {
+			t.Errorf("show=awaiting_ci missing %q", want)
+		}
+	}
+	// Ready tab must NOT show the Pending CI approval bar.
+	_, readyHTML := c.get("/merge-ready?show=ready")
+	if strings.Contains(readyHTML, "data-ci-approve-bar") {
+		t.Errorf("show=ready must not render data-ci-approve-bar")
+	}
+
+	// JSON endpoint returns both prompt and gh script with ONLY #989 and #783.
+	req, _ := http.NewRequest(http.MethodGet, e.srv.URL+"/merge-ready/approve-ci-prompt", nil)
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /merge-ready/approve-ci-prompt JSON: code=%d", resp.StatusCode)
+	}
+	var payload struct {
+		OK     bool   `json:"ok"`
+		Count  int    `json:"count"`
+		Prompt string `json:"prompt"`
+		Script string `json:"script"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode approve-ci-prompt json: %v", err)
+	}
+	if !payload.OK || payload.Count != 2 {
+		t.Fatalf("expected ok=true count=2, got %+v", payload)
+	}
+	for _, want := range []string{
+		"## NVIDIA/hyperflare-inference",
+		"`#989`",
+		shaOK1,
+		"3 workflows awaiting approval",
+		"## local-inference-lab/flashinfer",
+		"`#783`",
+		shaOK2,
+		"actions/runs/{run_id}/approve",
+	} {
+		if !strings.Contains(payload.Prompt, want) {
+			t.Errorf("approve-ci prompt missing %q;\ngot:\n%s", want, payload.Prompt)
+		}
+	}
+	for _, bad := range []string{"#990", "#991", "#992", "#993", "#994", shaStale, shaCR, shaConf, shaPass, shaTest} {
+		if strings.Contains(payload.Prompt, bad) || strings.Contains(payload.Script, bad) {
+			t.Errorf("approve-ci output must exclude %q", bad)
+		}
+	}
+	for _, want := range []string{
+		`#!/usr/bin/env bash`,
+		`approve_pr "NVIDIA/hyperflare-inference" 989 "` + shaOK1 + `"`,
+		`approve_pr "local-inference-lab/flashinfer" 783 "` + shaOK2 + `"`,
+		`repos/$repo/actions/runs/$rid/approve`,
+	} {
+		if !strings.Contains(payload.Script, want) {
+			t.Errorf("approve-ci script missing %q;\ngot:\n%s", want, payload.Script)
+		}
+	}
+
+	// Repo filter (?ws=) and workspace route (/w/.../merge-ready/approve-ci-prompt?format=script) scope cleanly.
+	_, wsOnlyPrompt := c.get("/merge-ready/approve-ci-prompt?ws=NVIDIA/hyperflare-inference")
+	if !strings.Contains(wsOnlyPrompt, "#989") || strings.Contains(wsOnlyPrompt, "#783") {
+		t.Fatalf("expected ws filter to keep only #989; got:\n%s", wsOnlyPrompt)
+	}
+	_, wsRouteScript := c.get("/w/local-inference-lab/flashinfer/merge-ready/approve-ci-prompt?format=script")
+	if !strings.Contains(wsRouteScript, `approve_pr "local-inference-lab/flashinfer" 783`) || strings.Contains(wsRouteScript, "989") {
+		t.Fatalf("expected workspace route script to keep only #783; got:\n%s", wsRouteScript)
+	}
+}

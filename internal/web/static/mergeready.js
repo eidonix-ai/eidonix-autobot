@@ -750,4 +750,174 @@
       });
     }
   })();
+
+  (function wireApproveCIModal() {
+    const copyPromptBtn = document.querySelector('[data-ci-approve-copy]');
+    const copyScriptBtn = document.querySelector('[data-ci-approve-script]');
+    const previewBtn = document.querySelector('[data-ci-approve-preview]');
+    const dlg = document.getElementById('ci-approve-dialog');
+    const modalText = dlg ? dlg.querySelector('[data-ci-modal-text]') : null;
+    const modalStatus = dlg ? dlg.querySelector('[data-ci-modal-status]') : null;
+    const modalCount = dlg ? dlg.querySelector('[data-ci-modal-count]') : null;
+    const modalCopy = dlg ? dlg.querySelector('[data-ci-modal-copy]') : null;
+    const modalClose = dlg ? dlg.querySelector('[data-ci-modal-close]') : null;
+    const modeBtns = dlg ? dlg.querySelectorAll('[data-ci-mode]') : [];
+    if (!copyPromptBtn && !copyScriptBtn && !previewBtn) return;
+
+    let cachedData = null;
+    let currentMode = 'prompt';
+
+    function copyText(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        return navigator.clipboard.writeText(text);
+      }
+      return Promise.reject(new Error('Clipboard API unavailable'));
+    }
+
+    function setStatus(msg, tone) {
+      if (!modalStatus) return;
+      if (!msg) {
+        modalStatus.hidden = true;
+        modalStatus.textContent = '';
+        modalStatus.className = 'mr-modal-status';
+        return;
+      }
+      modalStatus.hidden = false;
+      modalStatus.textContent = msg;
+      modalStatus.className = 'mr-modal-status' + (tone ? ' ' + tone : '');
+    }
+
+    function applyMode(mode) {
+      currentMode = mode === 'script' ? 'script' : 'prompt';
+      modeBtns.forEach(function (b) {
+        b.classList.toggle('active', b.dataset.ciMode === currentMode);
+      });
+      if (modalCopy) {
+        modalCopy.textContent = currentMode === 'script' ? 'Copy gh Script' : 'Copy Agent Prompt';
+      }
+      if (modalText && cachedData) {
+        modalText.value = currentMode === 'script' ? (cachedData.script || '') : (cachedData.prompt || '');
+      }
+    }
+
+    function fetchCI(url) {
+      return fetch(url, { headers: { Accept: 'application/json' } }).then(parseActionResponse);
+    }
+
+    function openModal(url, mode, preloaded) {
+      if (!dlg || !modalText) return;
+      setStatus('', '');
+      applyMode(mode || 'prompt');
+      if (preloaded && typeof preloaded.prompt === 'string') {
+        cachedData = preloaded;
+        applyMode(currentMode);
+        if (modalCount) modalCount.textContent = (preloaded.count || 0) + ' Merge-Ready PR' + (preloaded.count === 1 ? '' : 's');
+        dlg.showModal();
+        modalText.focus();
+        return;
+      }
+      cachedData = null;
+      modalText.value = 'Loading Merge-Ready PRs awaiting CI approval…';
+      if (modalCount) modalCount.textContent = '';
+      dlg.showModal();
+      fetchCI(url)
+        .then(function (res) {
+          const data = res.data || {};
+          if (res.redirected || !res.ok || data.ok !== true) {
+            setStatus(res.redirected ? 'Your session expired — please reload and sign in again.' : (data.error || res.plainErr || 'Could not load CI approval prompt.'), 'bad');
+            modalText.value = '';
+            return;
+          }
+          cachedData = data;
+          applyMode(currentMode);
+          if (modalCount) modalCount.textContent = (data.count || 0) + ' Merge-Ready PR' + (data.count === 1 ? '' : 's');
+        })
+        .catch(function (err) {
+          setStatus((err && err.message) ? err.message : 'Network error loading CI approval prompt.', 'bad');
+          modalText.value = '';
+        });
+    }
+
+    function wireDirectCopy(btn, mode) {
+      if (!btn) return;
+      const origLabel = btn.textContent;
+      btn.addEventListener('click', function () {
+        const url = btn.dataset.promptUrl || '';
+        btn.disabled = true;
+        fetchCI(url)
+          .then(function (res) {
+            const data = res.data || {};
+            if (res.redirected || !res.ok || data.ok !== true) {
+              btn.disabled = false;
+              openModal(url, mode, null);
+              return;
+            }
+            const text = mode === 'script' ? data.script : data.prompt;
+            const count = typeof data.count === 'number' ? data.count : 0;
+            if (!count || !text) {
+              btn.disabled = false;
+              openModal(url, mode, data);
+              return;
+            }
+            copyText(text)
+              .then(function () {
+                btn.textContent = mode === 'script'
+                  ? '✓ Copied gh script (' + count + ' ' + (count === 1 ? 'PR' : 'PRs') + ')'
+                  : '✓ Copied CI prompt (' + count + ' ' + (count === 1 ? 'PR' : 'PRs') + ')';
+                window.setTimeout(function () {
+                  btn.disabled = false;
+                  btn.textContent = origLabel;
+                }, 2000);
+              })
+              .catch(function () {
+                btn.disabled = false;
+                openModal(url, mode, data);
+                setStatus('Select all and press Cmd/Ctrl+C to copy.', '');
+              });
+          })
+          .catch(function () {
+            btn.disabled = false;
+            openModal(url, mode, null);
+          });
+      });
+    }
+
+    wireDirectCopy(copyPromptBtn, 'prompt');
+    wireDirectCopy(copyScriptBtn, 'script');
+
+    if (previewBtn) {
+      previewBtn.addEventListener('click', function () {
+        openModal(previewBtn.dataset.promptUrl || '', 'prompt', null);
+      });
+    }
+    modeBtns.forEach(function (b) {
+      b.addEventListener('click', function () {
+        setStatus('', '');
+        applyMode(b.dataset.ciMode || 'prompt');
+      });
+    });
+    if (modalClose && dlg) {
+      modalClose.addEventListener('click', function () { dlg.close(); });
+    }
+    if (dlg) {
+      dlg.addEventListener('click', function (e) {
+        if (e.target === dlg) dlg.close();
+      });
+    }
+    if (modalCopy && modalText) {
+      modalCopy.addEventListener('click', function () {
+        const text = modalText.value || '';
+        if (!text) return;
+        copyText(text)
+          .then(function () {
+            setStatus(currentMode === 'script' ? 'Copied gh CLI script to clipboard.' : 'Copied CI approval agent prompt to clipboard.', 'ok');
+          })
+          .catch(function () {
+            modalText.focus();
+            modalText.select();
+            setStatus('Clipboard access blocked — press Cmd/Ctrl+C to copy.', '');
+          });
+      });
+    }
+  })();
 })();

@@ -1,5 +1,5 @@
 {{template "layout" .}}
-{{define "head"}}<script src="/static/mergeready.js?v=6" defer></script>{{end}}
+{{define "head"}}<script src="/static/mergeready.js?v=7" defer></script>{{end}}
 {{define "content"}}
 {{with .WS}}
 <p class="crumbs"><a href="/">Workspaces</a> / <a href="{{.Path}}">{{.Name}}</a> / Merge ready</p>
@@ -86,6 +86,19 @@
 {{if .FilterQuery}}
 <div class="mr-search-banner">
   Showing <strong>{{len .Cards}}</strong> matching PR{{if ne (len .Cards) 1}}s{{end}} across all tabs for <code>{{.FilterQuery}}</code>.
+</div>
+{{end}}
+
+{{if and (eq .Show "awaiting_ci") (not .FilterQuery) (gt (len .Cards) 0)}}
+<div class="mr-ci-banner" data-ci-approve-bar data-ci-count="{{len .Cards}}">
+  <div class="mr-ci-banner-copy">
+    <strong>{{len .Cards}} Autobot Merge-Ready PR{{if ne (len .Cards) 1}}s{{end}}</strong> {{if .FilterWS}}in <code>{{.FilterWS}}</code> {{end}}awaiting GitHub Actions CI approval (fresh, conflict-free, SHA-pinned).
+  </div>
+  <div class="mr-ci-banner-actions">
+    <button type="button" class="merge-primary mr-copy-btn" data-ci-approve-copy data-prompt-url="{{.ApproveCIPromptURL}}" title="Copy a SHA-pinned agent prompt to approve pending GitHub Actions runs for these Merge-Ready PRs">Copy Agent Prompt to Approve CI ({{len .Cards}})</button>
+    <button type="button" class="btn-subtle mr-preview-btn" data-ci-approve-script data-prompt-url="{{.ApproveCIPromptURL}}" title="Copy a ready-to-run SHA-pinned gh CLI shell script to approve CI directly from your terminal">Copy gh Script</button>
+    <button type="button" class="btn-subtle mr-preview-btn" data-ci-approve-preview data-prompt-url="{{.ApproveCIPromptURL}}" title="Preview or edit the CI approval agent prompt or gh CLI script">Preview</button>
+  </div>
 </div>
 {{end}}
 
@@ -907,6 +920,28 @@
     <div class="mr-modal-foot-right">
       <button type="button" class="secondary" data-approved-modal-close>Close</button>
       <button type="button" class="merge-primary" data-approved-modal-copy>Copy Prompt</button>
+    </div>
+  </footer>
+</dialog>
+
+<dialog id="ci-approve-dialog" class="mr-modal mr-modal-wide" aria-labelledby="ci-approve-title">
+  <header class="mr-modal-head">
+    <h2 id="ci-approve-title">Approve CI for Autobot Merge-Ready PRs</h2>
+    <p data-ci-modal-sub>Every PR below is Autobot-graded Ready To Merge, conflict-free, and pinned to its reviewed head SHA. Paste into your agent or run the gh CLI script under your GitHub account.</p>
+  </header>
+  <div class="mr-modal-body">
+    <div class="mr-mode-tabs" role="tablist" aria-label="CI approval format">
+      <button type="button" class="mr-chip active" data-ci-mode="prompt">Agent Prompt</button>
+      <button type="button" class="mr-chip" data-ci-mode="script">gh CLI Script</button>
+    </div>
+    <p class="mr-modal-status" data-ci-modal-status hidden></p>
+    <textarea class="charter-modal-editor" rows="18" data-ci-modal-text placeholder="Loading Merge-Ready PRs awaiting CI approval…"></textarea>
+  </div>
+  <footer class="mr-modal-foot mr-modal-foot-split">
+    <span class="muted" data-ci-modal-count></span>
+    <div class="mr-modal-foot-right">
+      <button type="button" class="secondary" data-ci-modal-close>Close</button>
+      <button type="button" class="merge-primary" data-ci-modal-copy>Copy</button>
     </div>
   </footer>
 </dialog>

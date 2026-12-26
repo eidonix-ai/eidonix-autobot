@@ -890,6 +890,10 @@ dialog.mr-modal::backdrop { background: rgba(0, 0, 0, 0.58); backdrop-filter: bl
 .mr-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 .mr-approved-bar { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
 .mr-approved-bar[hidden] { display: none; }
+.mr-ci-banner { margin: 0.5rem 0 0.9rem; padding: 0.65rem 0.95rem; border: 1px solid color-mix(in srgb, #d29922 45%, var(--line)); border-radius: 8px; background: color-mix(in srgb, #d29922 8%, var(--panel)); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem 1rem; font-size: 0.9rem; }
+.mr-ci-banner-copy { flex: 1 1 280px; }
+.mr-ci-banner-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }
+.mr-mode-tabs { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.6rem; }
 .mr-copy-btn { padding: 0.42rem 0.85rem; font-size: 0.86rem; font-weight: 600; border-radius: 6px; cursor: pointer; }
 .mr-preview-btn { padding: 0.4rem 0.7rem; font-size: 0.84rem; font-weight: 600; border-radius: 6px; cursor: pointer; }
 article.scorecard.is-merge-approved { border-color: color-mix(in srgb, #2ea043 60%, var(--line)); box-shadow: inset 3px 0 0 #2ea043; }

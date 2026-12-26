@@ -2901,6 +2901,19 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			}
 			return u
 		}(),
+		"ApproveCIPromptURL": func() string {
+			u := basePath + "/approve-ci-prompt"
+			if single == nil && filterWS != "" {
+				u = appendQueryParam(u, "ws", filterWS)
+			}
+			if filterLabel != "" {
+				u = appendQueryParam(u, "label", filterLabel)
+			}
+			if searchQ != "" {
+				u = appendQueryParam(u, "q", searchQ)
+			}
+			return u
+		}(),
 		"ApprovedClearURL":       basePath + "/approved-clear",
 		"CurrentURL":             r.URL.RequestURI(),
 		"Show":                   show,
