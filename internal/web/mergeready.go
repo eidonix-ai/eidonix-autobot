@@ -2299,6 +2299,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		return
 	}
 	rawApprovals, _ := s.st.PendingApprovalsForWorkspaces(allIDs)
+	approvalStates, _ := s.st.PRApprovalGateStates(allIDs)
 
 	// Fetch live GitHub CI + merge-conflict status (2-min TTL cache, concurrent) ONLY for fresh
 	// Autobot-Ready PRs so we never waste maintainer clicks on PRs with conflicts or unrun/failed CI.
@@ -2314,20 +2315,20 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 	}
 	gatesByKey := s.fetchPRGates(r.Context(), wsByID, readyCandidates, 400*time.Millisecond)
 
-	matchesStatus := func(verdict string, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, closeQueued, testingReq bool, mode string) bool {
+	matchesStatus := func(verdict string, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, closeQueued, testingReq, approvalHeld bool, mode string) bool {
 		switch mode {
 		case "ready":
-			return verdict == "ready" && !stale && !ghBlocked && !testingReq
+			return verdict == "ready" && !stale && !ghBlocked && !testingReq && !approvalHeld
 		case "approved":
-			return mergeApproved && !testingReq
+			return mergeApproved && !testingReq && !approvalHeld
 		case "close":
 			return closeQueued && !testingReq
 		case "testing":
 			return testingReq
 		case "awaiting_ci":
-			return verdict == "ready" && !stale && awaitingCI && !hasConflict && !testingReq
+			return verdict == "ready" && !stale && awaitingCI && !hasConflict && !testingReq && !approvalHeld
 		case "blocked":
-			return verdict == "ready" && !stale && ghBlocked && (hasConflict || !awaitingCI) && !testingReq
+			return verdict == "ready" && !stale && ghBlocked && (hasConflict || !awaitingCI) && !testingReq && !approvalHeld
 		case "stale":
 			return verdict == "ready" && stale
 		case "changes":
@@ -2420,9 +2421,11 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			closeQueued = false
 		}
 		_, testingReq := isTestingRequired(it, tOut)
+		apState := approvalStates[store.PRRef{WorkspaceID: it.WorkspaceID, Number: it.Number}]
+		approvalHeld := apState.Pending || apState.DeniedOnHead
 		inDecisions := needsTestDecision || needsOwner
 
-		if ((searchQ != "" && matchesSearch) || (searchQ == "" && ((show == "decisions" && inDecisions) || matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, closeQueued, testingReq, show)))) && hasLabel(it.Labels, filterLabel) {
+		if ((searchQ != "" && matchesSearch) || (searchQ == "" && ((show == "decisions" && inDecisions) || matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, closeQueued, testingReq, approvalHeld, show)))) && hasLabel(it.Labels, filterLabel) {
 			repoCounts[it.WorkspaceName]++
 		}
 		if filterWS != "" && !strings.EqualFold(it.WorkspaceName, filterWS) {
@@ -2433,17 +2436,17 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			if testingReq {
 				testingRequiredCount++
 			}
-			if mergeApproved && !testingReq {
+			if mergeApproved && !testingReq && !approvalHeld {
 				mergeApprovedCount++
 			}
 			if closeQueued && !testingReq {
 				closeQueuedCount++
 			}
-			if verdict == "ready" && !stale && !ghBlocked && !testingReq {
+			if verdict == "ready" && !stale && !ghBlocked && !testingReq && !approvalHeld {
 				freshReadyCount++
-			} else if verdict == "ready" && !stale && awaitingCI && !hasConflict && !testingReq {
+			} else if verdict == "ready" && !stale && awaitingCI && !hasConflict && !testingReq && !approvalHeld {
 				awaitingCICount++
-			} else if verdict == "ready" && !stale && ghBlocked && !testingReq {
+			} else if verdict == "ready" && !stale && ghBlocked && !testingReq && !approvalHeld {
 				blockedCount++
 			} else if verdict == "ready" && stale {
 				staleReadyCount++
@@ -2461,7 +2464,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			if !matchesSearch {
 				continue
 			}
-		} else if !matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, closeQueued, testingReq, show) {
+		} else if !matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, closeQueued, testingReq, approvalHeld, show) {
 			continue
 		}
 		for _, l := range it.Labels {

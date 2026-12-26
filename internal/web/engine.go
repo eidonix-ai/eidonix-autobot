@@ -625,6 +625,26 @@ func (s *Server) drive(rs *runState) {
 				}
 				continue
 			}
+			// Routing/gate blocks (Condition, Human Approval) forward their upstream {input.*}
+			// payload when their outgoing branch fired so downstream blocks (such as Merge Queue)
+			// still receive {input.report}/{input.summary}/{input.model} from the upstream review
+			// while the gate's own named tag ({touches_ci_github}, etc.) stays available separately.
+			if (nodes[l.From].Type == workflow.Condition || nodes[l.From].Type == workflow.Approval) && src.Status == "done" && src.Port == l.Out {
+				up := inputsFrom(l.From)
+				hasSubstantive := false
+				for _, s := range up {
+					if !s.missing && workflow.HasOutput(s.node.Type) {
+						hasSubstantive = true
+						break
+					}
+				}
+				if hasSubstantive {
+					for _, s := range up {
+						add(s)
+					}
+					continue
+				}
+			}
 			add(source{node: nodes[l.From], step: src, missing: src.Status != "done" || src.Port != l.Out})
 		}
 		return out

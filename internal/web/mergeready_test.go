@@ -2954,4 +2954,60 @@ func TestApproveCIPromptAndScript(t *testing.T) {
 	if !strings.Contains(wsRouteScript, `approve_pr "local-inference-lab/flashinfer" 783`) || strings.Contains(wsRouteScript, "989") {
 		t.Fatalf("expected workspace route script to keep only #783; got:\n%s", wsRouteScript)
 	}
+
+	// 8. PR touching .github/workflows/* without maintainer approval on head_sha MUST be held out
+	//    of the auto-approve batch and listed under "Held Out"; a PR with a pending Human Approval
+	//    must also be held out of ?show=awaiting_ci and /merge-ready/approve-ci-prompt completely!
+	shaGH := "8888888888888888888888888888888888888888"
+	shaPend := "9999999999999999999999999999999999999999"
+	seed(ws1, 995, "ci: tweak gpu-tests workflow", "jcartu", shaGH, shaGH, "Ready To Merge", nil, &github.PRGate{
+		State: "open", HeadSHA: shaGH, Mergeable: &mergeOK, MergeableState: "clean", CIState: "awaiting_approval", AwaitingApproval: 1,
+	})
+	_ = e.st.SaveFiles(ws1.ID, 995, []store.ItemFile{{Path: ".github/workflows/gpu-tests.yml", Additions: 5, Deletions: 2}})
+
+	seed(ws1, 996, "ci: pending human approval", "jcartu", shaPend, shaPend, "Ready To Merge", nil, &github.PRGate{
+		State: "open", HeadSHA: shaPend, Mergeable: &mergeOK, MergeableState: "clean", CIState: "awaiting_approval", AwaitingApproval: 1,
+	})
+	_ = e.st.SaveFiles(ws1.ID, 996, []store.ItemFile{{Path: ".github/workflows/release.yml", Additions: 10, Deletions: 0}})
+	pendRunID, err := e.st.StartWorkflowRun(store.WorkflowRun{
+		WorkspaceID: ws1.ID, Kind: workflow.PR, EventNode: "ev1", Item: 996, HeadSHA: shaPend,
+		Graph: `{"nodes":[{"id":"prcigatappr1","type":"approval","name":"Approve CI / Workflow Edit"}]}`, Status: "running",
+	}, []string{"prcigatappr1"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ap996, err := e.st.OpenApproval(pendRunID, "prcigatappr1", "Touches .github/workflows/release.yml", "Approve CI edit?", time.Now().Add(24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// #996 (pending Human Approval) must NOT show in ?show=awaiting_ci and must show in ?show=decisions.
+	_, awaitWithGate := c.get("/merge-ready?show=awaiting_ci")
+	if strings.Contains(awaitWithGate, "#996") {
+		t.Fatalf("PR #996 with pending Human Approval must be held out of ?show=awaiting_ci")
+	}
+	_, decHTML := c.get("/merge-ready?show=decisions")
+	if !strings.Contains(decHTML, "#996") || !strings.Contains(decHTML, "Approve CI / Workflow Edit") {
+		t.Fatalf("PR #996 pending Human Approval must appear in ?show=decisions")
+	}
+
+	// #995 (touches .github/* without approval) must be omitted from approve_pr and listed under Held Out;
+	// #996 (pending Human Approval) must not appear in approve_pr at all.
+	_, gatedScript := c.get("/merge-ready/approve-ci-prompt?format=script")
+	if strings.Contains(gatedScript, `approve_pr "NVIDIA/hyperflare-inference" 995`) || strings.Contains(gatedScript, `approve_pr "NVIDIA/hyperflare-inference" 996`) {
+		t.Fatalf("unapproved .github/* PRs #995/#996 must NOT be in approve_pr calls;\ngot:\n%s", gatedScript)
+	}
+	if !strings.Contains(gatedScript, "# SKIP NVIDIA/hyperflare-inference#995") {
+		t.Fatalf("expected #995 listed as HELD OUT in script;\ngot:\n%s", gatedScript)
+	}
+
+	// Once maintainer approves #996's Human Approval on shaPend, #996 enters Pending CI approval & approve_pr!
+	if _, err := e.st.Decide(ap996.ID, "approved", "luke", "Autobot"); err != nil {
+		t.Fatal(err)
+	}
+	_ = e.st.FinishWorkflowRun(pendRunID, "done")
+	_, scriptAfterApprove := c.get("/merge-ready/approve-ci-prompt?format=script")
+	if !strings.Contains(scriptAfterApprove, `approve_pr "NVIDIA/hyperflare-inference" 996 "`+shaPend+`"`) {
+		t.Fatalf("approved #996 should now be included in approve_pr;\ngot:\n%s", scriptAfterApprove)
+	}
 }

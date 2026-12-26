@@ -603,7 +603,16 @@ Head commit: {pr:head_sha}
 				Trial:       true,
 				NoCaseEntry: true,
 			})},
-			{ID: "prmergeq0001", Type: MergeQueue, Name: "Merge Queue", X: 3640, Y: -280, Settings: mustRaw(MergeQueueSettings{
+			{ID: "prcigatcond1", Type: Condition, Name: "Touches CI / .github", X: 3640, Y: -140, Settings: mustRaw(ConditionSettings{
+				Match: "all",
+				Files: ".github/*",
+			})},
+			{ID: "prcigatappr1", Type: Approval, Name: "Approve CI / Workflow Edit", X: 4000, Y: -40, Settings: mustRaw(ApprovalSettings{
+				Request:  "This PR modifies GitHub Actions / `.github/*` files and needs maintainer sign-off before entering Merge Queue & CI approval.\n\n{touches_ci_github}\n\nChanged files:\n{pr:files}\n\n[[input.report|Full Review Report]] · [[case|Case File]]",
+				Question: "Approve this PR's `.github/*` workflow/CI changes to enter Merge Queue & CI approval?",
+				Hours:    168,
+			})},
+			{ID: "prmergeq0001", Type: MergeQueue, Name: "Merge Queue", X: 4360, Y: -140, Settings: mustRaw(MergeQueueSettings{
 				ReviewReport:  "{input.report}",
 				ValueProp:     "{value_proposition.report}",
 				MergeRisk:     "{merge_risk}",
@@ -675,7 +684,10 @@ Head commit: {pr:head_sha}
 			{From: "prverifyre01", Out: "out", To: "prverifyjnc1", In: "in"},
 			{From: "prfmtpostre1", Out: "out", To: "postrerev001", In: "in"},
 			{From: "prverifyjnc1", Out: "out", To: "opt2clslbl01", In: "in"},
-			{From: "prverifyjnc1", Out: "out", To: "prmergeq0001", In: "in"},
+			{From: "prverifyjnc1", Out: "out", To: "prcigatcond1", In: "in"},
+			{From: "prcigatcond1", Out: "no", To: "prmergeq0001", In: "in"},
+			{From: "prcigatcond1", Out: "yes", To: "prcigatappr1", In: "in"},
+			{From: "prcigatappr1", Out: "approved", To: "prmergeq0001", In: "in"},
 			{From: "opt2clsin001", Out: "out", To: "opt2appin001", In: "in"},
 			{From: "opt2clslbl01", Out: "out", To: "opt2applbl01", In: "in"},
 			{From: "opt2prdrft01", Out: "out", To: "opt2clsdrf01", In: "in"},

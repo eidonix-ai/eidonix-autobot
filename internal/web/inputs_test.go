@@ -69,3 +69,32 @@ func TestInputNamesMissingSteps(t *testing.T) {
 		t.Errorf("two sources that fired: %q", got)
 	}
 }
+
+// A fired Condition forwards its upstream {input.report} through to downstream steps so gating
+// blocks (such as "Touches CI / .github" before Merge Queue) preserve the review payload while
+// keeping their own named output tag available separately.
+func TestConditionForwardsUpstreamInput(t *testing.T) {
+	c := newContEnv(t, nil)
+	condNo := workflow.Node{ID: "cnd", Type: workflow.Condition, Name: "Touches CI", Settings: rawJSON(workflow.ConditionSettings{Match: "all", Files: "*.zzz"})}
+	c.saveLinks([]workflow.Node{events[0],
+		caseEntryNode("rev", "Final review", "### Recommendation: Ready To Merge\n\nClean patch."),
+		{ID: "jnc", Type: workflow.Junction, Name: "Gather"},
+		condNo,
+		caseEntryNode("mq", "Downstream", "IN={input.report}|TAG={touches_ci}"),
+	}, []workflow.Link{
+		link("ev1", "out", "rev"),
+		link("rev", "out", "jnc"),
+		link("jnc", "out", "cnd"),
+		link("cnd", "no", "mq"),
+	})
+	steps := c.run("ev1")
+	if steps["mq"].Status != "done" {
+		t.Fatalf("downstream step status: %+v", steps["mq"])
+	}
+	if !strings.Contains(steps["mq"].Output, "IN=### Recommendation: Ready To Merge\n\nClean patch.") {
+		t.Fatalf("Condition failed to forward upstream {input.report}: %q", steps["mq"].Output)
+	}
+	if !strings.Contains(steps["mq"].Output, "|TAG=✗ a changed file matches *.zzz") {
+		t.Fatalf("Condition lost its own named tag: %q", steps["mq"].Output)
+	}
+}

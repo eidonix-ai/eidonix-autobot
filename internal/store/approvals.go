@@ -219,3 +219,119 @@ func approvalNodeName(graphRaw, nodeID string) string {
 	}
 	return "Approval"
 }
+
+// PRRef identifies an open pull request across workspaces.
+type PRRef struct {
+	WorkspaceID int64
+	Number      int
+}
+
+// PRApprovalGateState summarizes live Human Approval gate status for an open PR at its current head_sha.
+type PRApprovalGateState struct {
+	Pending        bool // at least one unexpired pending approval on a running non-dry run
+	DeniedOnHead   bool // at least one approval node whose latest decision on head_sha is denied or timed_out
+	ApprovedOnHead bool // at least one approved approval on head_sha
+}
+
+// PRApprovalGateStates returns per-PR Human Approval gate states for open non-draft PRs across
+// workspaceIDs (read-only pool).
+func (s *Store) PRApprovalGateStates(workspaceIDs []int64) (map[PRRef]PRApprovalGateState, error) {
+	out := map[PRRef]PRApprovalGateState{}
+	if len(workspaceIDs) == 0 {
+		return out, nil
+	}
+	placeholders := strings.Repeat("?,", len(workspaceIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, 0, len(workspaceIDs))
+	for _, id := range workspaceIDs {
+		args = append(args, id)
+	}
+	ts := now()
+	rows, err := s.ro().Query(`SELECT r.workspace_id, r.item, a.node_id, a.status, a.expires_at, r.status, r.head_sha, i.head_sha
+		FROM approvals a
+		JOIN workflow_runs r ON r.id = a.run_id
+		JOIN items i ON i.workspace_id = r.workspace_id AND i.number = r.item
+		WHERE r.workspace_id IN (`+placeholders+`)
+		  AND r.kind = 'pr' AND r.dry_run = 0
+		  AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0
+		ORDER BY a.id DESC`, args...)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	type nodeKey struct {
+		ws   int64
+		num  int
+		node string
+	}
+	// Because rows are ordered newest-first (a.id DESC), the first decided row we see for a
+	// (ws, pr, node) on head_sha is that gate's authoritative latest decision at this commit.
+	seenHeadNode := map[nodeKey]bool{}
+	for rows.Next() {
+		var wsID, exp int64
+		var num int
+		var nodeID, apStatus, runStatus, runSHA, headSHA string
+		if err := rows.Scan(&wsID, &num, &nodeID, &apStatus, &exp, &runStatus, &runSHA, &headSHA); err != nil {
+			return out, err
+		}
+		ref := PRRef{WorkspaceID: wsID, Number: num}
+		st := out[ref]
+		if apStatus == "pending" && exp > ts && runStatus == "running" {
+			st.Pending = true
+			out[ref] = st
+			continue
+		}
+		if headSHA != "" && runSHA != "" && strings.EqualFold(strings.TrimSpace(headSHA), strings.TrimSpace(runSHA)) {
+			if apStatus == "approved" || apStatus == "denied" || apStatus == "timed_out" {
+				nk := nodeKey{ws: wsID, num: num, node: nodeID}
+				if !seenHeadNode[nk] {
+					seenHeadNode[nk] = true
+					if apStatus == "approved" {
+						st.ApprovedOnHead = true
+					} else {
+						st.DeniedOnHead = true
+					}
+					out[ref] = st
+				}
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+// PRWorkflowFileTouches returns the sorted list of .github/* paths modified by each open non-draft
+// PR across workspaceIDs (read-only pool).
+func (s *Store) PRWorkflowFileTouches(workspaceIDs []int64) (map[PRRef][]string, error) {
+	out := map[PRRef][]string{}
+	if len(workspaceIDs) == 0 {
+		return out, nil
+	}
+	placeholders := strings.Repeat("?,", len(workspaceIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, 0, len(workspaceIDs))
+	for _, id := range workspaceIDs {
+		args = append(args, id)
+	}
+	rows, err := s.ro().Query(`SELECT f.workspace_id, f.number, f.path
+		FROM item_files f
+		JOIN items i ON i.workspace_id = f.workspace_id AND i.number = f.number
+		WHERE f.workspace_id IN (`+placeholders+`)
+		  AND i.kind = 'pr' AND i.state = 'open' AND i.draft = 0
+		  AND f.path LIKE '.github/%'
+		ORDER BY f.workspace_id, f.number, f.path`, args...)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var wsID int64
+		var num int
+		var p string
+		if err := rows.Scan(&wsID, &num, &p); err != nil {
+			return out, err
+		}
+		ref := PRRef{WorkspaceID: wsID, Number: num}
+		out[ref] = append(out[ref], p)
+	}
+	return out, rows.Err()
+}

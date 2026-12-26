@@ -50,6 +50,7 @@ const usage = `Usage:
   autobot switch-model [-db FILE] [-providers IDs] OLD_MODEL NEW_MODEL
                                                    migrate OLD_MODEL -> NEW_MODEL on selected providers and live canvases (archiving snapshots)
   autobot wire-owner-decision [-db FILE]           add & link an Owner Decision trigger block onto live PR canvases missing one
+  autobot wire-ci-approval-gate [-db FILE] [-route-backlog] add .github/* CI approval gate before Merge Queue on live PR canvases (and optionally route reviewed backlog CI PRs)
   autobot revert-overview-section [-db FILE]       remove Overview block from GitHub PR review/summary prompts on live canvases
   autobot sync-testing-workflows [-db FILE]        sync direct Test Engineer Testing canvases and critical-only Test Recommendation gates on live repos
 
@@ -91,6 +92,8 @@ func main() {
 		err = switchModelCmd(os.Args[2:])
 	case "wire-owner-decision":
 		err = wireOwnerDecisionCmd(os.Args[2:])
+	case "wire-ci-approval-gate":
+		err = wireCIApprovalGateCmd(os.Args[2:])
 	case "revert-overview-section":
 		err = revertOverviewSectionCmd(os.Args[2:])
 	case "sync-testing-workflows":
@@ -1345,6 +1348,214 @@ Case File:
 		}
 		fmt.Printf("synced critical-only Test Recommendation on %s/pr: v%d -> v%d\n", ws.Name, prWF.Version, newPRVer)
 	}
+	return nil
+}
+
+// wireCIApprovalGateCmd adds a canvas-first Condition ("Touches CI / .github", files=".github/*")
+// and Human Approval ("Approve CI / Workflow Edit", 168h) gate between Gather Final Review
+// (prverifyjnc1) and Merge Queue (prmergeq0001) on live PR canvases, archiving the prior version
+// in the Workflow Library first. With -route-backlog, also queues cloned runs starting at the new
+// gate for already-reviewed fresh Ready-To-Merge PRs that touch .github/* so they immediately land
+// in Decisions Needed without re-running LLM reviews.
+func wireCIApprovalGateCmd(args []string) error {
+	fs := flag.NewFlagSet("wire-ci-approval-gate", flag.ExitOnError)
+	db := dbFlag(fs)
+	routeBacklog := fs.Bool("route-backlog", false, "also route already-reviewed fresh Ready-To-Merge PRs touching .github/* into Decisions Needed")
+	fs.Parse(args)
+	st, err := store.Open(*db)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	admin, err := firstAdmin(st)
+	if err != nil {
+		return err
+	}
+	wss, err := st.Workspaces(admin)
+	if err != nil {
+		return err
+	}
+	const (
+		condID = "prcigatcond1"
+		apprID = "prcigatappr1"
+		jncID  = "prverifyjnc1"
+		mqID   = "prmergeq0001"
+	)
+	condSettings, _ := json.Marshal(workflow.ConditionSettings{
+		Match: "all",
+		Files: ".github/*",
+	})
+	apprReq := "This PR modifies GitHub Actions / `.github/*` files and needs maintainer sign-off before entering Merge Queue & CI approval.\n\n{touches_ci_github}\n\nChanged files:\n{pr:files}\n\n[[input.report|Full Review Report]] · [[case|Case File]]"
+	apprQ := "Approve this PR's `.github/*` workflow/CI changes to enter Merge Queue & CI approval?"
+	apprSettings, _ := json.Marshal(workflow.ApprovalSettings{
+		Request:  apprReq,
+		Question: apprQ,
+		Hours:    168,
+	})
+
+	wsIDs := make([]int64, 0, len(wss))
+	liveGraph := map[int64]string{}
+	for _, ws := range wss {
+		wsIDs = append(wsIDs, ws.ID)
+		wf, err := st.Workflow(ws.ID, workflow.PR)
+		if err != nil || !wf.Live || wf.Graph == "" {
+			continue
+		}
+		var g workflow.Graph
+		if err := json.Unmarshal([]byte(wf.Graph), &g); err != nil {
+			return fmt.Errorf("%s/pr: unmarshal: %w", ws.Name, err)
+		}
+		hasCond, hasJnc, hasMQ := false, false, false
+		for i := range g.Nodes {
+			switch g.Nodes[i].ID {
+			case condID:
+				hasCond = true
+			case jncID:
+				hasJnc = true
+			case mqID:
+				hasMQ = true
+			}
+		}
+		if hasCond {
+			liveGraph[ws.ID] = wf.Graph
+			fmt.Printf("%s/pr: already wired (%s present at v%d)\n", ws.Name, condID, wf.Version)
+			continue
+		}
+		if !hasJnc || !hasMQ {
+			fmt.Printf("%s/pr: skipped (missing %s or %s)\n", ws.Name, jncID, mqID)
+			continue
+		}
+		// Archive current live graph in Workflow Library before mutating.
+		snap, err := st.SaveWorkflowSnapshot(ws.ID, workflow.PR, fmt.Sprintf("Pre-CI-Gate v%d", wf.Version),
+			"Backup before wiring .github/* CI approval gate before Merge Queue", wf.Graph, wf.Version, admin)
+		if err != nil {
+			return fmt.Errorf("%s/pr: archive snapshot: %w", ws.Name, err)
+		}
+		for i := range g.Nodes {
+			if g.Nodes[i].ID == mqID {
+				g.Nodes[i].X = 4360
+				g.Nodes[i].Y = -140
+			}
+		}
+		g.Nodes = append(g.Nodes,
+			workflow.Node{ID: condID, Type: workflow.Condition, Name: "Touches CI / .github", X: 3640, Y: -140, Settings: condSettings},
+			workflow.Node{ID: apprID, Type: workflow.Approval, Name: "Approve CI / Workflow Edit", X: 4000, Y: -40, Settings: apprSettings},
+		)
+		var keptLinks []workflow.Link
+		for _, lk := range g.Links {
+			if lk.From == jncID && lk.To == mqID {
+				continue
+			}
+			keptLinks = append(keptLinks, lk)
+		}
+		keptLinks = append(keptLinks,
+			workflow.Link{From: jncID, Out: "out", To: condID, In: "in"},
+			workflow.Link{From: condID, Out: "no", To: mqID, In: "in"},
+			workflow.Link{From: condID, Out: "yes", To: apprID, In: "in"},
+			workflow.Link{From: apprID, Out: "approved", To: mqID, In: "in"},
+		)
+		g.Links = keptLinks
+		if err := g.Check(workflow.PR); err != nil {
+			return fmt.Errorf("%s/pr: graph check failed: %w", ws.Name, err)
+		}
+		if err := g.CheckNodeTemplates(workflow.PR, apprID, apprReq, apprQ); err != nil {
+			return fmt.Errorf("%s/pr: approval template check failed: %w", ws.Name, err)
+		}
+		out, err := json.Marshal(g)
+		if err != nil {
+			return err
+		}
+		newVer, err := st.SaveWorkflow(ws.ID, workflow.PR, wf.Version, string(out), admin)
+		if err != nil {
+			return fmt.Errorf("%s/pr: save failed: %w", ws.Name, err)
+		}
+		liveGraph[ws.ID] = string(out)
+		fmt.Printf("wired CI approval gate on %s/pr: archived snapshot #%d, v%d -> v%d\n", ws.Name, snap.ID, wf.Version, newVer)
+	}
+
+	if !*routeBacklog {
+		return nil
+	}
+	items, err := st.MergeReadyPRs(wsIDs)
+	if err != nil {
+		return err
+	}
+	ghFiles, err := st.PRWorkflowFileTouches(wsIDs)
+	if err != nil {
+		return err
+	}
+	apStates, err := st.PRApprovalGateStates(wsIDs)
+	if err != nil {
+		return err
+	}
+	routed := 0
+	for _, it := range items {
+		graphJSON := liveGraph[it.WorkspaceID]
+		if graphJSON == "" || it.HeadSHA == "" || it.LatestRunID == 0 {
+			continue
+		}
+		ref := store.PRRef{WorkspaceID: it.WorkspaceID, Number: it.Number}
+		if len(ghFiles[ref]) == 0 {
+			continue
+		}
+		ap := apStates[ref]
+		if ap.Pending || ap.ApprovedOnHead {
+			continue
+		}
+		// Only route fresh Ready-To-Merge backlog PRs (Changes Requested / stale PRs will hit the gate on re-review).
+		if it.ReviewedSHA != "" && !strings.HasPrefix(strings.ToLower(it.HeadSHA), strings.ToLower(it.ReviewedSHA[:min(7, len(it.ReviewedSHA))])) {
+			continue
+		}
+		low := strings.ToLower(it.ReviewSummary + "\n" + it.ReviewReport)
+		if !strings.Contains(low, "ready to merge") || strings.Contains(low, "not ready to merge") || strings.Contains(low, "changes requested") {
+			continue
+		}
+		srcRun, err := st.WorkflowRun(it.LatestRunID)
+		if err != nil || srcRun == nil {
+			continue
+		}
+		srcSteps, err := st.WorkflowSteps(srcRun.ID)
+		if err != nil {
+			continue
+		}
+		if srcSteps[jncID].Status != "done" {
+			continue
+		}
+		var g workflow.Graph
+		if err := json.Unmarshal([]byte(graphJSON), &g); err != nil {
+			continue
+		}
+		cloned := map[string]store.WorkflowStep{}
+		for _, n := range g.Nodes {
+			switch n.ID {
+			case condID, apprID, mqID:
+				cloned[n.ID] = store.WorkflowStep{NodeID: n.ID, Status: "pending"}
+			default:
+				if prev, ok := srcSteps[n.ID]; ok {
+					cloned[n.ID] = prev
+				} else {
+					cloned[n.ID] = store.WorkflowStep{NodeID: n.ID, Status: "skipped"}
+				}
+			}
+		}
+		runID, err := st.StartClonedWorkflowRun(store.WorkflowRun{
+			WorkspaceID: it.WorkspaceID,
+			Kind:        workflow.PR,
+			EventNode:   srcRun.EventNode,
+			Item:        it.Number,
+			HeadSHA:     it.HeadSHA,
+			Graph:       graphJSON,
+			Status:      "queued",
+			Note:        "Routed through .github/* CI approval gate (cloned from run #" + strconv.FormatInt(srcRun.ID, 10) + ")",
+		}, cloned)
+		if err != nil {
+			return fmt.Errorf("route backlog %s#%d: %w", it.WorkspaceName, it.Number, err)
+		}
+		routed++
+		fmt.Printf("routed backlog CI PR %s#%d (head=%s, files=%s) -> queued run #%d (cloned from #%d)\n",
+			it.WorkspaceName, it.Number, it.HeadSHA[:min(7, len(it.HeadSHA))], strings.Join(ghFiles[ref], ","), runID, srcRun.ID)
+	}
+	fmt.Printf("backlog routing complete: %d PR(s) queued for CI approval gate\n", routed)
 	return nil
 }
 

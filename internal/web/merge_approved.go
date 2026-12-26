@@ -515,6 +515,7 @@ func (s *Server) approveCIPromptWorkspace(w http.ResponseWriter, r *http.Request
 type awaitingCIEntry struct {
 	it               store.MergeReadyItem
 	awaitingWorkflow int
+	ghFiles          []string
 }
 
 func (s *Server) serveApproveCIPrompt(w http.ResponseWriter, r *http.Request, wss []store.Workspace) {
@@ -537,6 +538,8 @@ func (s *Server) serveApproveCIPrompt(w http.ResponseWriter, r *http.Request, ws
 		s.fail(w, err)
 		return
 	}
+	approvalStates, _ := s.st.PRApprovalGateStates(ids)
+	ghFileTouches, _ := s.st.PRWorkflowFileTouches(ids)
 
 	var readyCandidates []store.MergeReadyItem
 	for _, it := range rawItems {
@@ -563,8 +566,14 @@ func (s *Server) serveApproveCIPrompt(w http.ResponseWriter, r *http.Request, ws
 	}
 
 	var entries []awaitingCIEntry
+	var skippedCI []awaitingCIEntry
 	for _, it := range readyCandidates {
 		if _, testingReq := isTestingRequired(it, testOutcomeForItem(it)); testingReq {
+			continue
+		}
+		ref := store.PRRef{WorkspaceID: it.WorkspaceID, Number: it.Number}
+		apState := approvalStates[ref]
+		if apState.Pending || apState.DeniedOnHead {
 			continue
 		}
 		gateKey := fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)
@@ -583,27 +592,40 @@ func (s *Server) serveApproveCIPrompt(w http.ResponseWriter, r *http.Request, ws
 		if searchQ != "" && !matchesPRSearch(it.WorkspaceName, it.Number, it.Title, it.Author, it.AuthorDiscord, searchQ) {
 			continue
 		}
-		entries = append(entries, awaitingCIEntry{
+		entry := awaitingCIEntry{
 			it:               it,
 			awaitingWorkflow: gate.AwaitingApproval,
-		})
+			ghFiles:          ghFileTouches[ref],
+		}
+		// Defense-in-depth: never include PRs touching .github/* in the bulk CI auto-approve
+		// batch unless a maintainer explicitly approved them on this exact head_sha.
+		if len(entry.ghFiles) > 0 && !apState.ApprovedOnHead {
+			skippedCI = append(skippedCI, entry)
+			continue
+		}
+		entries = append(entries, entry)
 	}
 
-	slices.SortStableFunc(entries, func(a, b awaitingCIEntry) int {
-		if c := strings.Compare(strings.ToLower(a.it.WorkspaceName), strings.ToLower(b.it.WorkspaceName)); c != 0 {
-			return c
-		}
-		return a.it.Number - b.it.Number
-	})
+	sortEntries := func(list []awaitingCIEntry) {
+		slices.SortStableFunc(list, func(a, b awaitingCIEntry) int {
+			if c := strings.Compare(strings.ToLower(a.it.WorkspaceName), strings.ToLower(b.it.WorkspaceName)); c != 0 {
+				return c
+			}
+			return a.it.Number - b.it.Number
+		})
+	}
+	sortEntries(entries)
+	sortEntries(skippedCI)
 
-	prompt := buildApproveCIAgentPrompt(entries)
-	script := buildApproveCIScript(entries)
+	prompt := buildApproveCIAgentPrompt(entries, skippedCI)
+	script := buildApproveCIScript(entries, skippedCI)
 	if wantsJSON(r) {
 		writeDecisionJSON(w, http.StatusOK, map[string]any{
-			"ok":     true,
-			"count":  len(entries),
-			"prompt": prompt,
-			"script": script,
+			"ok":            true,
+			"count":         len(entries),
+			"skipped_count": len(skippedCI),
+			"prompt":        prompt,
+			"script":        script,
 		})
 		return
 	}
@@ -616,33 +638,45 @@ func (s *Server) serveApproveCIPrompt(w http.ResponseWriter, r *http.Request, ws
 	_, _ = w.Write([]byte(prompt))
 }
 
-func buildApproveCIAgentPrompt(entries []awaitingCIEntry) string {
-	if len(entries) == 0 {
+func buildApproveCIAgentPrompt(entries, skippedCI []awaitingCIEntry) string {
+	if len(entries) == 0 && len(skippedCI) == 0 {
 		return "No Autobot Merge-Ready pull requests are currently waiting for GitHub Actions CI approval."
 	}
 	var b strings.Builder
-	b.WriteString("The following pull requests have all been reviewed by Autobot as **Ready To Merge** at the exact pinned `head_sha` listed below (conflict-free, zero unreviewed commits) and are only waiting for GitHub Actions CI approval (`action_required`).\n\n")
-	b.WriteString("For each PR below:\n")
-	b.WriteString("1. Verify the PR is still open and its live GitHub head SHA still matches the listed `head_sha` (skip any PR whose head has changed).\n")
-	b.WriteString("2. List workflow runs for that exact `head_sha` (`gh api \"repos/{owner}/{repo}/actions/runs?head_sha={sha}&per_page=30\"`) and approve every run whose `status` or `conclusion` is `action_required` via `gh api -X POST repos/{owner}/{repo}/actions/runs/{run_id}/approve`.\n")
-	b.WriteString("3. Report a concise summary of approved PRs/runs, any skipped stale PRs, and any errors.\n")
+	if len(entries) > 0 {
+		b.WriteString("The following pull requests have all been reviewed by Autobot as **Ready To Merge** at the exact pinned `head_sha` listed below (conflict-free, zero unreviewed commits) and are only waiting for GitHub Actions CI approval (`action_required`).\n\n")
+		b.WriteString("For each PR below:\n")
+		b.WriteString("1. Verify the PR is still open and its live GitHub head SHA still matches the listed `head_sha` (skip any PR whose head has changed).\n")
+		b.WriteString("2. List workflow runs for that exact `head_sha` (`gh api \"repos/{owner}/{repo}/actions/runs?head_sha={sha}&per_page=30\"`) and approve every run whose `status` or `conclusion` is `action_required` via `gh api -X POST repos/{owner}/{repo}/actions/runs/{run_id}/approve`.\n")
+		b.WriteString("3. Report a concise summary of approved PRs/runs, any skipped stale PRs, and any errors.\n")
 
-	curRepo := ""
-	for _, e := range entries {
-		if e.it.WorkspaceName != curRepo {
-			curRepo = e.it.WorkspaceName
-			fmt.Fprintf(&b, "\n## %s\n", curRepo)
+		curRepo := ""
+		for _, e := range entries {
+			if e.it.WorkspaceName != curRepo {
+				curRepo = e.it.WorkspaceName
+				fmt.Fprintf(&b, "\n## %s\n", curRepo)
+			}
+			prURL := fmt.Sprintf("https://github.com/%s/pull/%d", e.it.WorkspaceName, e.it.Number)
+			title := strings.ReplaceAll(strings.TrimSpace(e.it.Title), "\n", " ")
+			fmt.Fprintf(&b, "- `#%d` — %s (%s) · `head_sha: %s`", e.it.Number, title, prURL, e.it.HeadSHA)
+			if e.it.Author != "" {
+				fmt.Fprintf(&b, " · `@%s`", e.it.Author)
+			}
+			if e.awaitingWorkflow > 1 {
+				fmt.Fprintf(&b, " · %d workflows awaiting approval", e.awaitingWorkflow)
+			}
+			b.WriteByte('\n')
 		}
-		prURL := fmt.Sprintf("https://github.com/%s/pull/%d", e.it.WorkspaceName, e.it.Number)
-		title := strings.ReplaceAll(strings.TrimSpace(e.it.Title), "\n", " ")
-		fmt.Fprintf(&b, "- `#%d` — %s (%s) · `head_sha: %s`", e.it.Number, title, prURL, e.it.HeadSHA)
-		if e.it.Author != "" {
-			fmt.Fprintf(&b, " · `@%s`", e.it.Author)
+	} else {
+		b.WriteString("No eligible Autobot Merge-Ready pull requests are ready for bulk CI approval.\n")
+	}
+	if len(skippedCI) > 0 {
+		b.WriteString("\n## Held Out (DO NOT auto-approve — modifies `.github/*` without maintainer approval on this commit)\n")
+		for _, e := range skippedCI {
+			prURL := fmt.Sprintf("https://github.com/%s/pull/%d", e.it.WorkspaceName, e.it.Number)
+			fmt.Fprintf(&b, "- `%s#%d` (%s) · touches `%s` — review manually or approve in Decisions Needed first.\n",
+				e.it.WorkspaceName, e.it.Number, prURL, strings.Join(e.ghFiles, ", "))
 		}
-		if e.awaitingWorkflow > 1 {
-			fmt.Fprintf(&b, " · %d workflows awaiting approval", e.awaitingWorkflow)
-		}
-		b.WriteByte('\n')
 	}
 	return b.String()
 }
@@ -676,46 +710,54 @@ func isHexSHA(s string) bool {
 	return true
 }
 
-func buildApproveCIScript(entries []awaitingCIEntry) string {
-	if len(entries) == 0 {
+func buildApproveCIScript(entries, skippedCI []awaitingCIEntry) string {
+	if len(entries) == 0 && len(skippedCI) == 0 {
 		return "# No Autobot Merge-Ready pull requests are currently waiting for GitHub Actions CI approval.\n"
 	}
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
 	b.WriteString("set -euo pipefail\n")
 	b.WriteString("# Approve pending GitHub Actions runs for Autobot Merge-Ready PRs (SHA-pinned).\n")
-	b.WriteString("approved=0; skipped=0; failed=0\n")
-	b.WriteString("approve_pr() {\n")
-	b.WriteString("  local repo=\"$1\" pr=\"$2\" want_sha=\"$3\"\n")
-	b.WriteString("  local live_sha\n")
-	b.WriteString("  live_sha=$(gh api \"repos/$repo/pulls/$pr\" --jq 'select(.state==\"open\") | .head.sha' 2>/dev/null || true)\n")
-	b.WriteString("  if [[ -z \"$live_sha\" || \"$live_sha\" != \"$want_sha\" ]]; then\n")
-	b.WriteString("    echo \"SKIP $repo#$pr (closed or head changed: ${live_sha:-closed} != $want_sha)\"\n")
-	b.WriteString("    skipped=$((skipped + 1))\n")
-	b.WriteString("    return 0\n")
-	b.WriteString("  fi\n")
-	b.WriteString("  local runs\n")
-	b.WriteString("  runs=$(gh api \"repos/$repo/actions/runs?head_sha=$want_sha&per_page=30\" --jq '.workflow_runs[] | select(.status==\"action_required\" or .conclusion==\"action_required\") | .id' 2>/dev/null || true)\n")
-	b.WriteString("  if [[ -z \"$runs\" ]]; then\n")
-	b.WriteString("    echo \"NONE $repo#$pr (no action_required runs at ${want_sha:0:7})\"\n")
-	b.WriteString("    return 0\n")
-	b.WriteString("  fi\n")
-	b.WriteString("  for rid in $runs; do\n")
-	b.WriteString("    if gh api -X POST \"repos/$repo/actions/runs/$rid/approve\" >/dev/null 2>&1; then\n")
-	b.WriteString("      echo \"OK   $repo#$pr run=$rid\"\n")
-	b.WriteString("      approved=$((approved + 1))\n")
-	b.WriteString("    else\n")
-	b.WriteString("      echo \"ERR  $repo#$pr run=$rid\" >&2\n")
-	b.WriteString("      failed=$((failed + 1))\n")
-	b.WriteString("    fi\n")
-	b.WriteString("  done\n")
-	b.WriteString("}\n\n")
-	for _, e := range entries {
-		if !isSafeGHRepo(e.it.WorkspaceName) || !isHexSHA(e.it.HeadSHA) || e.it.Number <= 0 {
-			continue
+	if len(entries) > 0 {
+		b.WriteString("approved=0; skipped=0; failed=0\n")
+		b.WriteString("approve_pr() {\n")
+		b.WriteString("  local repo=\"$1\" pr=\"$2\" want_sha=\"$3\"\n")
+		b.WriteString("  local live_sha\n")
+		b.WriteString("  live_sha=$(gh api \"repos/$repo/pulls/$pr\" --jq 'select(.state==\"open\") | .head.sha' 2>/dev/null || true)\n")
+		b.WriteString("  if [[ -z \"$live_sha\" || \"$live_sha\" != \"$want_sha\" ]]; then\n")
+		b.WriteString("    echo \"SKIP $repo#$pr (closed or head changed: ${live_sha:-closed} != $want_sha)\"\n")
+		b.WriteString("    skipped=$((skipped + 1))\n")
+		b.WriteString("    return 0\n")
+		b.WriteString("  fi\n")
+		b.WriteString("  local runs\n")
+		b.WriteString("  runs=$(gh api \"repos/$repo/actions/runs?head_sha=$want_sha&per_page=30\" --jq '.workflow_runs[] | select(.status==\"action_required\" or .conclusion==\"action_required\") | .id' 2>/dev/null || true)\n")
+		b.WriteString("  if [[ -z \"$runs\" ]]; then\n")
+		b.WriteString("    echo \"NONE $repo#$pr (no action_required runs at ${want_sha:0:7})\"\n")
+		b.WriteString("    return 0\n")
+		b.WriteString("  fi\n")
+		b.WriteString("  for rid in $runs; do\n")
+		b.WriteString("    if gh api -X POST \"repos/$repo/actions/runs/$rid/approve\" >/dev/null 2>&1; then\n")
+		b.WriteString("      echo \"OK   $repo#$pr run=$rid\"\n")
+		b.WriteString("      approved=$((approved + 1))\n")
+		b.WriteString("    else\n")
+		b.WriteString("      echo \"ERR  $repo#$pr run=$rid\" >&2\n")
+		b.WriteString("      failed=$((failed + 1))\n")
+		b.WriteString("    fi\n")
+		b.WriteString("  done\n")
+		b.WriteString("}\n\n")
+		for _, e := range entries {
+			if !isSafeGHRepo(e.it.WorkspaceName) || !isHexSHA(e.it.HeadSHA) || e.it.Number <= 0 {
+				continue
+			}
+			fmt.Fprintf(&b, "approve_pr %q %d %q\n", e.it.WorkspaceName, e.it.Number, e.it.HeadSHA)
 		}
-		fmt.Fprintf(&b, "approve_pr %q %d %q\n", e.it.WorkspaceName, e.it.Number, e.it.HeadSHA)
+		b.WriteString("\necho \"Done: approved=$approved skipped=$skipped failed=$failed\"\n")
 	}
-	b.WriteString("\necho \"Done: approved=$approved skipped=$skipped failed=$failed\"\n")
+	if len(skippedCI) > 0 {
+		b.WriteString("\n# HELD OUT (touches .github/* without maintainer approval on this commit — inspect manually or approve in Decisions Needed):\n")
+		for _, e := range skippedCI {
+			fmt.Fprintf(&b, "# SKIP %s#%d (%s) touches %s\n", e.it.WorkspaceName, e.it.Number, e.it.HeadSHA, strings.Join(e.ghFiles, ", "))
+		}
+	}
 	return b.String()
 }
