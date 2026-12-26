@@ -1525,10 +1525,27 @@ func wireCIApprovalGateCmd(args []string) error {
 		if err := json.Unmarshal([]byte(graphJSON), &g); err != nil {
 			continue
 		}
+		nowTS := time.Now()
+		matchedFiles := ghFiles[ref]
 		cloned := map[string]store.WorkflowStep{}
 		for _, n := range g.Nodes {
 			switch n.ID {
-			case condID, apprID, mqID:
+			case condID:
+				cloned[n.ID] = store.WorkflowStep{
+					NodeID:     n.ID,
+					Status:     "done",
+					Port:       "yes",
+					Output:     "✓ a changed file matches .github/* (" + matchedFiles[0] + ")",
+					StartedAt:  nowTS,
+					FinishedAt: nowTS,
+				}
+			case apprID:
+				cloned[n.ID] = store.WorkflowStep{
+					NodeID:    n.ID,
+					Status:    "waiting",
+					StartedAt: nowTS,
+				}
+			case mqID:
 				cloned[n.ID] = store.WorkflowStep{NodeID: n.ID, Status: "pending"}
 			default:
 				if prev, ok := srcSteps[n.ID]; ok {
@@ -1545,17 +1562,23 @@ func wireCIApprovalGateCmd(args []string) error {
 			Item:        it.Number,
 			HeadSHA:     it.HeadSHA,
 			Graph:       graphJSON,
-			Status:      "queued",
+			Status:      "running",
 			Note:        "Routed through .github/* CI approval gate (cloned from run #" + strconv.FormatInt(srcRun.ID, 10) + ")",
 		}, cloned)
 		if err != nil {
 			return fmt.Errorf("route backlog %s#%d: %w", it.WorkspaceName, it.Number, err)
 		}
+		reqBody := fmt.Sprintf("This PR modifies GitHub Actions / `.github/*` files and needs maintainer sign-off before entering Merge Queue & CI approval.\n\n✓ a changed file matches `.github/*` (`%s`)\n\nTouched `.github/*` files:\n- `%s`\n\nReviewed at `%s` (cloned from run #%d).",
+			matchedFiles[0], strings.Join(matchedFiles, "`\n- `"), it.HeadSHA[:min(7, len(it.HeadSHA))], srcRun.ID)
+		openedAp, err := st.OpenApproval(runID, apprID, reqBody, apprQ, nowTS.Add(168*time.Hour))
+		if err != nil {
+			return fmt.Errorf("open approval %s#%d: %w", it.WorkspaceName, it.Number, err)
+		}
 		routed++
-		fmt.Printf("routed backlog CI PR %s#%d (head=%s, files=%s) -> queued run #%d (cloned from #%d)\n",
-			it.WorkspaceName, it.Number, it.HeadSHA[:min(7, len(it.HeadSHA))], strings.Join(ghFiles[ref], ","), runID, srcRun.ID)
+		fmt.Printf("routed backlog CI PR %s#%d (head=%s, files=%s) -> waiting run #%d / approval #%d (cloned from #%d)\n",
+			it.WorkspaceName, it.Number, it.HeadSHA[:min(7, len(it.HeadSHA))], strings.Join(matchedFiles, ","), runID, openedAp.ID, srcRun.ID)
 	}
-	fmt.Printf("backlog routing complete: %d PR(s) queued for CI approval gate\n", routed)
+	fmt.Printf("backlog routing complete: %d PR(s) awaiting CI approval in Decisions Needed\n", routed)
 	return nil
 }
 
