@@ -122,9 +122,13 @@ func (s *Store) StartClonedWorkflowRun(r WorkflowRun, steps map[string]WorkflowS
 		return 0, err
 	}
 	defer tx.Rollback()
+	var startedBy sql.NullInt64
+	if r.StartedByID != 0 {
+		startedBy = sql.NullInt64{Int64: r.StartedByID, Valid: true}
+	}
 	res, err := tx.Exec(`INSERT INTO workflow_runs (workspace_id, kind, event_node, item, head_sha, trigger_data, dry_run, graph, status, note, started_by, started_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-		r.WorkspaceID, r.Kind, r.EventNode, r.Item, r.HeadSHA, r.TriggerData, r.DryRun, r.Graph, r.Status, r.Note, now())
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.WorkspaceID, r.Kind, r.EventNode, r.Item, r.HeadSHA, r.TriggerData, r.DryRun, r.Graph, r.Status, r.Note, startedBy, now())
 	if err != nil {
 		return 0, err
 	}

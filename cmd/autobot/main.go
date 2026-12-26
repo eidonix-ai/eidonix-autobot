@@ -1595,6 +1595,7 @@ func wireCIApprovalGateCmd(args []string) error {
 func syncTentativeMergeReadyCmd(args []string) error {
 	fs := flag.NewFlagSet("sync-tentative-merge-ready", flag.ExitOnError)
 	db := dbFlag(fs)
+	regrade := fs.String("regrade", "", "comma-separated owner/repo#number PRs to re-run from Gates & contracts under the updated rubric")
 	fs.Parse(args)
 	st, err := store.Open(*db)
 	if err != nil {
@@ -1713,6 +1714,86 @@ func syncTentativeMergeReadyCmd(args []string) error {
 		fmt.Printf("synced Tentative Merge Ready rubric on %s/pr (%d nodes): archived snapshot #%d, v%d -> v%d\n",
 			ws.Name, changed, snap.ID, wf.Version, newVer)
 	}
+
+	if strings.TrimSpace(*regrade) == "" {
+		return nil
+	}
+	wsByName := map[string]store.Workspace{}
+	for _, ws := range wss {
+		wsByName[strings.ToLower(ws.Name)] = ws
+	}
+	queued := 0
+	for _, raw := range strings.Split(*regrade, ",") {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		repo, numStr, ok := strings.Cut(raw, "#")
+		if !ok {
+			return fmt.Errorf("invalid -regrade target %q (want owner/repo#number)", raw)
+		}
+		num, err := strconv.Atoi(strings.TrimSpace(numStr))
+		if err != nil || num <= 0 {
+			return fmt.Errorf("invalid PR number in %q", raw)
+		}
+		ws, ok := wsByName[strings.ToLower(strings.TrimSpace(repo))]
+		if !ok {
+			return fmt.Errorf("unknown workspace %q", repo)
+		}
+		wf, err := st.Workflow(ws.ID, workflow.PR)
+		if err != nil || !wf.Live || wf.Graph == "" {
+			return fmt.Errorf("%s/pr: no live workflow", ws.Name)
+		}
+		it, err := st.MergeReadyPR(ws.ID, num)
+		if err != nil || it == nil || it.LatestRunID == 0 {
+			fmt.Printf("skip %s#%d: no completed review run found\n", ws.Name, num)
+			continue
+		}
+		srcRun, err := st.WorkflowRun(it.LatestRunID)
+		if err != nil || srcRun == nil {
+			continue
+		}
+		srcSteps, err := st.WorkflowSteps(srcRun.ID)
+		if err != nil {
+			continue
+		}
+		var g workflow.Graph
+		if err := json.Unmarshal([]byte(wf.Graph), &g); err != nil {
+			return err
+		}
+		resetSet := g.ReachableFrom("opt2gate0001")
+		if len(resetSet) == 0 {
+			return fmt.Errorf("%s/pr: opt2gate0001 not found in live graph", ws.Name)
+		}
+		cloned := map[string]store.WorkflowStep{}
+		for _, n := range g.Nodes {
+			if resetSet[n.ID] {
+				cloned[n.ID] = store.WorkflowStep{NodeID: n.ID, Status: "pending"}
+			} else if prev, ok := srcSteps[n.ID]; ok {
+				cloned[n.ID] = prev
+			} else {
+				cloned[n.ID] = store.WorkflowStep{NodeID: n.ID, Status: "skipped"}
+			}
+		}
+		runID, err := st.StartClonedWorkflowRun(store.WorkflowRun{
+			WorkspaceID: ws.ID,
+			Kind:        workflow.PR,
+			EventNode:   srcRun.EventNode,
+			Item:        num,
+			HeadSHA:     it.HeadSHA,
+			Graph:       wf.Graph,
+			Status:      "queued",
+			StartedByID: admin.ID,
+			Note:        "Re-evaluating under Tentative Merge Ready available-hardware rubric (cloned from run #" + strconv.FormatInt(srcRun.ID, 10) + ")",
+		}, cloned)
+		if err != nil {
+			return fmt.Errorf("regrade %s#%d: %w", ws.Name, num, err)
+		}
+		queued++
+		fmt.Printf("queued re-evaluation %s#%d (head=%s) -> run #%d (cloned from #%d)\n",
+			ws.Name, num, it.HeadSHA[:min(7, len(it.HeadSHA))], runID, srcRun.ID)
+	}
+	fmt.Printf("regrade complete: queued %d PR(s)\n", queued)
 	return nil
 }
 
