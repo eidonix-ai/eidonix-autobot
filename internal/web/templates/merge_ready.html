@@ -26,6 +26,9 @@
   <a class="mr-tab{{if and (eq .Show "ready") (not .FilterQuery)}} active{{end}}" href="{{.ReadyTabURL}}">
     <span class="dot on"></span>Ready to merge <span class="count">({{.FreshReadyCount}})</span>
   </a>
+  <a class="mr-tab{{if and (eq .Show "tentative") (not .FilterQuery)}} active{{end}}" href="{{.TentativeTabURL}}" title="Code clean and validated on contributor's available hardware; secondary/other-hardware verification requested / not done">
+    <span class="dot busy"></span>Tentative merge ready <span class="count">({{.TentativeReadyCount}})</span>
+  </a>
   <a class="mr-tab{{if and (eq .Show "approved") (not .FilterQuery)}} active{{end}}" href="{{.ApprovedTabURL}}" title="PRs checked off as Merge Approved for batch merging by your agent">
     <span class="dot on"></span>Merge approved <span class="count" data-approved-count="tab">({{.MergeApprovedCount}})</span>
   </a>
@@ -550,9 +553,9 @@
             </div>
             {{if and .TentativeReady (or .TestGapIdeal .TestGapDeviation .TestGapRisk)}}
             <div class="sc-test-gap">
-              {{with .TestGapIdeal}}<p class="sc-test-gap-line"><strong>Ideal condition:</strong> {{.}}</p>{{end}}
-              {{with .TestGapDeviation}}<p class="sc-test-gap-line"><strong>Current deviation:</strong> {{.}}</p>{{end}}
-              {{with .TestGapRisk}}<p class="sc-test-gap-line"><strong>Merge risk assessment:</strong> {{.}}</p>{{end}}
+              {{with .TestGapIdeal}}<p class="sc-test-gap-line"><strong>Ideal:</strong> {{.}}</p>{{end}}
+              {{with .TestGapDeviation}}<p class="sc-test-gap-line"><strong>Gap:</strong> {{.}}</p>{{end}}
+              {{with .TestGapRisk}}<p class="sc-test-gap-line"><strong>Risk:</strong> {{.}}</p>{{end}}
             </div>
             {{end}}
             {{if .ModelChips}}

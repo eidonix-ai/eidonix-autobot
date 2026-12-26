@@ -1467,8 +1467,42 @@ func parseReviewVerdict(texts ...string) (verdict, label string) {
 	return "other", "Reviewed"
 }
 
+var (
+	gapPerCitationRE = regexp.MustCompile(`(?i)\s*\bper\s+` + "`?" + `[a-z0-9_./:-]+(?:\.[a-z]+(?::[0-9,\s–-]+)?)` + "`?" + `(?:\s+and\s+` + "`?" + `[a-z0-9_./:-]+(?::[0-9,\s–-]+)?` + "`?" + `)*`)
+	gapParenFileRE   = regexp.MustCompile(`\([^)]*(?:\.py|\.rs|\.cu|\.md|\.txt|docs/|tests/|FLARE_RUN_)[^)]*\)`)
+	gapAtSHARE       = regexp.MustCompile(`(?i)\s*\bat\s+[0-9a-f]{7,40}\b`)
+	gapSpaceRE       = regexp.MustCompile(`\s+`)
+)
+
+// compactGapLine turns a verbose model-written Hardware Verification Gap line into a crisp,
+// 2-second scannable plain-English bullet (no raw backticks, no doc line citations, no long
+// parenthetical filename dumps, hard-capped to ~120 chars).
+func compactGapLine(s string) string {
+	s = strings.ReplaceAll(s, "`", "")
+	s = gapPerCitationRE.ReplaceAllString(s, "")
+	s = gapParenFileRE.ReplaceAllString(s, "")
+	s = gapAtSHARE.ReplaceAllString(s, "")
+	s = gapSpaceRE.ReplaceAllString(strings.TrimSpace(s), " ")
+	s = strings.TrimRight(s, " ;,.")
+	const maxLen = 120
+	if len(s) <= maxLen {
+		return s
+	}
+	// Prefer breaking at a clean clause boundary (semicolon, em-dash, or comma) before maxLen.
+	cut := s[:maxLen]
+	for _, sep := range []string{"; ", " — ", ", "} {
+		if idx := strings.LastIndex(cut, sep); idx >= 45 {
+			return strings.TrimRight(cut[:idx], " ;,.") + "…"
+		}
+	}
+	if idx := strings.LastIndex(cut, " "); idx >= 45 {
+		return strings.TrimRight(cut[:idx], " ;,.") + "…"
+	}
+	return cut + "…"
+}
+
 // parseHardwareVerificationGap extracts the concise 3-part hardware verification gap summary
-// (Ideal condition, Current deviation, Merge risk assessment) emitted with Tentative Merge Ready.
+// (Ideal, Gap/Deviation, Risk) emitted with Tentative Merge Ready, compacted for 2-second scanning.
 func parseHardwareVerificationGap(texts ...string) (ideal, deviation, risk string) {
 	extract := func(block string) {
 		for _, raw := range strings.Split(block, "\n") {
@@ -1484,16 +1518,16 @@ func parseHardwareVerificationGap(texts ...string) (ideal, deviation, risk strin
 			k := strings.ToLower(strings.TrimSpace(strings.Trim(key, "*_` ")))
 			v := strings.TrimSpace(strings.TrimLeft(val, "*_` "))
 			v = strings.TrimSuffix(v, "**")
-			v = strings.TrimSpace(v)
+			v = compactGapLine(v)
 			if v == "" {
 				continue
 			}
 			switch {
 			case ideal == "" && (strings.HasPrefix(k, "ideal condition") || k == "ideal" || strings.HasPrefix(k, "ideal verification")):
 				ideal = v
-			case deviation == "" && (strings.HasPrefix(k, "current deviation") || strings.HasPrefix(k, "current coverage") || k == "deviation" || strings.HasPrefix(k, "deviation to current")):
+			case deviation == "" && (strings.HasPrefix(k, "current deviation") || strings.HasPrefix(k, "current coverage") || k == "deviation" || k == "gap" || strings.HasPrefix(k, "tested / gap") || strings.HasPrefix(k, "deviation to current")):
 				deviation = v
-			case risk == "" && (strings.HasPrefix(k, "merge risk assessment") || strings.HasPrefix(k, "risk assessment") || k == "merge risk"):
+			case risk == "" && (strings.HasPrefix(k, "merge risk assessment") || strings.HasPrefix(k, "risk assessment") || k == "merge risk" || k == "risk"):
 				risk = v
 			}
 		}
@@ -2327,7 +2361,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		decisionType = ""
 	}
 	show := strings.TrimSpace(q.Get("show"))
-	if show != "all" && show != "changes" && show != "stale" && show != "blocked" && show != "awaiting_ci" && show != "decisions" && show != "approved" && show != "close" && show != "testing" {
+	if show != "all" && show != "changes" && show != "stale" && show != "blocked" && show != "awaiting_ci" && show != "decisions" && show != "approved" && show != "close" && show != "testing" && show != "tentative" {
 		show = "ready"
 	}
 
@@ -2380,10 +2414,12 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 	}
 	gatesByKey := s.fetchPRGates(r.Context(), wsByID, readyCandidates, 400*time.Millisecond)
 
-	matchesStatus := func(verdict string, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, closeQueued, testingReq, approvalHeld bool, mode string) bool {
+	matchesStatus := func(verdict string, tentative, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, closeQueued, testingReq, approvalHeld bool, mode string) bool {
 		switch mode {
 		case "ready":
 			return verdict == "ready" && !stale && !ghBlocked && !testingReq && !approvalHeld
+		case "tentative":
+			return verdict == "ready" && tentative && !stale && !testingReq && !approvalHeld
 		case "approved":
 			return mergeApproved && !testingReq && !approvalHeld
 		case "close":
@@ -2433,7 +2469,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 
 	// Phase 1: compute tab counts, repo counts, and tag facets from the lightweight batch rows
 	// (zero scratchpad reads, zero Goldmark rendering on filtered-out PRs).
-	var freshReadyCount, mergeApprovedCount, closeQueuedCount, testingRequiredCount, awaitingCICount, blockedCount, staleReadyCount, changesCount, allCount int
+	var freshReadyCount, tentativeReadyCount, mergeApprovedCount, closeQueuedCount, testingRequiredCount, awaitingCICount, blockedCount, staleReadyCount, changesCount, allCount int
 	var pendingTestItems []store.MergeReadyItem
 	var ownerDecisionItems []store.MergeReadyItem
 	repoCounts := map[string]int{}
@@ -2458,7 +2494,8 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			continue
 		}
 		repoTotals[it.WorkspaceName]++
-		verdict, _ := effectiveMergeVerdict(it)
+		verdict, vlabel := effectiveMergeVerdict(it)
+		tentative := verdict == "ready" && strings.EqualFold(vlabel, "Tentative merge ready")
 		stale := prIsStale(it.HeadSHA, it.ReviewedSHA)
 		gateKey := fmt.Sprintf("%d:%d:%s", it.WorkspaceID, it.Number, it.HeadSHA)
 		prURL := fmt.Sprintf("https://github.com/%s/pull/%d", it.WorkspaceName, it.Number)
@@ -2490,7 +2527,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		approvalHeld := apState.Pending || apState.DeniedOnHead
 		inDecisions := needsTestDecision || needsOwner
 
-		if ((searchQ != "" && matchesSearch) || (searchQ == "" && ((show == "decisions" && inDecisions) || matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, closeQueued, testingReq, approvalHeld, show)))) && hasLabel(it.Labels, filterLabel) {
+		if ((searchQ != "" && matchesSearch) || (searchQ == "" && ((show == "decisions" && inDecisions) || matchesStatus(verdict, tentative, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, closeQueued, testingReq, approvalHeld, show)))) && hasLabel(it.Labels, filterLabel) {
 			repoCounts[it.WorkspaceName]++
 		}
 		if filterWS != "" && !strings.EqualFold(it.WorkspaceName, filterWS) {
@@ -2500,6 +2537,9 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			allCount++
 			if testingReq {
 				testingRequiredCount++
+			}
+			if verdict == "ready" && tentative && !stale && !testingReq && !approvalHeld {
+				tentativeReadyCount++
 			}
 			if mergeApproved && !testingReq && !approvalHeld {
 				mergeApprovedCount++
@@ -2529,7 +2569,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			if !matchesSearch {
 				continue
 			}
-		} else if !matchesStatus(verdict, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, closeQueued, testingReq, approvalHeld, show) {
+		} else if !matchesStatus(verdict, tentative, stale, ghBlocked, awaitingCI, hasConflict, mergeApproved, closeQueued, testingReq, approvalHeld, show) {
 			continue
 		}
 		for _, l := range it.Labels {
@@ -2991,6 +3031,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		"PendingBriefCount":      pendingBriefCount,
 		"PendingTests":           pendingTestCards,
 		"FreshReadyCount":        freshReadyCount,
+		"TentativeReadyCount":    tentativeReadyCount,
 		"MergeApprovedCount":     mergeApprovedCount,
 		"CloseQueuedCount":       closeQueuedCount,
 		"BatchActionCount":       mergeApprovedCount + closeQueuedCount,
@@ -3002,6 +3043,7 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 		"ChangesCount":           changesCount,
 		"AllCount":               allCount,
 		"ReadyTabURL":            mergeFilterURL(basePath, "ready", filterWS, filterLabel, ""),
+		"TentativeTabURL":        mergeFilterURL(basePath, "tentative", filterWS, filterLabel, ""),
 		"ApprovedTabURL":         mergeFilterURL(basePath, "approved", filterWS, filterLabel, ""),
 		"CloseTabURL":            mergeFilterURL(basePath, "close", filterWS, filterLabel, ""),
 		"TestingTabURL":          mergeFilterURL(basePath, "testing", filterWS, filterLabel, ""),

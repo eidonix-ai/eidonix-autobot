@@ -81,10 +81,10 @@ CRITICAL RULES:
 ### Recommendation: <Ready To Merge|Tentative Merge Ready|Changes Requested|Close>
 <1-2 short sentences summarizing the verified verdict.>
 
-(If the recommendation is ` + "`Tentative Merge Ready`" + `, immediately include these 3 lines copied verbatim from ` + "`## Hardware Verification Gap`" + `:)
-- **Ideal condition:** <ideal verification condition>
-- **Current deviation:** <what was verified vs. what remains unrun>
-- **Merge risk assessment:** <Low|Medium|High — concise rationale>
+(If the recommendation is ` + "`Tentative Merge Ready`" + `, immediately include these 3 ultra-short plain-English lines — MAX 12–15 words each, NO file paths, NO test filenames, NO doc line numbers, NO commit SHAs, NO backticks:)
+- **Ideal:** <short plain-English ideal test, e.g. Live serve & multi-GPU TP2/TP4 on SM120>
+- **Gap:** <short plain-English what was tested vs. missing, e.g. Passed CPU + SM121 CUDA parity; SM120 serve unrun>
+- **Risk:** <Low|Medium|High — 1 short plain-English clause>
 
 - **Blockers:** <exact integer count from ## Blockers, 0 if None> · **Should fix:** <exact integer count from ## Should Fix, 0 if None> · **Subtract/Simplify:** <exact integer count from ## Subtract / Simplify, 0 if None> · **Nits:** <exact integer count from ## Nits, 0 if None>
 

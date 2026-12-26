@@ -3068,9 +3068,54 @@ func TestTentativeMergeReadyVerdictAndDashboard(t *testing.T) {
 		"Isolated SM120 TP1/TP2 ignition export + live flare run CORE",
 		"CPU CI + SM121/GB10 40-block parity",
 		"Low — parity-verified on SM121",
+		"show=tentative",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("show=ready HTML missing %q", want)
+		}
+	}
+
+	// Dedicated ?show=tentative tab filters strictly to Tentative Merge Ready PRs.
+	shaFull := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	fullRep := "### Recommendation: Ready To Merge\nFully verified.\n\n## Merge Risk\n**Level:** Low\n\n## Blockers\nNone.\n\n## Should Fix\nNone.\n"
+	csFull, runFull, _ := seedPRReview(t, e, ws, 558, struct {
+		title, author, association, headSHA, reviewedSHA string
+		draft                                            bool
+		labels                                           []string
+		explore, summary, risk, riskConf, valueProp      string
+		finalModel, lensModel, superModel                string
+	}{
+		title: "fix: fully verified PR", author: "bob", association: "CONTRIBUTOR",
+		headSHA: shaFull, reviewedSHA: shaFull, summary: fullRep, risk: "low",
+	})
+	_ = e.st.UpsertPRQueueReview(ws.ID, 558, store.PRQueueReviewUpdate{
+		CaseUUID: csFull.UUID, ReviewedSHA: shaFull, RunID: runFull, ReviewedAt: time.Now().UTC(),
+		ReviewSummary: fullRep, ReviewReport: fullRep, HasMergeRisk: true, MergeRisk: "low",
+	})
+	e.ui.mergeGates.finishRefresh(fmt.Sprintf("%d:%d:%s", ws.ID, 558, shaFull), &github.PRGate{
+		State: "open", HeadSHA: shaFull, Mergeable: &mergeOK, MergeableState: "clean", CIState: "passed",
+	})
+
+	tcode, tentHTML := c.get("/merge-ready?show=tentative")
+	if tcode != http.StatusOK {
+		t.Fatalf("GET /merge-ready?show=tentative: code=%d", tcode)
+	}
+	if !strings.Contains(tentHTML, "#557") || strings.Contains(tentHTML, "#558") {
+		t.Fatalf("show=tentative must include #557 and exclude full-ready #558")
+	}
+
+	// Verbose model output with backticks, file citations, and test lists must compact into crisp 1-line bullets.
+	verbose := "## Hardware Verification Gap\n" +
+		"- **Ideal condition:** Layer-3 exported-core qualification (`ignition export` + live `flare run CORE`) and multi-GPU TP2/TP4 (`FLARE_RUN_TP_CUDA_TESTS=1`) plus SM103 validation per `docs/design-review.md:132-134, 156-161` and `docs/TODO.txt:699-707`.\n" +
+		"- **Current deviation:** Verified at `70702ae` by `@aliasocracy` on SM121 GB10 (73/73 CUDA tests across `test_gemma4_sliding_window_cuda.py`, `test_window_staging_cuda.py`, and `test_window_attention_ptx.py`; 191/191 CPU tests across 5 suites) and by `@jcartu`; unrun on full exported checkpoints, multi-GPU TP2/TP4, and SM103.\n" +
+		"- **Merge risk assessment:** Medium — single-GPU FP8/BF16 parity, prompt-row rotation, decode-only rounds, speculative rollback, zero-allocation CUDAGraph replay, TP AOT guard sharing, zero register spills, and SM120 PTX eviction policies are all passing on both SM120 and SM121.\n"
+	ci, cd, cr := parseHardwareVerificationGap(verbose)
+	for name, val := range map[string]string{"ideal": ci, "deviation": cd, "risk": cr} {
+		if strings.Contains(val, "`") || strings.Contains(val, "docs/design-review.md") || strings.Contains(val, "test_gemma4_") {
+			t.Errorf("compacted %s still contains raw jargon/backticks: %q", name, val)
+		}
+		if len(val) > 125 {
+			t.Errorf("compacted %s too long (%d chars): %q", name, len(val), val)
 		}
 	}
 }

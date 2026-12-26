@@ -1611,27 +1611,31 @@ func syncTentativeMergeReadyCmd(args []string) error {
 		return err
 	}
 
-	const marker = "Tentative Merge Ready"
+	const marker = "MAX 15 words each, plain English"
 	const gateAddendum = "\n\n### Available-Hardware Verification Policy (`Tentative Merge Ready`)\n" +
 		"- If SOME meaningful testing was done on the contributor's available hardware (e.g., CPU CI, lint, unit/parity/CUDA tests or benchmarks on the GPU they own such as GB10/SM121 or single-node) and it is complete and sufficient to validate the change with ZERO verified code bugs, architectural/wire-debt defects, or contract violations, missing verification on OTHER hardware/topologies the contributor does not own (e.g., SM120, SM103, multi-GPU TP2/TP4, or multi-host `flare run`) MUST NOT be classified as a blocking `Blocker` / `Major` failure.\n" +
-		"- Instead, report that secondary-hardware gap explicitly as **`Hardware Verification Gap (non-blocking — Tentative Merge Ready)`** stating (1) ideal condition, (2) what the author actually tested vs. what remains unrun, and (3) blast-radius risk.\n" +
+		"- Instead, report that secondary-hardware gap explicitly as **`Hardware Verification Gap (non-blocking — Tentative Merge Ready)`** in 3 short plain-English bullets (MAX 15 words each, plain English — no file paths, doc line numbers, or test filenames): Ideal, Gap, and Risk.\n" +
 		"- Still flag `Blocker`/`Major` when there is a verified code/contract/architecture defect, a failing test, or ZERO meaningful verification from the author."
 
 	const adjAddendum = "\n\n### Available-Hardware Verification Rule (`Tentative Merge Ready`)\n" +
 		"- **Do NOT block on unowned other hardware when available-hardware testing is solid:** If SOME meaningful testing was done on the contributor's available hardware (e.g., CPU CI, lint, unit/parity/CUDA tests or benchmarks on their GPU such as GB10/SM121 or single-node) and it is complete and sufficient to validate the change with ZERO verified code bugs, architectural/wire-debt defects, or contract violations, missing verification on OTHER hardware/topologies the contributor does not own (e.g., SM120, SM103, multi-GPU TP2/TP4, or multi-host `flare run`) MUST NOT block merging (`Changes Requested`).\n" +
-		"- Instead, output **`### Recommendation: Tentative Merge Ready`** with `## Blockers` = `None.` and `## Should Fix` = `None.`, calibrate **`## Merge Risk`** honestly based on the testing already done + blast radius (e.g., `Low` when available-hardware parity/tests are complete and blast radius is well-contained), and include a compact **`## Hardware Verification Gap`** section right under `## Merge Risk` with exactly these 3 bullets:\n" +
-		"  - **Ideal condition:** <ideal repo/charter target test>\n" +
-		"  - **Current deviation:** <what the author verified vs. what remains unrun on other hardware>\n" +
-		"  - **Merge risk assessment:** <Low|Medium|High — concise rationale based on testing done + blast radius>\n" +
+		"- Instead, output **`### Recommendation: Tentative Merge Ready`** with `## Blockers` = `None.` and `## Should Fix` = `None.`, calibrate **`## Merge Risk`** honestly from the testing done + blast radius, and include **`## Hardware Verification Gap`** right under `## Merge Risk` using **EXACTLY 3 ultra-short bullets (MAX 15 words each, plain English — NO file paths, NO test filenames, NO doc line numbers, NO commit SHAs, NO backticks)**:\n" +
+		"  - **Ideal:** <e.g. Live serve & multi-GPU TP2/TP4 on SM120>\n" +
+		"  - **Gap:** <e.g. Passed CPU + SM121 CUDA parity; SM120 live serve unrun>\n" +
+		"  - **Risk:** <e.g. Low — opt-in path, parity-verified on SM121>\n" +
 		"- Keep **`Changes Requested`** strictly for verified code/contract/architecture defects, failing tests, or PRs with zero meaningful verification."
 
 	const postSummaryOld = "### Recommendation: <Ready To Merge|Changes Requested|Close>\n<1-2 short sentences summarizing the verified verdict.>"
-	const postSummaryNew = "### Recommendation: <Ready To Merge|Tentative Merge Ready|Changes Requested|Close>\n" +
-		"<1-2 short sentences summarizing the verified verdict.>\n\n" +
-		"(If the recommendation is `Tentative Merge Ready`, immediately include these 3 lines copied verbatim from `## Hardware Verification Gap`:)\n" +
+	const postSummaryV1 = "(If the recommendation is `Tentative Merge Ready`, immediately include these 3 lines copied verbatim from `## Hardware Verification Gap`:)\n" +
 		"- **Ideal condition:** <ideal verification condition>\n" +
 		"- **Current deviation:** <what was verified vs. what remains unrun>\n" +
 		"- **Merge risk assessment:** <Low|Medium|High — concise rationale>"
+	const postSummaryV2 = "(If the recommendation is `Tentative Merge Ready`, immediately include these 3 ultra-short bullets — MAX 15 words each, plain English, NO file paths, NO test filenames, NO doc line numbers, NO commit SHAs, NO backticks:)\n" +
+		"- **Ideal:** <short plain-English ideal test>\n" +
+		"- **Gap:** <short plain-English what was tested vs. missing>\n" +
+		"- **Risk:** <Low|Medium|High — 1 short plain-English clause>"
+	const postSummaryNew = "### Recommendation: <Ready To Merge|Tentative Merge Ready|Changes Requested|Close>\n" +
+		"<1-2 short sentences summarizing the verified verdict.>\n\n" + postSummaryV2
 
 	adjNodes := map[string]bool{
 		"prverifyadj1": true,
@@ -1671,16 +1675,24 @@ func syncTentativeMergeReadyCmd(args []string) error {
 			}
 			switch {
 			case n.ID == "opt2gate0001":
+				if idx := strings.Index(instr, "\n\n### Available-Hardware Verification Policy"); idx >= 0 {
+					instr = instr[:idx]
+				}
 				instr = strings.TrimRight(instr, "\n") + gateAddendum
 			case adjNodes[n.ID]:
+				if idx := strings.Index(instr, "\n\n### Available-Hardware Verification Rule"); idx >= 0 {
+					instr = instr[:idx]
+				}
 				instr = strings.ReplaceAll(instr, "### Recommendation: <Ready To Merge|Changes Requested|Close>", "### Recommendation: <Ready To Merge|Tentative Merge Ready|Changes Requested|Close>")
 				instr = strings.TrimRight(instr, "\n") + adjAddendum
 			case postNodes[n.ID]:
-				if strings.Contains(instr, postSummaryOld) {
+				if strings.Contains(instr, postSummaryV1) {
+					instr = strings.Replace(instr, postSummaryV1, postSummaryV2, 1)
+				} else if strings.Contains(instr, postSummaryOld) {
 					instr = strings.Replace(instr, postSummaryOld, postSummaryNew, 1)
 				} else {
 					instr = strings.ReplaceAll(instr, "### Recommendation: <Ready To Merge|Changes Requested|Close>", "### Recommendation: <Ready To Merge|Tentative Merge Ready|Changes Requested|Close>")
-					instr = strings.TrimRight(instr, "\n") + "\n\n(If the recommendation is `Tentative Merge Ready`, preserve the 3 `## Hardware Verification Gap` bullets — `Ideal condition`, `Current deviation`, `Merge risk assessment` — directly under the summary sentence.)"
+					instr = strings.TrimRight(instr, "\n") + "\n\n" + postSummaryV2
 				}
 			}
 			m["instruction"] = instr
