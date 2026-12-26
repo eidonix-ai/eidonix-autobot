@@ -444,8 +444,17 @@ const schemaReviewerLeaderboardUnranked = `
 ALTER TABLE api_tokens ADD COLUMN leaderboard_unranked INTEGER NOT NULL DEFAULT 0;
 `
 
+// schemaRetentionIndexes keeps daily/startup retention (PruneRuns) O(log N) instead of scanning
+// agent_runs repeatedly per conversation/thread while holding the single SQLite writer connection.
+const schemaRetentionIndexes = `
+CREATE INDEX IF NOT EXISTS agent_runs_conv ON agent_runs (conversation);
+CREATE INDEX IF NOT EXISTS agent_runs_writer_conv ON agent_runs (writer_conversation);
+CREATE INDEX IF NOT EXISTS agent_runs_thread ON agent_runs (thread);
+CREATE INDEX IF NOT EXISTS agent_runs_running ON agent_runs (id) WHERE status = 'running';
+`
+
 // migrations[i] takes the schema from version i to i+1. Append only; never edit a released entry.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens, schemaMergeReadyIndexes, schemaPerfIndexes, schemaDiscordBots, schemaPRQueueState, schemaPRQueuePostTestRisk, schemaExternalReviews, schemaReviewerStatus, schemaReviewerHardeningAndContribute, schemaReviewerWorkspaceList, schemaInferenceRequests, schemaContributeHardening, schemaReviewerRequestTokenHashPartialUnique, schemaReviewerLeaderboardUnranked}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaPoller, schemaItems, schemaRunFiles, schemaThreads, schemaSubAgents, schemaPadSummary, schemaPresets, schemaPublished, schemaMachineNotes, schemaStopped, schemaDryCases, schemaCitationMarks, schemaApprovalQuestion, schemaRunDefaults, schemaNoTools, schemaDiscordRuns, schemaStandalonePages, schemaWorkflowPages, schemaRetryQueue, schemaWorkflowLibrary, schemaSuperReviewTokens, schemaWorkflowRunHeadSHA, schemaProviderPoolAndAttribution, schemaAPITokens, schemaMergeReadyIndexes, schemaPerfIndexes, schemaDiscordBots, schemaPRQueueState, schemaPRQueuePostTestRisk, schemaExternalReviews, schemaReviewerStatus, schemaReviewerHardeningAndContribute, schemaReviewerWorkspaceList, schemaInferenceRequests, schemaContributeHardening, schemaReviewerRequestTokenHashPartialUnique, schemaReviewerLeaderboardUnranked, schemaRetentionIndexes}
 
 const schemaV1 = `
 CREATE TABLE users (

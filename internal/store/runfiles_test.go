@@ -439,3 +439,55 @@ func TestMoveSkipsABadMessage(t *testing.T) {
 		t.Fatalf("%+v %v", evs, err)
 	}
 }
+
+// Retention queries must use indexes on agent_runs instead of quadratic full table scans,
+// and must still keep running conversations (including writer_conversation) untouched.
+func TestPruneRunsUsesRetentionIndexes(t *testing.T) {
+	st := open(t)
+	checkIndexed := func(name, query string, args ...any) {
+		t.Helper()
+		rows, err := st.ro().Query("EXPLAIN QUERY PLAN "+query, args...)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		defer rows.Close()
+		var plan []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatalf("%s scan: %v", name, err)
+			}
+			plan = append(plan, detail)
+			if (strings.Contains(detail, "SCAN agent_runs") || strings.Contains(detail, "SCAN r")) && !strings.Contains(detail, "USING ") {
+				t.Fatalf("%s fell back to unindexed table scan: %v", name, plan)
+			}
+		}
+	}
+	checkIndexed("running agent_runs", `SELECT conversation, writer_conversation, thread FROM agent_runs WHERE status = 'running'`)
+	checkIndexed("dropConversation union", `SELECT id, summary FROM agent_runs WHERE conversation = ? UNION SELECT id, summary FROM agent_runs WHERE writer_conversation = ?`, 1, 1)
+	checkIndexed("dropSubs thread join", `SELECT a.id, a.summary FROM sub_agents a JOIN agent_runs r ON r.id = a.run_id WHERE r.thread = ?`, 1)
+
+	admin := mustUser(t, st, "admin", true)
+	ws, _ := st.CreateWorkspace("o/r", admin, "", "")
+	at := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
+	old := at.Add(-60 * 24 * time.Hour).Unix()
+
+	// Create an old conversation that is currently referenced as a running run's writer_conversation.
+	runID, convID, _ := startConv(t, st, ws, "ag", 1, false)
+	st.SaveAgentRun(runID, "met", "{}", 0)
+	st.AppendConv(convID, ConvEvent{T: "header", Model: "m"})
+	st.db.Exec(`UPDATE conversations SET last_turn_at = ? WHERE id = ?`, old, convID)
+
+	runningID, otherConv, _ := startConv(t, st, ws, "ag", 2, false)
+	st.db.Exec(`UPDATE agent_runs SET writer_conversation = ? WHERE id = ?`, convID, runningID)
+	st.db.Exec(`UPDATE conversations SET last_turn_at = ? WHERE id = ?`, old, otherConv)
+
+	if p, err := st.PruneRuns(at, func(int64) bool { return true }); err != nil || p.Conversations != 0 {
+		t.Fatalf("pruned a running conversation or writer_conversation: %+v %v", p, err)
+	}
+	st.SaveAgentRun(runningID, "met", "{}", 0)
+	if p, err := st.PruneRuns(at, func(int64) bool { return true }); err != nil || p.Conversations != 2 {
+		t.Fatalf("expected both old conversations pruned once run finished: %+v %v", p, err)
+	}
+}

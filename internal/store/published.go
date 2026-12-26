@@ -125,7 +125,7 @@ func (s *Store) PagesOf(caseUUID string) ([]Page, error) {
 // workspace's copy is complete). It returns how many it deleted.
 func (s *Store) PrunePages(at time.Time, complete func(ws int64) bool) (int, error) {
 	cutoff := at.Add(-KeepConversation).Unix()
-	rows, err := s.db.Query(`SELECT p.uuid, p.workspace_id, p.created_at, COALESCE(i.state, ''), COALESCE(MAX(i.closed_at, i.merged_at), 0)
+	rows, err := s.ro().Query(`SELECT p.uuid, p.workspace_id, p.created_at, COALESCE(i.state, ''), COALESCE(MAX(i.closed_at, i.merged_at), 0)
 		FROM published p LEFT JOIN items i ON i.workspace_id = p.workspace_id AND i.number = p.item AND p.item != 0`)
 	if err != nil {
 		return 0, err

@@ -89,7 +89,7 @@ func (s *Store) GitHub(workspaceID int64) (*GitHubIdentity, error) {
 	var id GitHubIdentity
 	var sealed []byte
 	var at int64
-	err := s.db.QueryRow(`SELECT g.login, g.token, `+authorName+`, g.saved_at FROM workspace_github g
+	err := s.ro().QueryRow(`SELECT g.login, g.token, `+authorName+`, g.saved_at FROM workspace_github g
 		LEFT JOIN users u ON u.id = g.saved_by WHERE g.workspace_id = ?`, workspaceID).Scan(&id.Login, &sealed, &id.SavedBy, &at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound

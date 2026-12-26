@@ -335,7 +335,7 @@ func (s *Store) PruneRuns(at time.Time, complete func(ws int64) bool) (RunsPrune
 	var p RunsPruned
 	cutoff := at.Add(-KeepTestLogs).Unix()
 
-	rows, err := s.db.Query(`SELECT id FROM test_runs WHERE ended_at IS NOT NULL AND ended_at < ? AND (output != '' OR output_size > 0)`, cutoff)
+	rows, err := s.ro().Query(`SELECT id FROM test_runs WHERE ended_at IS NOT NULL AND ended_at < ? AND (output != '' OR output_size > 0)`, cutoff)
 	if err != nil {
 		return p, err
 	}
@@ -359,7 +359,7 @@ func (s *Store) PruneRuns(at time.Time, complete func(ws int64) bool) (RunsPrune
 		p.TestLogs++
 	}
 
-	rows, err = s.db.Query(`SELECT run_id, node_id, output FROM workflow_steps WHERE finished_at > 0 AND finished_at < ? AND `+stepOutputOld, cutoff)
+	rows, err = s.ro().Query(`SELECT run_id, node_id, output FROM workflow_steps WHERE finished_at > 0 AND finished_at < ? AND `+stepOutputOld, cutoff)
 	if err != nil {
 		return p, err
 	}
@@ -428,28 +428,73 @@ func (s *Store) removeOrphans() (int, error) {
 		}
 		return 0, err
 	}
-	n := 0
+	type candidate struct {
+		name  string
+		table string
+		id    int64
+	}
+	var convFiles, testFiles []candidate
 	for _, e := range names {
 		var id int64
-		var table string
 		switch name := e.Name(); {
 		case fmtScan(name, "conv-%d.jsonl.gz", &id):
-			table = "conversations"
+			convFiles = append(convFiles, candidate{name: name, table: "conversations", id: id})
 		case fmtScan(name, "test-%d.log.gz", &id):
-			table = "test_runs"
-		default:
-			continue
+			testFiles = append(testFiles, candidate{name: name, table: "test_runs", id: id})
 		}
-		var found int
-		if err := s.db.QueryRow(`SELECT COUNT(*) FROM `+table+` WHERE id = ?`, id).Scan(&found); err != nil {
-			return n, err
+	}
+	loadIDs := func(table string) (map[int64]bool, error) {
+		rows, err := s.ro().Query(`SELECT id FROM ` + table)
+		if err != nil {
+			return nil, err
 		}
-		if found == 0 {
-			if err := removeFile(filepath.Join(s.RunsDir(), e.Name())); err != nil {
-				return n, err
+		defer rows.Close()
+		set := map[int64]bool{}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return nil, err
 			}
-			n++
+			set[id] = true
 		}
+		return set, rows.Err()
+	}
+	var convIDs, testIDs map[int64]bool
+	if len(convFiles) > 0 {
+		if convIDs, err = loadIDs("conversations"); err != nil {
+			return 0, err
+		}
+	}
+	if len(testFiles) > 0 {
+		if testIDs, err = loadIDs("test_runs"); err != nil {
+			return 0, err
+		}
+	}
+	n := 0
+	checkAndRemove := func(list []candidate, known map[int64]bool) error {
+		for _, c := range list {
+			if known[c.id] {
+				continue
+			}
+			// Double-check against the writer DB before unlinking an apparent orphan.
+			var found int
+			if err := s.db.QueryRow(`SELECT COUNT(*) FROM `+c.table+` WHERE id = ?`, c.id).Scan(&found); err != nil {
+				return err
+			}
+			if found == 0 {
+				if err := removeFile(filepath.Join(s.RunsDir(), c.name)); err != nil {
+					return err
+				}
+				n++
+			}
+		}
+		return nil
+	}
+	if err := checkAndRemove(convFiles, convIDs); err != nil {
+		return n, err
+	}
+	if err := checkAndRemove(testFiles, testIDs); err != nil {
+		return n, err
 	}
 	return n, nil
 }
@@ -465,7 +510,11 @@ func (s *Store) dropConversation(id int64) error {
 	if err := removeFile(s.convFile(id)); err != nil {
 		return err
 	}
-	rows, err := s.db.Query(`SELECT id, summary FROM agent_runs WHERE conversation = ? OR writer_conversation = ?`, id, id)
+	// UNION lets SQLite use both partial indexes (agent_runs_conv, agent_runs_writer_conv)
+	// instead of falling back to a full agent_runs scan on OR.
+	rows, err := s.ro().Query(`SELECT id, summary FROM agent_runs WHERE conversation = ?
+		UNION
+		SELECT id, summary FROM agent_runs WHERE writer_conversation = ?`, id, id)
 	if err != nil {
 		return err
 	}
@@ -495,13 +544,45 @@ func (s *Store) dropConversation(id int64) error {
 // expired lists the conversations (or threads) whose keeping has run out: their item closed, or
 // they last moved, before cutoff. One with a run in progress never has.
 func (s *Store) expired(table string, cutoff int64, complete func(ws int64) bool) ([]int64, error) {
-	last, running := "c.last_turn_at", "(r.conversation = c.id OR r.writer_conversation = c.id)"
-	if table == "threads" {
-		last, running = "c.last_at", "r.thread = c.id"
+	// Fetch currently running conversation/thread IDs in a single indexed query so we never run
+	// an O(N*M) correlated NOT EXISTS scan across agent_runs while holding SQLite's writer lock.
+	active := map[int64]bool{}
+	runRows, err := s.ro().Query(`SELECT conversation, writer_conversation, thread FROM agent_runs WHERE status = 'running'`)
+	if err != nil {
+		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT c.id, c.workspace_id, c.item, ` + last + `, COALESCE(i.state, ''), COALESCE(MAX(i.closed_at, i.merged_at), 0)
+	for runRows.Next() {
+		var conv, writerConv, thread int64
+		if err := runRows.Scan(&conv, &writerConv, &thread); err != nil {
+			runRows.Close()
+			return nil, err
+		}
+		if table == "threads" {
+			if thread != 0 {
+				active[thread] = true
+			}
+		} else {
+			if conv != 0 {
+				active[conv] = true
+			}
+			if writerConv != 0 {
+				active[writerConv] = true
+			}
+		}
+	}
+	if err := runRows.Err(); err != nil {
+		runRows.Close()
+		return nil, err
+	}
+	runRows.Close()
+
+	last := "c.last_turn_at"
+	if table == "threads" {
+		last = "c.last_at"
+	}
+	rows, err := s.ro().Query(`SELECT c.id, c.workspace_id, c.item, ` + last + `, COALESCE(i.state, ''), COALESCE(MAX(i.closed_at, i.merged_at), 0)
 		FROM ` + table + ` c LEFT JOIN items i ON i.workspace_id = c.workspace_id AND i.number = c.item AND c.item != 0
-		WHERE c.deleted = 0 AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.status = 'running' AND ` + running + `)`)
+		WHERE c.deleted = 0`)
 	if err != nil {
 		return nil, err
 	}
@@ -515,6 +596,9 @@ func (s *Store) expired(table string, cutoff int64, complete func(ws int64) bool
 		if err := rows.Scan(&r.id, &r.ws, &r.item, &r.last, &r.state, &r.closed); err != nil {
 			rows.Close()
 			return nil, err
+		}
+		if active[r.id] {
+			continue
 		}
 		all = append(all, r)
 	}
