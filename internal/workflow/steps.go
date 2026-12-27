@@ -623,6 +623,7 @@ var prTags = []Tag{
 	{"pr:diff", "its diff", true},
 	{"pr:github_diff", "unified diff restricted to .github/* workflow/CI files", true},
 	{"pr:github_summary", "plain-English summary of what the PR changed in .github/* workflow/CI files", true},
+	{"pr:github_change_kind", "fail-closed .github/* risk classification: none, benign_test_addition, or workflow_edit", true},
 	{"pr:files", "the files it changes", true},
 	{"pr:packet", "its orientation packet: a map of where to look, computed by Autobot from its own copies (for Agent blocks)", true},
 	{"pr:case_file", "its case file so far", true},

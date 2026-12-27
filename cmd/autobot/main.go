@@ -1367,6 +1367,7 @@ func wireCIApprovalGateCmd(args []string) error {
 	keyFile := fs.String("key", "", "file holding the hex key for unsealing provider API keys (default: DB.key)")
 	routeBacklog := fs.Bool("route-backlog", false, "also route already-reviewed fresh Ready-To-Merge PRs touching .github/* into Decisions Needed")
 	refreshPending := fs.Bool("refresh-pending", false, "update pending Approve CI / Workflow Edit cards with plain-English CI summary and collapsible .github/* diff drawer")
+	reclassifyPending := fs.Bool("reclassify-pending", false, "auto-approve pending Approve CI / Workflow Edit cards whose .github/* diff strictly classifies as benign_test_addition")
 	fs.Parse(args)
 	st, err := store.Open(*db)
 	if err != nil {
@@ -1400,6 +1401,9 @@ func wireCIApprovalGateCmd(args []string) error {
 	condSettings, _ := json.Marshal(workflow.ConditionSettings{
 		Match: "all",
 		Files: ".github/*",
+		TagRules: []workflow.TagRule{
+			{Tag: "pr:github_change_kind", Op: "not_equals", Value: "benign_test_addition"},
+		},
 	})
 	apprReq := "{pr:github_summary}\n\n---details---\n```diff\n{pr:github_diff}\n```\n\n[[input.report|Full Review Report]] · [[case|Case File]]"
 	apprQ := "Approve this PR's `.github/*` workflow/CI changes to enter Merge Queue & CI approval?"
@@ -1421,12 +1425,12 @@ func wireCIApprovalGateCmd(args []string) error {
 		if err := json.Unmarshal([]byte(wf.Graph), &g); err != nil {
 			return fmt.Errorf("%s/pr: unmarshal: %w", ws.Name, err)
 		}
-		hasCond, hasJnc, hasMQ := false, false, false
-		apprIdx := -1
+		condIdx, apprIdx := -1, -1
+		hasJnc, hasMQ := false, false
 		for i := range g.Nodes {
 			switch g.Nodes[i].ID {
 			case condID:
-				hasCond = true
+				condIdx = i
 			case apprID:
 				apprIdx = i
 			case jncID:
@@ -1435,14 +1439,21 @@ func wireCIApprovalGateCmd(args []string) error {
 				hasMQ = true
 			}
 		}
-		if hasCond {
-			if apprIdx >= 0 && !strings.Contains(string(g.Nodes[apprIdx].Settings), "{pr:github_summary}") {
-				snap, err := st.SaveWorkflowSnapshot(ws.ID, workflow.PR, fmt.Sprintf("Pre-CI-Summary-Drawer v%d", wf.Version),
-					"Backup before upgrading Approve CI / Workflow Edit card to plain-English CI summary + collapsible diff drawer", wf.Graph, wf.Version, admin)
+		if condIdx >= 0 {
+			needCondUpgrade := !strings.Contains(string(g.Nodes[condIdx].Settings), "pr:github_change_kind")
+			needApprUpgrade := apprIdx >= 0 && !strings.Contains(string(g.Nodes[apprIdx].Settings), "{pr:github_summary}")
+			if needCondUpgrade || needApprUpgrade {
+				snap, err := st.SaveWorkflowSnapshot(ws.ID, workflow.PR, fmt.Sprintf("Pre-CI-Gate-Upgrade v%d", wf.Version),
+					"Backup before upgrading .github/* CI gate condition (skip benign pure test additions) and/or approval card", wf.Graph, wf.Version, admin)
 				if err != nil {
 					return fmt.Errorf("%s/pr: archive snapshot: %w", ws.Name, err)
 				}
-				g.Nodes[apprIdx].Settings = apprSettings
+				if needCondUpgrade {
+					g.Nodes[condIdx].Settings = condSettings
+				}
+				if needApprUpgrade {
+					g.Nodes[apprIdx].Settings = apprSettings
+				}
 				if err := g.Check(workflow.PR); err != nil {
 					return fmt.Errorf("%s/pr: graph check failed: %w", ws.Name, err)
 				}
@@ -1458,7 +1469,7 @@ func wireCIApprovalGateCmd(args []string) error {
 					return fmt.Errorf("%s/pr: save failed: %w", ws.Name, err)
 				}
 				liveGraph[ws.ID] = string(out)
-				fmt.Printf("upgraded CI approval card on %s/pr: archived snapshot #%d, v%d -> v%d\n", ws.Name, snap.ID, wf.Version, newVer)
+				fmt.Printf("upgraded CI gate on %s/pr: archived snapshot #%d, v%d -> v%d\n", ws.Name, snap.ID, wf.Version, newVer)
 				continue
 			}
 			liveGraph[ws.ID] = wf.Graph
@@ -1636,6 +1647,68 @@ func wireCIApprovalGateCmd(args []string) error {
 		fmt.Printf("refreshed %d pending CI approval card(s)\n", refreshed)
 	}
 
+	if *reclassifyPending {
+		pending, err := st.PendingApprovalsForWorkspaces(wsIDs)
+		if err != nil {
+			return err
+		}
+		reposRoot := filepath.Join(filepath.Dir(*db), "repos")
+		bypassed, kept := 0, 0
+		for _, ap := range pending {
+			if ap.NodeID != apprID {
+				continue
+			}
+			it, err := st.MergeReadyPR(ap.WorkspaceID, ap.ItemNumber)
+			if err != nil || it == nil {
+				kept++
+				continue
+			}
+			if len(it.Files) == 0 {
+				_ = st.EnrichMergeReadyItem(it)
+			}
+			var ghFiles []github.ChangedFile
+			seenGH := map[string]bool{}
+			for _, f := range it.Files {
+				if strings.HasPrefix(f.Path, ".github/") && !seenGH[f.Path] {
+					seenGH[f.Path] = true
+					ghFiles = append(ghFiles, github.ChangedFile{
+						Path: f.Path, Status: f.Status, Additions: f.Additions, Deletions: f.Deletions,
+					})
+				}
+			}
+			mirror := filepath.Join(reposRoot, fmt.Sprintf("%d.git", ap.WorkspaceID))
+			baseRef := strings.TrimSpace(it.BaseRef)
+			if baseRef == "" {
+				baseRef = "main"
+			}
+			rawDiff := ""
+			if it.HeadSHA != "" {
+				for _, baseSpec := range []string{"refs/heads/" + baseRef, "refs/remotes/origin/" + baseRef, baseRef} {
+					cmd := exec.Command("git", "-C", mirror, "diff", "--no-color", baseSpec+"..."+it.HeadSHA, "--", ".github/")
+					if out, derr := cmd.Output(); derr == nil && len(out) > 0 {
+						rawDiff = string(out)
+						break
+					}
+				}
+			}
+			kind := web.ClassifyGitHubChangeKind(rawDiff, ghFiles)
+			if kind == web.GitHubChangeBenignTestAddition {
+				ok, derr := st.Decide(ap.ApprovalID, "approved", "autobot (benign test-list addition)", "cli")
+				if derr != nil {
+					return fmt.Errorf("reclassify approval #%d: %w", ap.ApprovalID, derr)
+				}
+				if ok {
+					bypassed++
+					fmt.Printf("auto-approved benign CI test-list addition #%d (%s#%d, run=%d)\n", ap.ApprovalID, ap.WorkspaceName, ap.ItemNumber, ap.RunID)
+				}
+			} else {
+				kept++
+				fmt.Printf("kept pending CI approval #%d (%s#%d, kind=%s)\n", ap.ApprovalID, ap.WorkspaceName, ap.ItemNumber, kind)
+			}
+		}
+		fmt.Printf("reclassified pending CI approvals: %d auto-approved (benign_test_addition), %d kept pending\n", bypassed, kept)
+	}
+
 	if !*routeBacklog {
 		return nil
 	}
@@ -1652,6 +1725,7 @@ func wireCIApprovalGateCmd(args []string) error {
 		return err
 	}
 	routed := 0
+	reposRoot := filepath.Join(filepath.Dir(*db), "repos")
 	for _, it := range items {
 		graphJSON := liveGraph[it.WorkspaceID]
 		if graphJSON == "" || it.HeadSHA == "" || it.LatestRunID == 0 {
@@ -1663,6 +1737,27 @@ func wireCIApprovalGateCmd(args []string) error {
 		}
 		ap := apStates[ref]
 		if ap.Pending || ap.ApprovedOnHead {
+			continue
+		}
+		// Skip benign pure test-list additions (they bypass the CI approval gate on the canvas).
+		mirror := filepath.Join(reposRoot, fmt.Sprintf("%d.git", it.WorkspaceID))
+		baseRef := strings.TrimSpace(it.BaseRef)
+		if baseRef == "" {
+			baseRef = "main"
+		}
+		rawDiff := ""
+		for _, baseSpec := range []string{"refs/heads/" + baseRef, "refs/remotes/origin/" + baseRef, baseRef} {
+			cmd := exec.Command("git", "-C", mirror, "diff", "--no-color", baseSpec+"..."+it.HeadSHA, "--", ".github/")
+			if out, derr := cmd.Output(); derr == nil && len(out) > 0 {
+				rawDiff = string(out)
+				break
+			}
+		}
+		var cf []github.ChangedFile
+		for _, p := range ghFiles[ref] {
+			cf = append(cf, github.ChangedFile{Path: p})
+		}
+		if web.ClassifyGitHubChangeKind(rawDiff, cf) == web.GitHubChangeBenignTestAddition {
 			continue
 		}
 		// Only route fresh Ready-To-Merge backlog PRs (Changes Requested / stale PRs will hit the gate on re-review).

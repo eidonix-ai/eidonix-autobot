@@ -623,6 +623,9 @@ Head commit: {pr:head_sha}
 			{ID: "prcigatcond1", Type: Condition, Name: "Touches CI / .github", X: 3640, Y: -140, Settings: mustRaw(ConditionSettings{
 				Match: "all",
 				Files: ".github/*",
+				TagRules: []TagRule{
+					{Tag: "pr:github_change_kind", Op: "not_equals", Value: "benign_test_addition"},
+				},
 			})},
 			{ID: "prcigatappr1", Type: Approval, Name: "Approve CI / Workflow Edit", X: 4000, Y: -40, Settings: mustRaw(ApprovalSettings{
 				Request:  "{pr:github_summary}\n\n---details---\n```diff\n{pr:github_diff}\n```\n\n[[input.report|Full Review Report]] · [[case|Case File]]",

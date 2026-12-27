@@ -597,9 +597,10 @@ func (s *Server) serveApproveCIPrompt(w http.ResponseWriter, r *http.Request, ws
 			awaitingWorkflow: gate.AwaitingApproval,
 			ghFiles:          ghFileTouches[ref],
 		}
-		// Defense-in-depth: never include PRs touching .github/* in the bulk CI auto-approve
-		// batch unless a maintainer explicitly approved them on this exact head_sha.
-		if len(entry.ghFiles) > 0 && !apState.ApprovedOnHead {
+		// Defense-in-depth: hold out PRs touching .github/* unless either a maintainer explicitly
+		// approved them on this exact head_sha OR the local mirror proves the `.github/*` diff is
+		// strictly a benign pure test-file addition (fail-closed if mirror/diff unavailable).
+		if len(entry.ghFiles) > 0 && !apState.ApprovedOnHead && !s.isBenignGitHubTestAddition(r.Context(), it, entry.ghFiles) {
 			skippedCI = append(skippedCI, entry)
 			continue
 		}

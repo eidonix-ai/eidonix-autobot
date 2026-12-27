@@ -197,6 +197,7 @@ func (it *item) values(ws *store.Workspace) map[string]string {
 		ghDiff := ExtractGitHubDiff(rawDiff, it.files, 6000)
 		v["pr:github_diff"] = ghDiff
 		v["pr:github_summary"] = SummarizeGitHubDiff(ghDiff, it.files, it.title)
+		v["pr:github_change_kind"] = ClassifyGitHubChangeKind(ghDiff, it.files)
 	} else {
 		v["issue"], v["issue:number"], v["issue:title"], v["issue:body"], v["issue:author"] = it.url, n, it.title, it.body, it.author
 		v["issue:labels"] = strings.Join(it.labels, ", ")

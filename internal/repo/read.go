@@ -333,6 +333,25 @@ func (r *Repo) Diff(ctx context.Context, base, head string) (string, error) {
 	return text, nil
 }
 
+// PathDiff returns git diff base...head restricted to pathspec (for example ".github/").
+func (r *Repo) PathDiff(ctx context.Context, base, head, pathspec string) (string, error) {
+	if err := needSHA(base); err != nil {
+		return "", err
+	}
+	if err := needSHA(head); err != nil {
+		return "", err
+	}
+	out, trunc, err := r.git(ctx, readTimeout, 64<<10, "diff", "--no-color", "--no-ext-diff", "--no-textconv", base+"..."+head, "--", pathspec)
+	if err != nil {
+		return "", err
+	}
+	text := string(out)
+	if trunc {
+		text += "\n... [truncated — diff exceeds 64 KB]"
+	}
+	return text, nil
+}
+
 var languages = map[string]string{".go": "Go", ".py": "Python", ".js": "JavaScript", ".ts": "TypeScript", ".tsx": "TypeScript",
 	".jsx": "JavaScript", ".java": "Java", ".kt": "Kotlin", ".c": "C", ".h": "C/C++ header", ".cc": "C++", ".cpp": "C++",
 	".cu": "CUDA", ".rs": "Rust", ".rb": "Ruby", ".php": "PHP", ".cs": "C#", ".swift": "Swift", ".sh": "Shell",

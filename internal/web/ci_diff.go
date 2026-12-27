@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 
@@ -12,6 +13,192 @@ import (
 	"github.com/eidonix-ai/autobot/internal/store"
 	"github.com/eidonix-ai/autobot/internal/workflow"
 )
+
+const (
+	GitHubChangeNone               = "none"
+	GitHubChangeBenignTestAddition = "benign_test_addition"
+	GitHubChangeWorkflowEdit       = "workflow_edit"
+)
+
+var strictTestPathRE = regexp.MustCompile(`^tests/[A-Za-z0-9_./-]+\.(py|rs)$`)
+
+func isSensitiveWorkflowFile(p string) bool {
+	if !strings.HasPrefix(p, ".github/workflows/") {
+		return true
+	}
+	low := strings.ToLower(p)
+	if !strings.HasSuffix(low, ".yml") && !strings.HasSuffix(low, ".yaml") {
+		return true
+	}
+	base := path.Base(low)
+	for _, kw := range []string{"release", "publish", "deploy", "secret", "security", "codeql", "sign", "docker", "tag", "prod"} {
+		if strings.Contains(base, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseStrictTestListLine returns the normalized test path when rawLine is strictly a test-file
+// entry inside a pytest/cargo test list (no flags, no shell/YAML metacharacters, no path traversal).
+func parseStrictTestListLine(rawLine string) (string, bool) {
+	s := strings.TrimSpace(rawLine)
+	if s == "" {
+		return "", false
+	}
+	// Strip optional YAML sequence item prefix ("- tests/...") or trailing backslash continuation.
+	if strings.HasPrefix(s, "- ") || strings.HasPrefix(s, "-\t") {
+		s = strings.TrimSpace(s[1:])
+	}
+	if strings.HasSuffix(s, `\`) {
+		s = strings.TrimSpace(s[:len(s)-1])
+	}
+	if strings.Contains(s, "..") || !strictTestPathRE.MatchString(s) {
+		return "", false
+	}
+	return s, true
+}
+
+// ClassifyGitHubChangeKind returns a fail-closed classification of a PR's `.github/*` edits:
+//   - "none": PR does not touch `.github/*`
+//   - "benign_test_addition": STRICT allowlist — every changed line across all `.github/*` files
+//     is a pure addition of a `tests/.../*.py|.rs` path inside an existing non-release workflow's
+//     test list (zero removals, zero new/deleted/renamed files, zero YAML/command/flag edits, and
+//     complete non-truncated diff present).
+//   - "workflow_edit": all other `.github/*` changes (fail-closed default for anything ambiguous,
+//     truncated, missing diff, test removals, or workflow logic edits).
+func ClassifyGitHubChangeKind(ghDiff string, files []github.ChangedFile) string {
+	var ghFiles []github.ChangedFile
+	seenFile := map[string]bool{}
+	for _, f := range files {
+		if strings.HasPrefix(f.Path, ".github/") && !seenFile[f.Path] {
+			seenFile[f.Path] = true
+			ghFiles = append(ghFiles, f)
+		}
+	}
+	trimmedDiff := strings.TrimSpace(ghDiff)
+	if len(ghFiles) == 0 && !strings.Contains(trimmedDiff, ".github/") {
+		return GitHubChangeNone
+	}
+	// Fail closed if diff is missing or truncated.
+	if trimmedDiff == "" || strings.Contains(trimmedDiff, "... [truncated") || strings.Contains(trimmedDiff, "[the diff is longer than") {
+		return GitHubChangeWorkflowEdit
+	}
+	// Reject any added/removed/renamed or sensitive/non-workflow `.github/*` files.
+	for _, f := range ghFiles {
+		st := strings.ToLower(strings.TrimSpace(f.Status))
+		if st == "added" || st == "removed" || st == "renamed" {
+			return GitHubChangeWorkflowEdit
+		}
+		if isSensitiveWorkflowFile(f.Path) {
+			return GitHubChangeWorkflowEdit
+		}
+	}
+
+	diffFiles := map[string]bool{}
+	var rawAdded, rawRemoved []string
+	inHunk := false
+	hunkCount := 0
+	hunkHasTestContext := false
+	finishHunk := func() bool {
+		if !inHunk {
+			return true
+		}
+		return hunkHasTestContext
+	}
+
+	for _, rawLine := range strings.Split(strings.ReplaceAll(trimmedDiff, "\r\n", "\n"), "\n") {
+		switch {
+		case strings.HasPrefix(rawLine, "diff --git "):
+			if !finishHunk() {
+				return GitHubChangeWorkflowEdit
+			}
+			inHunk = false
+			_, after, ok := strings.Cut(rawLine, " b/")
+			p := strings.TrimSpace(after)
+			if !ok || p == "" || isSensitiveWorkflowFile(p) {
+				return GitHubChangeWorkflowEdit
+			}
+			diffFiles[p] = true
+		case strings.HasPrefix(rawLine, "new file mode"),
+			strings.HasPrefix(rawLine, "deleted file mode"),
+			strings.HasPrefix(rawLine, "rename from "),
+			strings.HasPrefix(rawLine, "rename to "),
+			strings.HasPrefix(rawLine, "Binary files "),
+			strings.HasPrefix(rawLine, "GIT binary patch"):
+			return GitHubChangeWorkflowEdit
+		case strings.HasPrefix(rawLine, "@@ "):
+			if !finishHunk() {
+				return GitHubChangeWorkflowEdit
+			}
+			inHunk = true
+			hunkCount++
+			hunkHasTestContext = false
+			if strings.Contains(rawLine, "tests/") || strings.Contains(strings.ToLower(rawLine), "pytest") {
+				hunkHasTestContext = true
+			}
+		case !inHunk:
+			// Ignore git metadata lines (index, ---, +++).
+			continue
+		case strings.HasPrefix(rawLine, " "):
+			ctxLine := strings.TrimSpace(rawLine[1:])
+			if _, ok := parseStrictTestListLine(ctxLine); ok || strings.Contains(strings.ToLower(ctxLine), "pytest") {
+				hunkHasTestContext = true
+			}
+		case strings.HasPrefix(rawLine, "+"):
+			p, ok := parseStrictTestListLine(rawLine[1:])
+			if !ok {
+				return GitHubChangeWorkflowEdit
+			}
+			rawAdded = append(rawAdded, p)
+		case strings.HasPrefix(rawLine, "-"):
+			p, ok := parseStrictTestListLine(rawLine[1:])
+			if !ok {
+				return GitHubChangeWorkflowEdit
+			}
+			rawRemoved = append(rawRemoved, p)
+		case rawLine == `\ No newline at end of file`:
+			continue
+		default:
+			return GitHubChangeWorkflowEdit
+		}
+	}
+	if !finishHunk() || hunkCount == 0 || len(diffFiles) == 0 {
+		return GitHubChangeWorkflowEdit
+	}
+	// Every touched `.github/*` file must be accounted for in the inspected diff.
+	for _, f := range ghFiles {
+		if !diffFiles[f.Path] {
+			return GitHubChangeWorkflowEdit
+		}
+	}
+
+	// Cancel exact-path `-`/`+` pairs (e.g. adding a trailing `\` to the last existing test line).
+	// Any remaining removal fails closed so PRs can never silently drop existing CI tests.
+	remCounts := map[string]int{}
+	for _, p := range rawRemoved {
+		remCounts[p]++
+	}
+	addCounts := map[string]int{}
+	for _, p := range rawAdded {
+		addCounts[p]++
+	}
+	netAdded := 0
+	for p, c := range addCounts {
+		if c > remCounts[p] {
+			netAdded += c - remCounts[p]
+		}
+	}
+	for p, c := range remCounts {
+		if c > addCounts[p] {
+			return GitHubChangeWorkflowEdit
+		}
+	}
+	if netAdded == 0 {
+		return GitHubChangeWorkflowEdit
+	}
+	return GitHubChangeBenignTestAddition
+}
 
 const approvalDetailsMarker = "\n---details---\n"
 
@@ -343,4 +530,38 @@ func (s *Server) enrichGitHubSummaryForApproval(ctx context.Context, rs *runStat
 	}
 	wireModel, _ := s.resolveProviderModel(p.ID, ref.Model)
 	values["pr:github_summary"] = SummarizeGitHubDiffLLM(ctx, p.Endpoint, apiKey, wireModel, ghDiff, rs.it.files, rs.it.title, rs.it.body)
+}
+
+// isBenignGitHubTestAddition checks the local git mirror for a PR's `.github/` diff and reports
+// whether it strictly passes ClassifyGitHubChangeKind == GitHubChangeBenignTestAddition.
+// Always fails closed (returns false) if the mirror or diff is unavailable or truncated.
+func (s *Server) isBenignGitHubTestAddition(ctx context.Context, it store.MergeReadyItem, ghPaths []string) bool {
+	if s.repos == nil || !s.repos.Ready(it.WorkspaceID) || it.HeadSHA == "" || len(ghPaths) == 0 {
+		return false
+	}
+	r := s.repos.Repo(it.WorkspaceID, "")
+	baseRef := strings.TrimSpace(it.BaseRef)
+	if baseRef == "" {
+		baseRef = "main"
+	}
+	baseSHA, err := r.Branch(ctx, baseRef)
+	if err != nil || baseSHA == "" {
+		baseSHA, err = r.DefaultTip(ctx)
+		if err != nil || baseSHA == "" {
+			return false
+		}
+	}
+	rawDiff, err := r.PathDiff(ctx, baseSHA, it.HeadSHA, ".github/")
+	if err != nil || strings.TrimSpace(rawDiff) == "" {
+		return false
+	}
+	var ghFiles []github.ChangedFile
+	seen := map[string]bool{}
+	for _, p := range ghPaths {
+		if strings.HasPrefix(p, ".github/") && !seen[p] {
+			seen[p] = true
+			ghFiles = append(ghFiles, github.ChangedFile{Path: p})
+		}
+	}
+	return ClassifyGitHubChangeKind(rawDiff, ghFiles) == GitHubChangeBenignTestAddition
 }
