@@ -3138,6 +3138,42 @@ func TestTentativeMergeReadyVerdictAndDashboard(t *testing.T) {
 	if !strings.Contains(ghSummary, "test_deepseek41_unified_kv.py") || !strings.Contains(ghSummary, "Benign test-list entry only") {
 		t.Fatalf("SummarizeGitHubDiff mismatch; got:\n%s", ghSummary)
 	}
+	// Duplicate ChangedFile rows must be deduplicated, and trailing-backslash moves must not report false removals.
+	dupFiles := []github.ChangedFile{
+		{Path: ".github/workflows/python-cpu.yml", Status: "modified", Additions: 2, Deletions: 1},
+		{Path: ".github/workflows/python-cpu.yml", Status: "modified", Additions: 2, Deletions: 1},
+	}
+	bsDiff := "diff --git a/.github/workflows/python-cpu.yml b/.github/workflows/python-cpu.yml\n" +
+		"--- a/.github/workflows/python-cpu.yml\n+++ b/.github/workflows/python-cpu.yml\n" +
+		"@@ -10,1 +10,2 @@\n-          tests/recipes/test_prev.py\n+          tests/recipes/test_prev.py \\\n+          tests/recipes/test_new.py\n"
+	bsSummary := SummarizeGitHubDiff(bsDiff, dupFiles, "feat: add test_new")
+	if strings.Count(bsSummary, ".github/workflows/python-cpu.yml") != 1 || !strings.Contains(bsSummary, "(`+2 -1`)") {
+		t.Fatalf("SummarizeGitHubDiff did not dedup files/counts; got:\n%s", bsSummary)
+	}
+	if !strings.Contains(bsSummary, "Adds `test_new.py`") || strings.Contains(bsSummary, "test_prev.py") || strings.Contains(bsSummary, "removes") {
+		t.Fatalf("SummarizeGitHubDiff reported noisy backslash-move diff; got:\n%s", bsSummary)
+	}
+	// SummarizeGitHubDiffLLM skips LLM for benign test-list edits and calls LLM for non-trivial workflow edits.
+	llmCalls := 0
+	ciLLMSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls++
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"- **What it does to CI:** Adds an SM120 GPU test step for MLA kernels.\n- **Why it's necessary:** Exercises the new Blackwell MLA kernel added in this PR.\n- **CI safety check:** No trigger/permission/secret/runner changes."}}]}`)
+	}))
+	t.Cleanup(ciLLMSrv.Close)
+	benignOut := SummarizeGitHubDiffLLM(context.Background(), ciLLMSrv.URL+"/v1", "k", "m", bsDiff, dupFiles, "feat: add test_new", "")
+	if llmCalls != 0 || !strings.Contains(benignOut, "Benign test-list entry only") {
+		t.Fatalf("benign diff must not invoke LLM (calls=%d): %s", llmCalls, benignOut)
+	}
+	nonTrivialDiff := "diff --git a/.github/workflows/gpu-tests.yml b/.github/workflows/gpu-tests.yml\n" +
+		"--- a/.github/workflows/gpu-tests.yml\n+++ b/.github/workflows/gpu-tests.yml\n" +
+		"@@ -20,0 +21,2 @@\n+      - name: Run SM120 MLA tests\n+        run: pytest tests/mla_cuda.py\n"
+	nonTrivialOut := SummarizeGitHubDiffLLM(context.Background(), ciLLMSrv.URL+"/v1", "k", "m", nonTrivialDiff,
+		[]github.ChangedFile{{Path: ".github/workflows/gpu-tests.yml", Status: "modified", Additions: 2, Deletions: 0}},
+		"feat: blackwell MLA", "Adds SM120 MLA kernel")
+	if llmCalls != 1 || !strings.Contains(nonTrivialOut, "Adds an SM120 GPU test step") {
+		t.Fatalf("non-trivial diff should invoke LLM once (calls=%d); got:\n%s", llmCalls, nonTrivialOut)
+	}
 	apRunID, err := e.st.StartWorkflowRun(store.WorkflowRun{
 		WorkspaceID: ws.ID, Kind: workflow.PR, EventNode: "ev1", Item: 558, HeadSHA: shaFull,
 		Graph: `{"nodes":[{"id":"prcigatappr1","type":"approval","name":"Approve CI / Workflow Edit"}]}`, Status: "running",

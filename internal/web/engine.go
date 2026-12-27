@@ -1375,6 +1375,7 @@ func (s *Server) runStep(rs *runState, n workflow.Node, sources []source, tags, 
 		if err != nil {
 			return stepOutcome{err: err}
 		}
+		s.enrichGitHubSummaryForApproval(ctx, rs, []string{a.Request, a.Question}, values)
 		return s.approvalStep(ctx, rs, n, a, strings.TrimSpace(workflow.Render(a.Request, values)), strings.TrimSpace(workflow.Render(a.Question, values)))
 	case workflow.ExternalReview:
 		er, err := workflow.SettingsOf(n, workflow.DefaultExternalReview(kind))

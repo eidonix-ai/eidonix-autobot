@@ -1364,6 +1364,7 @@ Case File:
 func wireCIApprovalGateCmd(args []string) error {
 	fs := flag.NewFlagSet("wire-ci-approval-gate", flag.ExitOnError)
 	db := dbFlag(fs)
+	keyFile := fs.String("key", "", "file holding the hex key for unsealing provider API keys (default: DB.key)")
 	routeBacklog := fs.Bool("route-backlog", false, "also route already-reviewed fresh Ready-To-Merge PRs touching .github/* into Decisions Needed")
 	refreshPending := fs.Bool("refresh-pending", false, "update pending Approve CI / Workflow Edit cards with plain-English CI summary and collapsible .github/* diff drawer")
 	fs.Parse(args)
@@ -1372,6 +1373,16 @@ func wireCIApprovalGateCmd(args []string) error {
 		return err
 	}
 	defer st.Close()
+	if *refreshPending {
+		if key, kerr := loadKey(*keyFile, *db); kerr == nil {
+			_ = st.UseKey(key)
+		} else {
+			log.Printf("warning: could not load encryption key (%v); non-trivial CI diffs will use deterministic summary", kerr)
+		}
+		if trusted, terr := st.TrustedHosts(); terr == nil {
+			netguard.SetTrusted(trusted)
+		}
+	}
 	admin, err := firstAdmin(st)
 	if err != nil {
 		return err
@@ -1511,6 +1522,56 @@ func wireCIApprovalGateCmd(args []string) error {
 		if err != nil {
 			return err
 		}
+		type llmCfg struct {
+			endpoint string
+			apiKey   string
+			model    string
+		}
+		wsLLM := map[int64]llmCfg{}
+		resolveWSLLM := func(wsID int64) llmCfg {
+			if cfg, ok := wsLLM[wsID]; ok {
+				return cfg
+			}
+			var cfg llmCfg
+			avail, err := st.AvailableModels(wsID)
+			if err == nil {
+				// Pick a fast, direct (non-tunnel) OpenAI-compatible provider lent to this workspace.
+				// Prefer deepseek-4.1-flash / glm-5.3 / gemini over heavy models.
+				bestScore := -1
+				var chosen *store.AvailableModel
+				for i := range avail {
+					a := &avail[i]
+					if a.IsTunnel || a.Kind != store.KindOpenAI {
+						continue
+					}
+					low := strings.ToLower(a.Model)
+					score := 1
+					switch {
+					case strings.Contains(low, "deepseek-4.1-flash"):
+						score = 5
+					case strings.Contains(low, "glm-5.3"):
+						score = 4
+					case strings.Contains(low, "flash"):
+						score = 3
+					case strings.Contains(low, "gemini"):
+						score = 2
+					}
+					if score > bestScore {
+						bestScore = score
+						chosen = a
+					}
+				}
+				if chosen != nil {
+					if p, perr := st.Provider(chosen.ProviderID); perr == nil && p.Endpoint != "" {
+						k, _ := st.ProviderKey(chosen.ProviderID)
+						cfg = llmCfg{endpoint: p.Endpoint, apiKey: k, model: chosen.Model}
+						fmt.Printf("workspace %d: using %s (%s) for non-trivial CI diff summaries\n", wsID, chosen.Model, p.Name)
+					}
+				}
+			}
+			wsLLM[wsID] = cfg
+			return cfg
+		}
 		reposRoot := filepath.Join(filepath.Dir(*db), "repos")
 		refreshed := 0
 		for _, ap := range pending {
@@ -1521,10 +1582,14 @@ func wireCIApprovalGateCmd(args []string) error {
 			if err != nil || it == nil {
 				continue
 			}
-			_ = st.EnrichMergeReadyItem(it)
+			if len(it.Files) == 0 {
+				_ = st.EnrichMergeReadyItem(it)
+			}
 			var ghFiles []github.ChangedFile
+			seenGH := map[string]bool{}
 			for _, f := range it.Files {
-				if strings.HasPrefix(f.Path, ".github/") {
+				if strings.HasPrefix(f.Path, ".github/") && !seenGH[f.Path] {
+					seenGH[f.Path] = true
 					ghFiles = append(ghFiles, github.ChangedFile{
 						Path: f.Path, Status: f.Status, Additions: f.Additions, Deletions: f.Deletions,
 					})
@@ -1546,13 +1611,27 @@ func wireCIApprovalGateCmd(args []string) error {
 				}
 			}
 			ghDiff := web.ExtractGitHubDiff(rawDiff, ghFiles, 6000)
-			summary := web.SummarizeGitHubDiff(ghDiff, ghFiles, it.Title)
+			summary := ""
+			mode := "deterministic"
+			if web.IsBenignGitHubTestListDiff(ghDiff, ghFiles, it.Title) {
+				summary = web.SummarizeGitHubDiff(ghDiff, ghFiles, it.Title)
+			} else {
+				cfg := resolveWSLLM(ap.WorkspaceID)
+				ctxText := it.ExploreSummary
+				if ctxText == "" {
+					ctxText = it.ValueProp
+				}
+				if cfg.endpoint != "" {
+					mode = "llm:" + cfg.model
+				}
+				summary = web.SummarizeGitHubDiffLLM(context.Background(), cfg.endpoint, cfg.apiKey, cfg.model, ghDiff, ghFiles, it.Title, ctxText)
+			}
 			newReq := summary + "\n\n---details---\n```diff\n" + ghDiff + "\n```"
 			if err := st.UpdateApprovalRequest(ap.ApprovalID, newReq); err != nil {
 				return fmt.Errorf("refresh approval #%d: %w", ap.ApprovalID, err)
 			}
 			refreshed++
-			fmt.Printf("refreshed pending CI approval #%d (%s#%d, diff=%dB)\n", ap.ApprovalID, ap.WorkspaceName, ap.ItemNumber, len(ghDiff))
+			fmt.Printf("refreshed pending CI approval #%d (%s#%d, diff=%dB, mode=%s)\n", ap.ApprovalID, ap.WorkspaceName, ap.ItemNumber, len(ghDiff), mode)
 		}
 		fmt.Printf("refreshed %d pending CI approval card(s)\n", refreshed)
 	}

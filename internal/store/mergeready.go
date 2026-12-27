@@ -478,7 +478,8 @@ func (s *Store) MergeReadyPR(workspaceID int64, number int) (*MergeReadyItem, er
 // scratchpads, published Value Proposition link, reviewed models, and test results) for one PR.
 // Called ONLY on PRs that will actually be displayed or alerted.
 func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
-	// 1. Touched files (ordered by largest diff first).
+	// 1. Touched files (ordered by largest diff first); reset first so repeated calls stay idempotent.
+	it.Files = nil
 	frows, err := s.ro().Query(`SELECT path, status, additions, deletions FROM item_files
 		WHERE workspace_id = ? AND number = ? ORDER BY (additions + deletions) DESC, path ASC`, it.WorkspaceID, it.Number)
 	if err == nil {
