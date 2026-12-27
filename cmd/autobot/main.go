@@ -15,6 +15,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -1364,6 +1365,7 @@ func wireCIApprovalGateCmd(args []string) error {
 	fs := flag.NewFlagSet("wire-ci-approval-gate", flag.ExitOnError)
 	db := dbFlag(fs)
 	routeBacklog := fs.Bool("route-backlog", false, "also route already-reviewed fresh Ready-To-Merge PRs touching .github/* into Decisions Needed")
+	refreshPending := fs.Bool("refresh-pending", false, "update pending Approve CI / Workflow Edit cards with plain-English CI summary and collapsible .github/* diff drawer")
 	fs.Parse(args)
 	st, err := store.Open(*db)
 	if err != nil {
@@ -1388,7 +1390,7 @@ func wireCIApprovalGateCmd(args []string) error {
 		Match: "all",
 		Files: ".github/*",
 	})
-	apprReq := "This PR modifies GitHub Actions / `.github/*` files and needs maintainer sign-off before entering Merge Queue & CI approval.\n\n{touches_ci_github}\n\nChanged files:\n{pr:files}\n\n[[input.report|Full Review Report]] · [[case|Case File]]"
+	apprReq := "{pr:github_summary}\n\n---details---\n```diff\n{pr:github_diff}\n```\n\n[[input.report|Full Review Report]] · [[case|Case File]]"
 	apprQ := "Approve this PR's `.github/*` workflow/CI changes to enter Merge Queue & CI approval?"
 	apprSettings, _ := json.Marshal(workflow.ApprovalSettings{
 		Request:  apprReq,
@@ -1409,10 +1411,13 @@ func wireCIApprovalGateCmd(args []string) error {
 			return fmt.Errorf("%s/pr: unmarshal: %w", ws.Name, err)
 		}
 		hasCond, hasJnc, hasMQ := false, false, false
+		apprIdx := -1
 		for i := range g.Nodes {
 			switch g.Nodes[i].ID {
 			case condID:
 				hasCond = true
+			case apprID:
+				apprIdx = i
 			case jncID:
 				hasJnc = true
 			case mqID:
@@ -1420,6 +1425,31 @@ func wireCIApprovalGateCmd(args []string) error {
 			}
 		}
 		if hasCond {
+			if apprIdx >= 0 && !strings.Contains(string(g.Nodes[apprIdx].Settings), "{pr:github_summary}") {
+				snap, err := st.SaveWorkflowSnapshot(ws.ID, workflow.PR, fmt.Sprintf("Pre-CI-Summary-Drawer v%d", wf.Version),
+					"Backup before upgrading Approve CI / Workflow Edit card to plain-English CI summary + collapsible diff drawer", wf.Graph, wf.Version, admin)
+				if err != nil {
+					return fmt.Errorf("%s/pr: archive snapshot: %w", ws.Name, err)
+				}
+				g.Nodes[apprIdx].Settings = apprSettings
+				if err := g.Check(workflow.PR); err != nil {
+					return fmt.Errorf("%s/pr: graph check failed: %w", ws.Name, err)
+				}
+				if err := g.CheckNodeTemplates(workflow.PR, apprID, apprReq, apprQ); err != nil {
+					return fmt.Errorf("%s/pr: approval template check failed: %w", ws.Name, err)
+				}
+				out, err := json.Marshal(g)
+				if err != nil {
+					return err
+				}
+				newVer, err := st.SaveWorkflow(ws.ID, workflow.PR, wf.Version, string(out), admin)
+				if err != nil {
+					return fmt.Errorf("%s/pr: save failed: %w", ws.Name, err)
+				}
+				liveGraph[ws.ID] = string(out)
+				fmt.Printf("upgraded CI approval card on %s/pr: archived snapshot #%d, v%d -> v%d\n", ws.Name, snap.ID, wf.Version, newVer)
+				continue
+			}
 			liveGraph[ws.ID] = wf.Graph
 			fmt.Printf("%s/pr: already wired (%s present at v%d)\n", ws.Name, condID, wf.Version)
 			continue
@@ -1474,6 +1504,57 @@ func wireCIApprovalGateCmd(args []string) error {
 		}
 		liveGraph[ws.ID] = string(out)
 		fmt.Printf("wired CI approval gate on %s/pr: archived snapshot #%d, v%d -> v%d\n", ws.Name, snap.ID, wf.Version, newVer)
+	}
+
+	if *refreshPending {
+		pending, err := st.PendingApprovalsForWorkspaces(wsIDs)
+		if err != nil {
+			return err
+		}
+		reposRoot := filepath.Join(filepath.Dir(*db), "repos")
+		refreshed := 0
+		for _, ap := range pending {
+			if ap.NodeID != apprID {
+				continue
+			}
+			it, err := st.MergeReadyPR(ap.WorkspaceID, ap.ItemNumber)
+			if err != nil || it == nil {
+				continue
+			}
+			_ = st.EnrichMergeReadyItem(it)
+			var ghFiles []github.ChangedFile
+			for _, f := range it.Files {
+				if strings.HasPrefix(f.Path, ".github/") {
+					ghFiles = append(ghFiles, github.ChangedFile{
+						Path: f.Path, Status: f.Status, Additions: f.Additions, Deletions: f.Deletions,
+					})
+				}
+			}
+			mirror := filepath.Join(reposRoot, fmt.Sprintf("%d.git", ap.WorkspaceID))
+			baseRef := strings.TrimSpace(it.BaseRef)
+			if baseRef == "" {
+				baseRef = "main"
+			}
+			rawDiff := ""
+			if it.HeadSHA != "" {
+				for _, baseSpec := range []string{"refs/heads/" + baseRef, "refs/remotes/origin/" + baseRef, baseRef} {
+					cmd := exec.Command("git", "-C", mirror, "diff", "--no-color", baseSpec+"..."+it.HeadSHA, "--", ".github/")
+					if out, derr := cmd.Output(); derr == nil && len(out) > 0 {
+						rawDiff = string(out)
+						break
+					}
+				}
+			}
+			ghDiff := web.ExtractGitHubDiff(rawDiff, ghFiles, 6000)
+			summary := web.SummarizeGitHubDiff(ghDiff, ghFiles, it.Title)
+			newReq := summary + "\n\n---details---\n```diff\n" + ghDiff + "\n```"
+			if err := st.UpdateApprovalRequest(ap.ApprovalID, newReq); err != nil {
+				return fmt.Errorf("refresh approval #%d: %w", ap.ApprovalID, err)
+			}
+			refreshed++
+			fmt.Printf("refreshed pending CI approval #%d (%s#%d, diff=%dB)\n", ap.ApprovalID, ap.WorkspaceName, ap.ItemNumber, len(ghDiff))
+		}
+		fmt.Printf("refreshed %d pending CI approval card(s)\n", refreshed)
 	}
 
 	if !*routeBacklog {

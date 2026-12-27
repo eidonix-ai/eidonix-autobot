@@ -625,7 +625,7 @@ Head commit: {pr:head_sha}
 				Files: ".github/*",
 			})},
 			{ID: "prcigatappr1", Type: Approval, Name: "Approve CI / Workflow Edit", X: 4000, Y: -40, Settings: mustRaw(ApprovalSettings{
-				Request:  "This PR modifies GitHub Actions / `.github/*` files and needs maintainer sign-off before entering Merge Queue & CI approval.\n\n{touches_ci_github}\n\nChanged files:\n{pr:files}\n\n[[input.report|Full Review Report]] · [[case|Case File]]",
+				Request:  "{pr:github_summary}\n\n---details---\n```diff\n{pr:github_diff}\n```\n\n[[input.report|Full Review Report]] · [[case|Case File]]",
 				Question: "Approve this PR's `.github/*` workflow/CI changes to enter Merge Queue & CI approval?",
 				Hours:    168,
 			})},

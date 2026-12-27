@@ -92,6 +92,12 @@ func (s *Store) RunApprovals(run int64) (map[string]*Approval, error) {
 	return out, nil
 }
 
+// UpdateApprovalRequest updates the rendered request text of a pending approval.
+func (s *Store) UpdateApprovalRequest(id int64, request string) error {
+	_, err := s.db.Exec(`UPDATE approvals SET request = ? WHERE id = ? AND status = 'pending'`, request, id)
+	return err
+}
+
 // SetApprovalMessage records where a request was posted on Discord.
 func (s *Store) SetApprovalMessage(id int64, channel, message string) error {
 	_, err := s.db.Exec(`UPDATE approvals SET channel = ?, message = ? WHERE id = ?`, channel, message, id)

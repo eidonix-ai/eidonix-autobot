@@ -3118,4 +3118,47 @@ func TestTentativeMergeReadyVerdictAndDashboard(t *testing.T) {
 			t.Errorf("compacted %s too long (%d chars): %q", name, len(val), val)
 		}
 	}
+
+	// Verify ExtractGitHubDiff, SummarizeGitHubDiff, and Pending Decisions collapsible drawer rendering.
+	fullDiff := "diff --git a/.github/workflows/python-cpu.yml b/.github/workflows/python-cpu.yml\n" +
+		"--- a/.github/workflows/python-cpu.yml\n+++ b/.github/workflows/python-cpu.yml\n" +
+		"@@ -10,0 +11 @@\n+          tests/recipes/test_deepseek41_unified_kv.py\n" +
+		"diff --git a/hyperflare_recipes/recipes/deepseek41/decoder.py b/hyperflare_recipes/recipes/deepseek41/decoder.py\n" +
+		"--- a/hyperflare_recipes/recipes/deepseek41/decoder.py\n+++ b/hyperflare_recipes/recipes/deepseek41/decoder.py\n" +
+		"@@ -1,1 +1,2 @@\n+x = 1\n"
+	ghFiles := []github.ChangedFile{
+		{Path: ".github/workflows/python-cpu.yml", Status: "modified", Additions: 1, Deletions: 0},
+		{Path: "hyperflare_recipes/recipes/deepseek41/decoder.py", Status: "modified", Additions: 1, Deletions: 0},
+	}
+	ghDiff := ExtractGitHubDiff(fullDiff, ghFiles, 6000)
+	if !strings.Contains(ghDiff, "test_deepseek41_unified_kv.py") || strings.Contains(ghDiff, "decoder.py") {
+		t.Fatalf("ExtractGitHubDiff must keep only .github/* diff; got:\n%s", ghDiff)
+	}
+	ghSummary := SummarizeGitHubDiff(ghDiff, ghFiles, "feat(deepseek41): unified kv")
+	if !strings.Contains(ghSummary, "test_deepseek41_unified_kv.py") || !strings.Contains(ghSummary, "Benign test-list entry only") {
+		t.Fatalf("SummarizeGitHubDiff mismatch; got:\n%s", ghSummary)
+	}
+	apRunID, err := e.st.StartWorkflowRun(store.WorkflowRun{
+		WorkspaceID: ws.ID, Kind: workflow.PR, EventNode: "ev1", Item: 558, HeadSHA: shaFull,
+		Graph: `{"nodes":[{"id":"prcigatappr1","type":"approval","name":"Approve CI / Workflow Edit"}]}`, Status: "running",
+	}, []string{"prcigatappr1"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apReq := ghSummary + "\n\n---details---\n```diff\n" + ghDiff + "\n```\n"
+	if _, err := e.st.OpenApproval(apRunID, "prcigatappr1", apReq, "Approve CI edit?", time.Now().Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	_, decHTML := c.get("/merge-ready?show=decisions")
+	for _, want := range []string{
+		"What it does to CI:",
+		"Benign test-list entry only",
+		"<details class=\"dec-details\">",
+		"View .github/* diff",
+		"test_deepseek41_unified_kv.py",
+	} {
+		if !strings.Contains(decHTML, want) {
+			t.Errorf("decisions HTML missing %q", want)
+		}
+	}
 }

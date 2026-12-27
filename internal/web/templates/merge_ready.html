@@ -144,7 +144,17 @@
         </div>
       </header>
       <div class="dec-card-body">
-        {{.RequestHTML}}
+        <div class="dec-exec">
+          <div class="dec-exec-block dec-exec-essence">
+            <div class="dec-essence">{{.RequestHTML}}</div>
+          </div>
+        </div>
+        {{if .DetailsHTML}}
+        <details class="dec-details">
+          <summary>{{if .DetailsLabel}}{{.DetailsLabel}}{{else}}View details{{end}}</summary>
+          <div class="dec-details-body markdown">{{.DetailsHTML}}</div>
+        </details>
+        {{end}}
         {{if .Question}}<p class="dec-question"><strong>{{.Question}}</strong></p>{{end}}
       </div>
       <form method="post" action="{{.DecideURL}}" class="dec-form" data-dec-async>

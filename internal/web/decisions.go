@@ -41,6 +41,8 @@ type pendingApprovalCard struct {
 	Author        string
 	NodeName      string
 	RequestHTML   template.HTML
+	DetailsHTML   template.HTML
+	DetailsLabel  string
 	Question      string
 	PRURL         string
 	CaseURL       string

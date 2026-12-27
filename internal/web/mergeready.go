@@ -2661,6 +2661,11 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 			if ap.ItemKind == "issue" {
 				prURL = fmt.Sprintf("https://github.com/%s/issues/%d", ap.WorkspaceName, ap.ItemNumber)
 			}
+			reqSummary, reqDetails := splitApprovalRequest(ap.Request)
+			detailsLabel := "View details"
+			if strings.Contains(reqDetails, "```diff") || strings.Contains(reqDetails, "diff --git") {
+				detailsLabel = "View .github/* diff & details"
+			}
 			pendingApprovalCards = append(pendingApprovalCards, pendingApprovalCard{
 				ApprovalID:    ap.ApprovalID,
 				RunID:         ap.RunID,
@@ -2673,7 +2678,9 @@ func (s *Server) renderMergeReady(w http.ResponseWriter, r *http.Request, single
 				ItemTitle:     ap.ItemTitle,
 				Author:        ap.ItemAuthor,
 				NodeName:      ap.NodeName,
-				RequestHTML:   s.renderMarkdownSafe(ap.Request),
+				RequestHTML:   s.renderMarkdownSafe(reqSummary),
+				DetailsHTML:   s.renderMarkdownSafe(reqDetails),
+				DetailsLabel:  detailsLabel,
 				Question:      ap.Question,
 				PRURL:         prURL,
 				CaseURL:       fmt.Sprintf("%s/cases/%d", ws.Path(), ap.ItemNumber),

@@ -172,10 +172,11 @@ func (it *item) values(ws *store.Workspace) map[string]string {
 	v := map[string]string{"repo": ws.Name}
 	n := strconv.Itoa(it.number)
 	if workflow.IsPRKind(it.kind) {
-		diff := it.diff
-		if diff == "" {
-			diff = github.Diff(it.files)
+		rawDiff := it.diff
+		if rawDiff == "" {
+			rawDiff = github.Diff(it.files)
 		}
+		diff := rawDiff
 		if len(diff) > maxDiff {
 			diff = strings.ToValidUTF8(diff[:maxDiff], "") + "\n[the diff goes on; read the rest with the pr_diff tool]"
 		}
@@ -193,6 +194,9 @@ func (it *item) values(ws *store.Workspace) map[string]string {
 		}
 		v["pr:labels"] = strings.Join(it.labels, ", ")
 		v["pr:diff"], v["pr:files"] = diff, strings.Join(files, "\n")
+		ghDiff := ExtractGitHubDiff(rawDiff, it.files, 6000)
+		v["pr:github_diff"] = ghDiff
+		v["pr:github_summary"] = SummarizeGitHubDiff(ghDiff, it.files, it.title)
 	} else {
 		v["issue"], v["issue:number"], v["issue:title"], v["issue:body"], v["issue:author"] = it.url, n, it.title, it.body, it.author
 		v["issue:labels"] = strings.Join(it.labels, ", ")
