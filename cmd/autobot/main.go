@@ -96,6 +96,8 @@ func main() {
 		err = wireOwnerDecisionCmd(os.Args[2:])
 	case "wire-ci-approval-gate":
 		err = wireCIApprovalGateCmd(os.Args[2:])
+	case "wire-charter-exemption":
+		err = wireCharterExemptionCmd(os.Args[2:])
 	case "sync-tentative-merge-ready":
 		err = syncTentativeMergeReadyCmd(os.Args[2:])
 	case "revert-overview-section":
@@ -2061,6 +2063,192 @@ func syncTentativeMergeReadyCmd(args []string) error {
 			ws.Name, num, it.HeadSHA[:min(7, len(it.HeadSHA))], runID, srcRun.ID)
 	}
 	fmt.Printf("regrade complete: queued %d PR(s)\n", queued)
+	return nil
+}
+
+// wireCharterExemptionCmd wires a deterministic canvas Condition ("Exempt from Charter Gate?")
+// between Value Proposition (k9k6c0o8s4zf) and Decide Value (v4tbavlof7y0) so repo owners,
+// GitHub members/collaborators, configured core maintainers, and any PR with an already-approved
+// Bypass Low Value Review proceed directly to code review without ever being halted by Decide Value.
+func wireCharterExemptionCmd(args []string) error {
+	fs := flag.NewFlagSet("wire-charter-exemption", flag.ExitOnError)
+	db := dbFlag(fs)
+	maintainers := fs.String("maintainers", "", "comma-separated GitHub handles exempt from the Charter/Value gate (handles private org membership)")
+	unblockPending := fs.Bool("unblock-pending", false, "auto-approve currently pending Bypass Low Value Review cards that satisfy the new exemption condition")
+	fs.Parse(args)
+
+	st, err := store.Open(*db)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	admin, err := firstAdmin(st)
+	if err != nil {
+		return err
+	}
+	wss, err := st.Workspaces(admin)
+	if err != nil {
+		return err
+	}
+
+	const (
+		vpID     = "k9k6c0o8s4zf"
+		exemptID = "prvalexempt1"
+		decID    = "v4tbavlof7y0"
+		jncID    = "mbjimr8t3g73"
+		bypassID = "7j8n1i45r2bf"
+	)
+	rules := []workflow.TagRule{}
+	if m := strings.TrimSpace(*maintainers); m != "" {
+		rules = append(rules, workflow.TagRule{Tag: "pr:author", Op: "in", Value: m})
+	}
+	rules = append(rules, workflow.TagRule{Tag: "bypass_low_value_review", Op: "contains", Value: "Approved"})
+	condCfg := workflow.ConditionSettings{
+		Match:    "any",
+		Author:   "member",
+		TagRules: rules,
+	}
+	if err := condCfg.Check(workflow.PR); err != nil {
+		return fmt.Errorf("invalid exemption condition: %w", err)
+	}
+	condRaw, _ := json.Marshal(condCfg)
+	const vpNote = "Core maintainer exemption: Repo owners and core maintainers define and maintain project direction — they are exempt from Charter Non-Goal rejection. Summarize their PR's value accurately and never rate their PR 'Not worth it'."
+
+	wsIDs := make([]int64, 0, len(wss))
+	for _, ws := range wss {
+		wsIDs = append(wsIDs, ws.ID)
+		wf, err := st.Workflow(ws.ID, workflow.PR)
+		if err != nil || !wf.Live || wf.Graph == "" {
+			continue
+		}
+		var g workflow.Graph
+		if err := json.Unmarshal([]byte(wf.Graph), &g); err != nil {
+			return fmt.Errorf("%s/pr: unmarshal: %w", ws.Name, err)
+		}
+		vpIdx, exemptIdx := -1, -1
+		hasDec, hasJnc := false, false
+		for i := range g.Nodes {
+			switch g.Nodes[i].ID {
+			case vpID:
+				vpIdx = i
+			case exemptID:
+				exemptIdx = i
+			case decID:
+				hasDec = true
+			case jncID:
+				hasJnc = true
+			}
+		}
+		if vpIdx < 0 || !hasDec || !hasJnc {
+			fmt.Printf("%s/pr: skipped (missing value prop / decide value / review junction)\n", ws.Name)
+			continue
+		}
+		snap, err := st.SaveWorkflowSnapshot(ws.ID, workflow.PR, fmt.Sprintf("Pre-Charter-Exemption v%d", wf.Version),
+			"Backup before wiring core-maintainer & prior-bypass exemption before Decide Value", wf.Graph, wf.Version, admin)
+		if err != nil {
+			return fmt.Errorf("%s/pr: archive snapshot: %w", ws.Name, err)
+		}
+		if exemptIdx >= 0 {
+			g.Nodes[exemptIdx].Name = "Exempt from Charter Gate?"
+			g.Nodes[exemptIdx].Settings = condRaw
+		} else {
+			g.Nodes = append(g.Nodes, workflow.Node{
+				ID:       exemptID,
+				Type:     workflow.Condition,
+				Name:     "Exempt from Charter Gate?",
+				X:        230,
+				Y:        -270,
+				Settings: condRaw,
+			})
+		}
+		// Update Value Proposition instruction so it does not rate core maintainer PRs "Not worth it".
+		var vpSet workflow.AgentSettings
+		if err := json.Unmarshal(g.Nodes[vpIdx].Settings, &vpSet); err == nil && !strings.Contains(vpSet.Instruction, "Core maintainer exemption:") {
+			if idx := strings.Index(vpSet.Instruction, "\n## Project Charter"); idx >= 0 {
+				vpSet.Instruction = vpSet.Instruction[:idx] + "\n\n" + vpNote + vpSet.Instruction[idx:]
+			} else {
+				vpSet.Instruction = strings.TrimRight(vpSet.Instruction, "\n") + "\n\n" + vpNote
+			}
+			if raw, merr := json.Marshal(vpSet); merr == nil {
+				g.Nodes[vpIdx].Settings = raw
+			}
+		}
+		// Rewire k9k6c0o8s4zf.out -> prvalexempt1.in, prvalexempt1.yes -> mbjimr8t3g73.in, prvalexempt1.no -> v4tbavlof7y0.in.
+		var keptLinks []workflow.Link
+		for _, lk := range g.Links {
+			if lk.From == vpID && lk.To == decID {
+				continue
+			}
+			if lk.From == exemptID || lk.To == exemptID {
+				continue
+			}
+			keptLinks = append(keptLinks, lk)
+		}
+		keptLinks = append(keptLinks,
+			workflow.Link{From: vpID, Out: "out", To: exemptID, In: "in"},
+			workflow.Link{From: exemptID, Out: "yes", To: jncID, In: "in"},
+			workflow.Link{From: exemptID, Out: "no", To: decID, In: "in"},
+		)
+		g.Links = keptLinks
+		if err := g.Check(workflow.PR); err != nil {
+			return fmt.Errorf("%s/pr: graph check failed: %w", ws.Name, err)
+		}
+		out, err := json.Marshal(g)
+		if err != nil {
+			return err
+		}
+		newVer, err := st.SaveWorkflow(ws.ID, workflow.PR, wf.Version, string(out), admin)
+		if err != nil {
+			return fmt.Errorf("%s/pr: save failed: %w", ws.Name, err)
+		}
+		fmt.Printf("wired charter exemption on %s/pr: archived snapshot #%d, v%d -> v%d\n", ws.Name, snap.ID, wf.Version, newVer)
+	}
+
+	if !*unblockPending {
+		return nil
+	}
+	pending, err := st.PendingApprovalsForWorkspaces(wsIDs)
+	if err != nil {
+		return err
+	}
+	unblocked, kept := 0, 0
+	for _, ap := range pending {
+		if ap.NodeID != bypassID {
+			continue
+		}
+		author := ap.ItemAuthor
+		assoc := ""
+		if it, ierr := st.MergeReadyPR(ap.WorkspaceID, ap.ItemNumber); ierr == nil && it != nil {
+			if author == "" {
+				author = it.Author
+			}
+			assoc = it.Association
+		}
+		tags := map[string]string{"pr:author": author}
+		if cs, cerr := st.CaseByNumber(ap.WorkspaceID, ap.ItemNumber); cerr == nil && cs != nil {
+			if vals, verr := st.CaseValues(cs.UUID); verr == nil {
+				for k, v := range vals {
+					tags[k] = v
+				}
+			}
+		}
+		ok, notes := condCfg.Holds(workflow.ItemFacts{Author: author, Association: assoc, Tags: tags})
+		if ok {
+			decided, derr := st.Decide(ap.ApprovalID, "approved", "autobot (core maintainer / prior bypass)", "cli")
+			if derr != nil {
+				return fmt.Errorf("unblock approval #%d: %w", ap.ApprovalID, derr)
+			}
+			if decided {
+				unblocked++
+				fmt.Printf("unblocked pending bypass #%d (%s#%d by %s, run=%d): %s\n",
+					ap.ApprovalID, ap.WorkspaceName, ap.ItemNumber, author, ap.RunID, strings.Join(notes, "; "))
+			}
+		} else {
+			kept++
+			fmt.Printf("kept pending bypass #%d (%s#%d by %s)\n", ap.ApprovalID, ap.WorkspaceName, ap.ItemNumber, author)
+		}
+	}
+	fmt.Printf("unblocked %d pending bypass approval(s), kept %d\n", unblocked, kept)
 	return nil
 }
 

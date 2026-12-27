@@ -16,7 +16,7 @@ const (
 )
 
 // TagRule checks one output or built-in tag against an operator in a Condition block.
-// Supported ops: "is_set", "is_empty", "contains", "not_contains", "equals", "not_equals", "starts_with".
+// Supported ops: "is_set", "is_empty", "contains", "not_contains", "equals", "not_equals", "starts_with", "in", "not_in".
 type TagRule struct {
 	Tag   string `json:"tag"`
 	Op    string `json:"op"`
@@ -108,7 +108,7 @@ func ParseTagRules(raw string) ([]TagRule, error) {
 
 func validTagOp(op string) bool {
 	switch op {
-	case "", "contains", "not_contains", "equals", "not_equals", "starts_with", "is_set", "is_empty":
+	case "", "contains", "not_contains", "equals", "not_equals", "starts_with", "in", "not_in", "is_set", "is_empty":
 		return true
 	}
 	return false
@@ -161,9 +161,9 @@ func (s ConditionSettings) Check(kind string) error {
 			return errors.New("the tag is a lower-case word, tag.part, or built-in tag, such as value_proposition.report or run:trigger")
 		}
 		if !validTagOp(r.Op) {
-			return fmt.Errorf("unknown tag operator %q: use is_set, is_empty, contains, not_contains, equals, not_equals, or starts_with", r.Op)
+			return fmt.Errorf("unknown tag operator %q: use is_set, is_empty, contains, not_contains, equals, not_equals, starts_with, in, or not_in", r.Op)
 		}
-		if (r.Op == "not_contains" || r.Op == "equals" || r.Op == "not_equals" || r.Op == "starts_with") && r.Value == "" {
+		if (r.Op == "not_contains" || r.Op == "equals" || r.Op == "not_equals" || r.Op == "starts_with" || r.Op == "in" || r.Op == "not_in") && strings.TrimSpace(r.Value) == "" {
 			return fmt.Errorf("tag rule {%s} %s needs a value", r.Tag, r.Op)
 		}
 	}
@@ -277,6 +277,19 @@ func (s ConditionSettings) Holds(f ItemFacts) (bool, []string) {
 		if op == "" {
 			op = "contains"
 		}
+		inList := func(val, list string) bool {
+			v := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(val)), "@")
+			if v == "" {
+				return false
+			}
+			for _, item := range strings.Split(list, ",") {
+				c := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(item)), "@")
+				if c != "" && c == v {
+					return true
+				}
+			}
+			return false
+		}
 		switch op {
 		case "is_set":
 			rule(trimmed != "", "{"+r.Tag+"} is set")
@@ -290,6 +303,10 @@ func (s ConditionSettings) Holds(f ItemFacts) (bool, []string) {
 			rule(!strings.EqualFold(trimmed, strings.TrimSpace(r.Value)), "{"+r.Tag+"} does not equal “"+r.Value+"”")
 		case "starts_with":
 			rule(strings.HasPrefix(strings.ToLower(trimmed), strings.ToLower(strings.TrimSpace(r.Value))), "{"+r.Tag+"} starts with “"+r.Value+"”")
+		case "in":
+			rule(inList(trimmed, r.Value), "{"+r.Tag+"} is in “"+r.Value+"”")
+		case "not_in":
+			rule(!inList(trimmed, r.Value), "{"+r.Tag+"} is not in “"+r.Value+"”")
 		default:
 			rule(strings.Contains(strings.ToLower(raw), strings.ToLower(r.Value)), "{"+r.Tag+"} contains “"+r.Value+"”")
 		}

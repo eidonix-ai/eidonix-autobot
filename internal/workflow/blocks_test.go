@@ -42,11 +42,17 @@ func TestConditionHolds(t *testing.T) {
 }
 
 func TestConditionTagRulesAndRetag(t *testing.T) {
-	f := ItemFacts{Tags: map[string]string{
-		"value_proposition.report": "Strong fit",
-		"decide_value":             "yes\nyes: 99.6%",
-		"empty_tag":                "   ",
-	}}
+	f := ItemFacts{
+		Author:      "lukealonso",
+		Association: "CONTRIBUTOR",
+		Tags: map[string]string{
+			"pr:author":                "lukealonso",
+			"value_proposition.report": "Strong fit",
+			"decide_value":             "yes\nyes: 99.6%",
+			"bypass_low_value_review":  "Approved by luke on Autobot, Dec 27, 2026 1:00 PM ET",
+			"empty_tag":                "   ",
+		},
+	}
 	for _, tc := range []struct {
 		s    ConditionSettings
 		want bool
@@ -57,6 +63,15 @@ func TestConditionTagRulesAndRetag(t *testing.T) {
 		{ConditionSettings{Match: "all", TagRules: []TagRule{{Tag: "decide_value", Op: "not_contains", Value: "obsolete"}}}, true},
 		{ConditionSettings{Match: "all", TagRules: []TagRule{{Tag: "value_proposition.report", Op: "equals", Value: "strong fit"}}}, true},
 		{ConditionSettings{Match: "all", TagRules: []TagRule{{Tag: "value_proposition.report", Op: "not_equals", Value: "low value"}}}, true},
+		{ConditionSettings{Match: "all", TagRules: []TagRule{{Tag: "pr:author", Op: "in", Value: "@LukeAlonso, yatesdr, voipmonitor"}}}, true},
+		{ConditionSettings{Match: "all", TagRules: []TagRule{{Tag: "pr:author", Op: "in", Value: "yatesdr, voipmonitor"}}}, false},
+		{ConditionSettings{Match: "all", TagRules: []TagRule{{Tag: "pr:author", Op: "not_in", Value: "yatesdr, voipmonitor"}}}, true},
+		{ConditionSettings{Match: "all", TagRules: []TagRule{{Tag: "pr:author", Op: "not_in", Value: "lukealonso, yatesdr"}}}, false},
+		// Charter exemption condition: matches private-org maintainer via `in` OR prior approved bypass.
+		{ConditionSettings{Match: "any", Author: "member", TagRules: []TagRule{
+			{Tag: "pr:author", Op: "in", Value: "lukealonso, yatesdr"},
+			{Tag: "bypass_low_value_review", Op: "contains", Value: "Approved"},
+		}}, true},
 	} {
 		if err := tc.s.Check(PR); err != nil {
 			t.Fatalf("Check(%+v): %v", tc.s, err)
@@ -64,6 +79,20 @@ func TestConditionTagRulesAndRetag(t *testing.T) {
 		if got, _ := tc.s.Holds(f); got != tc.want {
 			t.Errorf("Holds(%+v) = %v, want %v", tc.s, got, tc.want)
 		}
+	}
+	// External contributor without prior bypass must NOT satisfy charter exemption.
+	ext := ItemFacts{Author: "randomdev", Association: "FIRST_TIME_CONTRIBUTOR", Tags: map[string]string{"pr:author": "randomdev"}}
+	exemptCond := ConditionSettings{Match: "any", Author: "member", TagRules: []TagRule{
+		{Tag: "pr:author", Op: "in", Value: "lukealonso, yatesdr"},
+		{Tag: "bypass_low_value_review", Op: "contains", Value: "Approved"},
+	}}
+	if got, _ := exemptCond.Holds(ext); got {
+		t.Fatal("external contributor without prior bypass must not bypass charter gate")
+	}
+	// External contributor WITH prior approved bypass MUST persist bypass across force-pushes.
+	ext.Tags["bypass_low_value_review"] = "Approved by luke on Autobot"
+	if got, _ := exemptCond.Holds(ext); !got {
+		t.Fatal("external contributor with prior approved bypass must persist bypass on re-runs")
 	}
 
 	raw := "value_proposition.report is_set\ndecide_value starts_with yes\n"

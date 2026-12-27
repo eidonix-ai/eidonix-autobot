@@ -206,6 +206,8 @@ Use this exact structure (keep the entire report ~150-250 words — crisp and co
 
 **Verdict:** <**Worth merging** | **Worth it with changes** | **Not worth it** | **Superseded** (cite PR) | **Obsolete** (cite PR/commit)>
 
+Core maintainer exemption: Repo owners and core maintainers define and maintain project direction — they are exempt from Charter Non-Goal rejection. Summarize their PR's value accurately and never rate their PR 'Not worth it'.
+
 ## Project Charter
 {charter}
 
@@ -580,6 +582,13 @@ Head commit: {pr:head_sha}
 					{Tag: "final_review.report", Op: "is_set"},
 				},
 			})},
+			{ID: "prvalexempt1", Type: Condition, Name: "Exempt from Charter Gate?", X: 230, Y: -270, Settings: mustRaw(ConditionSettings{
+				Match:  "any",
+				Author: "member",
+				TagRules: []TagRule{
+					{Tag: "bypass_low_value_review", Op: "contains", Value: "Approved"},
+				},
+			})},
 			{ID: "opt2clsin001", Type: Classify, Name: "Classify intake", X: 64, Y: -738, Settings: mustRaw(ClassifySettings{
 				OutputTo:  "classify_intake",
 				Context:   "Pull Request #{pr:number}: {pr:title}\nAuthor: {pr:author}\nCurrent labels: {pr:labels}\n\n## Description\n{pr:body}\n\n## Intake Report\n{explore.report}",
@@ -679,7 +688,9 @@ Head commit: {pr:head_sha}
 			{From: "jcyo95wy48qz", Out: "out", To: "4vo03f55tiji", In: "in"},
 			{From: "jcyo95wy48qz", Out: "out", To: "opt2clsin001", In: "in"},
 			{From: "jcyo95wy48qz", Out: "out", To: "prvalskip001", In: "in"},
-			{From: "k9k6c0o8s4zf", Out: "out", To: "v4tbavlof7y0", In: "in"},
+			{From: "k9k6c0o8s4zf", Out: "out", To: "prvalexempt1", In: "in"},
+			{From: "prvalexempt1", Out: "yes", To: "mbjimr8t3g73", In: "in"},
+			{From: "prvalexempt1", Out: "no", To: "v4tbavlof7y0", In: "in"},
 			{From: "v4tbavlof7y0", Out: "yes", To: "mbjimr8t3g73", In: "in"},
 			{From: "v4tbavlof7y0", Out: "no", To: "wcansf3p6gda", In: "in"},
 			{From: "v4tbavlof7y0", Out: "no", To: "7j8n1i45r2bf", In: "in"},
