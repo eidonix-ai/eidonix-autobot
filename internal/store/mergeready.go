@@ -678,29 +678,46 @@ func (s *Store) EnrichMergeReadyItem(it *MergeReadyItem) error {
 	return nil
 }
 
-// AuthorDiscordHandle searches an author's recent PR descriptions across all workspaces for a
-// previously declared Discord handle (e.g. "Discord: @handle").
+// AuthorDiscordHandle searches an author's recent PR descriptions across all workspaces for the
+// most recent valid Discord handle (e.g. "Discord: @handle").
 func (s *Store) AuthorDiscordHandle(author string) string {
+	if handles := s.AuthorDiscordHandles(author); len(handles) > 0 {
+		return handles[0]
+	}
+	return ""
+}
+
+// AuthorDiscordHandles returns all unique, non-placeholder Discord handles extracted from an
+// author's recent PR descriptions across all workspaces in recency order. Returning multiple
+// candidates lets Discord member lookup fall back to an earlier working handle (e.g. "festr")
+// when a newer PR accidentally listed the author's GitHub username (e.g. "voipmonitor").
+func (s *Store) AuthorDiscordHandles(author string) []string {
 	author = strings.TrimSpace(author)
 	if author == "" {
-		return ""
+		return nil
 	}
 	brows, err := s.ro().Query(`SELECT body FROM items
-		WHERE kind = 'pr' AND author = ? AND lower(body) LIKE '%discord%'
-		ORDER BY updated_at DESC LIMIT 5`, author)
+		WHERE kind = 'pr' AND LOWER(author) = LOWER(?) AND lower(body) LIKE '%discord%'
+		ORDER BY updated_at DESC LIMIT 30`, author)
 	if err != nil {
-		return ""
+		return nil
 	}
 	defer brows.Close()
+	var out []string
+	seen := map[string]bool{}
 	for brows.Next() {
 		var b string
 		if brows.Scan(&b) == nil {
 			if h := ParseDiscordHandle(b); h != "" {
-				return h
+				key := strings.ToLower(h)
+				if !seen[key] {
+					seen[key] = true
+					out = append(out, h)
+				}
 			}
 		}
 	}
-	return ""
+	return out
 }
 
 var discordHandleLineRE = regexp.MustCompile(`(?i)^discord(?:\s+(?:handle|user(?:name)?|id|name))?\s*[:\-–—]\s*(.+)$`)
@@ -740,6 +757,10 @@ func ParseDiscordHandle(body string) string {
 		low := strings.ToLower(val)
 		if low == "n/a" || low == "na" || low == "none" || low == "null" || low == "-" ||
 			low == "todo" || low == "tbd" || low == "same" || low == "optional" ||
+			low == "unknown" || low == "unspecified" || low == "not set" || low == "not available" ||
+			low == "not applicable" || low == "none provided" ||
+			strings.HasPrefix(low, "no username") || strings.HasPrefix(low, "no handle") ||
+			strings.HasPrefix(low, "no discord") || strings.HasPrefix(low, "not provided") ||
 			strings.Contains(low, "http://") || strings.Contains(low, "https://") ||
 			strings.Contains(low, "discord.gg") || strings.Contains(low, "discord.com") ||
 			strings.HasPrefix(val, "<") || strings.HasPrefix(val, "[") || strings.HasPrefix(val, "(") {

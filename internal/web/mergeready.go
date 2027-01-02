@@ -91,29 +91,45 @@ type prGateCache struct {
 	memberIDs map[string]memberCacheEntry // cached "guildID:lower(handle)" -> userID
 }
 
-// formatAuthorDiscordMention resolves a PR author's linked Discord handle (from PR body or recent
-// PRs) into a clickable Discord <@userID> mention via the workspace's attached Discord bot so
-// herding pings in channels like #autobot notify the author directly. Falls back to @<github_author>.
+// formatAuthorDiscordMention resolves a PR author's linked Discord handle (from the current PR
+// body, any prior PR's Discord line, or the GitHub username itself) into a clickable Discord
+// <@userID> mention via the workspace's attached Discord bot so herding pings in channels like
+// #autobot notify the author directly. Falls back to @<github_author>.
 func (s *Server) formatAuthorDiscordMention(ctx context.Context, ws *store.Workspace, author, prBody string) string {
-	fallback := "@" + strings.TrimPrefix(strings.TrimSpace(author), "@")
-	if ws == nil || strings.TrimSpace(author) == "" {
-		return fallback
-	}
-	handle := store.ParseDiscordHandle(prBody)
-	if handle == "" {
-		handle = s.st.AuthorDiscordHandle(author)
-	}
-	if handle == "" {
+	cleanAuthor := strings.TrimPrefix(strings.TrimSpace(author), "@")
+	fallback := "@" + cleanAuthor
+	if ws == nil || cleanAuthor == "" {
 		return fallback
 	}
 	b, _ := s.bot(ws)
 	if b == nil {
 		return fallback
 	}
-	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	var candidates []string
+	seen := map[string]bool{}
+	addCand := func(h string) {
+		h = strings.TrimSpace(strings.TrimPrefix(h, "@"))
+		if h == "" {
+			return
+		}
+		key := strings.ToLower(h)
+		if !seen[key] {
+			seen[key] = true
+			candidates = append(candidates, h)
+		}
+	}
+	addCand(store.ParseDiscordHandle(prBody))
+	for _, h := range s.st.AuthorDiscordHandles(cleanAuthor) {
+		addCand(h)
+	}
+	addCand(cleanAuthor)
+
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if uid := s.resolveDiscordMemberID(rctx, b, handle); uid != "" {
-		return "<@" + uid + ">"
+	for _, h := range candidates {
+		if uid := s.resolveDiscordMemberID(rctx, b, h); uid != "" {
+			return "<@" + uid + ">"
+		}
 	}
 	return fallback
 }

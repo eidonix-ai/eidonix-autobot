@@ -231,8 +231,11 @@ func (s *Server) discordChannelStep(ctx context.Context, rs *runState, n workflo
 			Items:  []discordAuthorRollupItem{{Number: rs.it.number, URL: prURL}},
 		}
 	} else {
-		if cur.Header == "" {
-			cur.Header = splitDiscordRollupHeader(text, prURL)
+		newHeader := splitDiscordRollupHeader(text, prURL)
+		// Upgrade a previously unresolved "@github_author" header when a subsequent PR resolves to
+		// a real Discord <@userID> mention so one placeholder PR body never poisons the 24h rollup.
+		if cur.Header == "" || (!strings.Contains(cur.Header, "<@") && strings.Contains(newHeader, "<@")) {
+			cur.Header = newHeader
 		}
 		found := false
 		for i := range cur.Items {

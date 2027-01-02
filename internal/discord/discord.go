@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -593,8 +594,11 @@ func (b Bot) ChannelInfo(ctx context.Context, channelID string) (*Channel, error
 	return &Channel{ID: c.ID, Name: c.Name, GuildID: c.GuildID, Forum: c.Type == typeForum}, nil
 }
 
-// LookupGuildMemberID searches guildID for an exact case-insensitive match against username,
-// global_name, or server nickname, returning the Discord user ID (or "" if no exact match).
+// LookupGuildMemberID searches guildID for a case-insensitive match against username,
+// global_name, or server nickname, returning the Discord user ID (or "" if no safe match).
+// Pass 1 requires an exact match; Pass 2 accepts an unambiguous word-boundary prefix match on
+// server nickname or global_name (e.g. "festr" matching "Festr ᵐƒշ", or "D-Rock" matching
+// "D-Rock [LIL]") only when exactly one non-bot member matches.
 func (b Bot) LookupGuildMemberID(ctx context.Context, guildID, handle string) (string, error) {
 	handle = strings.TrimSpace(strings.TrimPrefix(handle, "@"))
 	if guildID == "" || handle == "" {
@@ -613,6 +617,7 @@ func (b Bot) LookupGuildMemberID(ctx context.Context, guildID, handle string) (s
 	if err := b.call(ctx, "GET", path, nil, &members); err != nil {
 		return "", err
 	}
+	// Pass 1: exact case-insensitive match on username, global_name, or nick.
 	for _, m := range members {
 		if m.User.ID == "" || m.User.Bot {
 			continue
@@ -623,7 +628,30 @@ func (b Bot) LookupGuildMemberID(ctx context.Context, guildID, handle string) (s
 			return m.User.ID, nil
 		}
 	}
-	return "", nil
+	// Pass 2: unambiguous word-boundary prefix match on server nick or global_name
+	// (handles display-name flair like "Festr ᵐƒշ" or "D-Rock [LIL]" without matching "luke123").
+	lowHandle := strings.ToLower(handle)
+	prefixMatch := func(display string) bool {
+		low := strings.ToLower(strings.TrimSpace(display))
+		if len(low) <= len(lowHandle) || !strings.HasPrefix(low, lowHandle) {
+			return false
+		}
+		r, _ := utf8.DecodeRuneInString(low[len(lowHandle):])
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}
+	var matchedID string
+	for _, m := range members {
+		if m.User.ID == "" || m.User.Bot {
+			continue
+		}
+		if prefixMatch(m.Nick) || prefixMatch(m.User.GlobalName) {
+			if matchedID != "" && matchedID != m.User.ID {
+				return "", nil // ambiguous: never risk tagging the wrong user
+			}
+			matchedID = m.User.ID
+		}
+	}
+	return matchedID, nil
 }
 
 // SendDM opens (or reuses) a direct-message channel with userID and posts m to it.

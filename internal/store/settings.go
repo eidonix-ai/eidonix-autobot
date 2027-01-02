@@ -24,6 +24,26 @@ func (s *Store) SetSetting(key, value string) error {
 	return err
 }
 
+// SettingsWithPrefix returns all instance settings whose key starts with prefix.
+func (s *Store) SettingsWithPrefix(prefix string) (map[string]string, error) {
+	rows, err := s.ro().Query(`SELECT key, value FROM settings WHERE key LIKE ?`, prefix+"%")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		if strings.HasPrefix(k, prefix) {
+			out[k] = v
+		}
+	}
+	return out, rows.Err()
+}
+
 // TrustedEndpoints is the setting that lists the hosts providers may use on Autobot's own network.
 const TrustedEndpoints = "trusted_endpoints"
 

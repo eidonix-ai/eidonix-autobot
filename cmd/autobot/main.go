@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/eidonix-ai/autobot/internal/discord"
 	"github.com/eidonix-ai/autobot/internal/github"
 	"github.com/eidonix-ai/autobot/internal/netguard"
 	"github.com/eidonix-ai/autobot/internal/store"
@@ -98,6 +99,8 @@ func main() {
 		err = wireCIApprovalGateCmd(os.Args[2:])
 	case "wire-charter-exemption":
 		err = wireCharterExemptionCmd(os.Args[2:])
+	case "repair-discord-rollups":
+		err = repairDiscordRollupsCmd(os.Args[2:])
 	case "sync-tentative-merge-ready":
 		err = syncTentativeMergeReadyCmd(os.Args[2:])
 	case "revert-overview-section":
@@ -2249,6 +2252,158 @@ func wireCharterExemptionCmd(args []string) error {
 		}
 	}
 	fmt.Printf("unblocked %d pending bypass approval(s), kept %d\n", unblocked, kept)
+	return nil
+}
+
+// repairDiscordRollupsCmd inspects all stored discord_author_post/* rollups, resolves each
+// author's Discord user ID using the upgraded multi-handle + flair matcher, and with -apply
+// edits unresolved Discord messages in place so @github_author becomes a real <@userID> mention.
+func repairDiscordRollupsCmd(args []string) error {
+	fs := flag.NewFlagSet("repair-discord-rollups", flag.ExitOnError)
+	db := dbFlag(fs)
+	keyFile := fs.String("key", "", "file holding the hex key for unsealing Discord bot tokens")
+	apply := fs.Bool("apply", false, "edit unresolved Discord rollup messages in place and update stored headers")
+	onlyUnresolved := fs.Bool("unresolved-only", true, "only inspect rollups whose header lacks a <@userID> mention")
+	fs.Parse(args)
+
+	st, err := store.Open(*db)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	key, err := loadKey(*keyFile, *db)
+	if err != nil {
+		return err
+	}
+	if err := st.UseKey(key); err != nil {
+		return err
+	}
+	rollups, err := st.SettingsWithPrefix("discord_author_post/")
+	if err != nil {
+		return err
+	}
+	type rollupItem struct {
+		Number int    `json:"number"`
+		URL    string `json:"url"`
+	}
+	type rollup struct {
+		MessageID string       `json:"message_id"`
+		Header    string       `json:"header"`
+		Items     []rollupItem `json:"items"`
+		UpdatedAt string       `json:"updated_at"`
+	}
+	ctx := context.Background()
+	wsBot := map[int64]*discord.Bot{}
+	wsGuild := map[int64]string{}
+	getBot := func(wsID int64) (*discord.Bot, string) {
+		if b, ok := wsBot[wsID]; ok {
+			return b, wsGuild[wsID]
+		}
+		tok, _, err := st.DiscordBot(wsID)
+		if err != nil || tok == "" {
+			wsBot[wsID] = nil
+			return nil, ""
+		}
+		b := &discord.Bot{Token: tok}
+		texts, forums, err := b.Channels(ctx)
+		guildID := ""
+		if err == nil {
+			for _, ch := range append(texts, forums...) {
+				if ch.GuildID != "" {
+					guildID = ch.GuildID
+					break
+				}
+			}
+		}
+		wsBot[wsID] = b
+		wsGuild[wsID] = guildID
+		return b, guildID
+	}
+	resolved, repaired, unresolved := 0, 0, 0
+	for k, raw := range rollups {
+		parts := strings.Split(k, "/")
+		if len(parts) != 5 {
+			continue
+		}
+		wsID, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		channelID := parts[2]
+		author := parts[4]
+		var r rollup
+		if json.Unmarshal([]byte(raw), &r) != nil {
+			continue
+		}
+		if *onlyUnresolved && strings.Contains(r.Header, "<@") {
+			continue
+		}
+		b, guildID := getBot(wsID)
+		if b == nil || guildID == "" {
+			continue
+		}
+		var cands []string
+		seen := map[string]bool{}
+		add := func(h string) {
+			h = strings.TrimSpace(strings.TrimPrefix(h, "@"))
+			if h == "" {
+				return
+			}
+			low := strings.ToLower(h)
+			if !seen[low] {
+				seen[low] = true
+				cands = append(cands, h)
+			}
+		}
+		for _, h := range st.AuthorDiscordHandles(author) {
+			add(h)
+		}
+		add(author)
+		uid, matched := "", ""
+		for _, c := range cands {
+			id, lerr := b.LookupGuildMemberID(ctx, guildID, c)
+			if lerr == nil && id != "" {
+				uid, matched = id, c
+				break
+			}
+		}
+		if uid == "" {
+			unresolved++
+			fmt.Printf("UNRESOLVED %-22s cands=%v\n", author, cands)
+			continue
+		}
+		resolved++
+		fmt.Printf("RESOLVED   %-22s -> <@%s> (via %q, cands=%v)\n", author, uid, matched, cands)
+		if *apply && r.MessageID != "" {
+			// Replace leading @<author> (case-insensitive) in Header with <@uid>.
+			newHeader := r.Header
+			if strings.HasPrefix(strings.ToLower(newHeader), "@"+strings.ToLower(author)) {
+				newHeader = "<@" + uid + ">" + newHeader[1+len(author):]
+			} else if !strings.Contains(newHeader, "<@") {
+				newHeader = "<@" + uid + "> " + newHeader
+			}
+			var body strings.Builder
+			body.WriteString(strings.TrimSpace(newHeader))
+			for _, it := range r.Items {
+				line := fmt.Sprintf("\n• #%d — <%s>", it.Number, it.URL)
+				if body.Len()+len(line) > 1940 {
+					body.WriteString("\n• …")
+					break
+				}
+				body.WriteString(line)
+			}
+			if eerr := b.Edit(ctx, channelID, r.MessageID, discord.Message{Text: body.String(), AllowUserMentions: true}); eerr != nil {
+				fmt.Printf("  warn: edit msg %s in %s: %v\n", r.MessageID, channelID, eerr)
+			} else {
+				r.Header = newHeader
+				if b2, merr := json.Marshal(r); merr == nil {
+					_ = st.SetSetting(k, string(b2))
+				}
+				repaired++
+			}
+		}
+	}
+	fmt.Printf("summary: resolved=%d repaired=%d unresolved=%d\n", resolved, repaired, unresolved)
 	return nil
 }
 
